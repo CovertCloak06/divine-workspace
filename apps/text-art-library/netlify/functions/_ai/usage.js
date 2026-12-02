@@ -61,7 +61,8 @@ export async function reserveUnits(store, limits, units, now = Date.now()) {
   };
 }
 
-/* Gives units back when a job could not even be started (nothing was spent). */
+/* Gives units back when a job could not even be started (nothing was spent). `now` is the
+ * time they were reserved, so the same hour and day counters are credited. */
 export async function releaseUnits(store, units, now = Date.now()) {
   const k = stamps(now);
   for (const key of [k.hour, k.day]) {

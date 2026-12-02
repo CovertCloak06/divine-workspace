@@ -20,7 +20,10 @@ import crypto from 'node:crypto';
 import { getStore } from '@netlify/blobs';
 
 export const STORE_NAME = 'frostline-ai';
-export const ID_RE = /^[A-Za-z0-9_.-]{1,200}$/;
+/* Letters, digits, dot, dash and underscore, but never ONLY dots: Blob keys travel in a URL
+ * path, where "." and ".." are collapsed, so a key such as artwork/.. would address the
+ * store root instead of a record. */
+export const ID_RE = /^(?!\.+$)[A-Za-z0-9_.-]{1,200}$/;
 
 export const KEY = Object.freeze({
   artwork: (id) => `artwork/${id}`,

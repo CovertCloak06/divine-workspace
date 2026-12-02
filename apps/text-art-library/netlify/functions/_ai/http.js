@@ -2,7 +2,7 @@
 // Mirrors the conventions of save-art.js: CORS block, json() helper, Bearer auth.
 
 import { verifyRequest } from '../_auth.js';
-import { AiError, CODES, HTTP_STATUS, publicError } from './errors.js';
+import { AiError, CODES, HTTP_STATUS, publicError, redact, logEvent } from './errors.js';
 
 export const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -27,6 +27,8 @@ export function errorResponse(err, secrets = []) {
     if (err.retryAfterMs) body.retryAfterSec = Math.ceil(err.retryAfterMs / 1000);
     return json(HTTP_STATUS[pub.code] || 500, body);
   }
+  // Not one of ours: say so in the logs (code and a short redacted message, never content).
+  logEvent('unexpected_error', { message: redact(err && err.message ? err.message : err, secrets).slice(0, 160) });
   return json(500, { ok: false, error: CODES.UPSTREAM, message: 'Unexpected server error.' });
 }
 
@@ -56,12 +58,24 @@ export async function gate(event, { method = 'POST', auth = true } = {}) {
   return { body };
 }
 
-/* Public origin of THIS request (not process.env.URL, which is the production
- * URL even on a deploy preview). */
-export function requestOrigin(event) {
+const HOST_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i;
+const LOOPBACK_RE = /^(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
+/* The origin this request arrived on, so the worker is started on the SAME deploy
+ * (on a preview that is the preview, not production). Only the Host header is used:
+ * the platform routes by it, so a caller cannot point it somewhere else. X-Forwarded-*
+ * headers are deliberately ignored because a client can send those, and this URL is
+ * where the worker's single-use token is posted. The host must also be a plain host
+ * name (no path, query, fragment or credentials). The scheme is https, except for
+ * loopback where local development speaks plain http. */
+export function requestOrigin(event, env = process.env) {
   const h = event.headers || {};
-  const host = h['x-forwarded-host'] || h['X-Forwarded-Host'] || h.host || h.Host;
-  const proto = (h['x-forwarded-proto'] || h['X-Forwarded-Proto'] || 'https').split(',')[0].trim();
-  if (host) return `${proto}://${host}`;
-  return process.env.DEPLOY_URL || process.env.URL || '';
+  const host = String(h.host || h.Host || '').trim();
+  if (host.length <= 255 && HOST_RE.test(host)) {
+    const loopback = LOOPBACK_RE.test(host);
+    const forwarded = String(h['x-forwarded-proto'] || h['X-Forwarded-Proto'] || '').split(',')[0].trim().toLowerCase();
+    return `${loopback && forwarded !== 'https' ? 'http' : 'https'}://${host}`;
+  }
+  const own = env.DEPLOY_PRIME_URL || env.DEPLOY_URL || env.URL || '';
+  try { return own ? new URL(own).origin : ''; } catch { return ''; }
 }

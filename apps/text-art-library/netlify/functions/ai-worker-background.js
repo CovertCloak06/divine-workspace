@@ -12,7 +12,7 @@ import { readConfig } from './_ai/config.js';
 import { AiError, CODES, logEvent } from './_ai/errors.js';
 import { createProvider } from './_ai/provider.js';
 import { runJob } from './_ai/engine.js';
-import { aiStore, KEY } from './_ai/store.js';
+import { aiStore, KEY, isValidId } from './_ai/store.js';
 import { claimJob, updateJob, failJob } from './_ai/jobs.js';
 
 const ACCEPTED = { statusCode: 202 };
@@ -26,9 +26,11 @@ export const handler = async (event) => {
     const headers = event.headers || {};
     const token = headers['x-ai-job-token'] || headers['X-Ai-Job-Token'] || '';
     try { jobId = String(JSON.parse(event.body || '{}').jobId || ''); } catch { jobId = ''; }
+    // This URL is public: turn away anything that cannot be a real call before reading storage.
+    if (!/^[0-9a-f]{48}$/.test(token) || !isValidId(jobId)) return ACCEPTED;
     store = aiStore();
 
-    const job = await claimJob(store, jobId, token, { now: Date.now(), deadlineMs: cfg.jobDeadlineMs });
+    const job = await claimJob(store, jobId, token, { now: Date.now(), deadlineMs: cfg.jobDeadlineMs, retryMissing: 5 });
     if (!job) return ACCEPTED;                      // unknown job, wrong token or already claimed
 
     try {

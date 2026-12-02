@@ -12,9 +12,29 @@ export const writes = [];           // { store, op: 'set' | 'delete', key, fn }
  * can be attributed to the function that made it (fn is null outside a server). */
 export const fnContext = new AsyncLocalStorage();
 
+/* How much storage was touched: lets a test prove a request was turned away BEFORE
+ * any storage access. */
+export const access = { opens: 0, reads: 0 };
+/* Fault injection: the next `times` operations of kind `op` on keys starting with
+ * `prefix` throw `error`. Inert unless a test arms it. */
+const faults = [];
+export function __failNext({ op = 'set', prefix = '', times = 1, error = new Error('injected storage failure') } = {}) {
+  faults.push({ op, prefix, times, error });
+}
+function maybeFail(op, key) {
+  const f = faults.find((x) => x.op === op && x.times > 0 && String(key).startsWith(x.prefix));
+  if (f) {
+    f.times -= 1;
+    throw f.error;
+  }
+}
+
 export function __reset() {
   stores.clear();
   writes.length = 0;
+  faults.length = 0;
+  access.opens = 0;
+  access.reads = 0;
 }
 export function __seed(storeName, key, value) {
   if (!stores.has(storeName)) stores.set(storeName, new Map());
@@ -40,13 +60,17 @@ export function getStore(arg) {
   const name = typeof arg === 'string' ? arg : arg && arg.name;
   if (!stores.has(name)) stores.set(name, new Map());
   const data = stores.get(name);
+  access.opens += 1;
   return {
     async get(key, opts) {
+      access.reads += 1;
+      maybeFail('get', key);
       const v = data.has(key) ? data.get(key) : null;
       if (v != null && opts && opts.type === 'json') return JSON.parse(v);
       return v;
     },
     async set(key, value) {
+      maybeFail('set', key);
       data.set(key, String(value));
       writes.push({ store: name, op: 'set', key, fn: fnContext.getStore() || null });
     },
@@ -55,6 +79,7 @@ export function getStore(arg) {
       writes.push({ store: name, op: 'delete', key, fn: fnContext.getStore() || null });
     },
     async list({ prefix = '' } = {}) {
+      access.reads += 1;
       return { blobs: [...data.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) };
     },
   };

@@ -17,9 +17,14 @@
 import crypto from 'node:crypto';
 import { AiError, CODES, publicError } from './errors.js';
 import { KEY, PREFIX, getJSON, putJSON, newId, listKeys, isValidId } from './store.js';
+import { releaseUnits } from './usage.js';
 
 export const WORKER_PATH = '/.netlify/functions/ai-worker-background';
-export const QUEUED_STALE_MS = 60_000;      // worker never picked the job up
+/* How long a queued job may wait for its worker. It is also how long the job's token
+ * stays valid: a claim after this is refused. Generous on purpose, because Blob reads
+ * from another invocation can briefly lag and a started worker must not be written off. */
+export const QUEUED_STALE_MS = 120_000;
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const RUNNING_GRACE_MS = 30_000;     // past its own deadline with no result
 export const JOB_TTL_MS = 12 * 3600_000;
 
@@ -66,18 +71,32 @@ export async function triggerWorker({ origin, jobId, token, fetchImpl, timeoutMs
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    throw new AiError(CODES.WORKER, `Could not reach the background worker (${String(err && err.message ? err.message : err).slice(0, 100)}).`, { retryable: true });
+    // A timeout is ambiguous: the platform may well have started the worker and just been slow to
+    // answer. Anything else (refused, unresolvable) means it certainly did not.
+    const ambiguous = Boolean(err && (err.name === 'TimeoutError' || err.name === 'AbortError'));
+    throw new AiError(CODES.WORKER, `Could not reach the background worker (${String(err && err.message ? err.message : err).slice(0, 100)}).`, { retryable: true, details: ambiguous ? { ambiguous: true } : null });
   }
   if (res.status !== 202 && !(res.status >= 200 && res.status < 300)) {
     throw new AiError(CODES.WORKER, `The background worker could not be started (HTTP ${res.status}). Check that the ai-worker-background function is deployed.`);
   }
 }
 
-/* The worker proves it holds the token; the job must still be queued. */
-export async function claimJob(store, jobId, token, { now = Date.now(), deadlineMs }) {
+/* The worker proves it holds the token; the job must still be queued and young.
+ *
+ * Single use is enforced in two steps because Blob storage has no compare-and-set here:
+ * write a claim marker (runId), then read the record back and carry on only if the
+ * marker is ours. Two invocations racing for the same job both write, but only the last
+ * writer sees its own marker. `retryMissing` covers a brand-new job that this invocation
+ * cannot see yet. */
+export async function claimJob(store, jobId, token, { now = Date.now(), deadlineMs, retryMissing = 0, sleep = defaultSleep, runId = crypto.randomBytes(8).toString('hex') } = {}) {
   if (!isValidId(jobId)) return null;
-  const job = await getJSON(store, KEY.job(jobId));
+  let job = await getJSON(store, KEY.job(jobId));
+  for (let i = 0; !job && i < retryMissing; i++) {
+    await sleep(400);
+    job = await getJSON(store, KEY.job(jobId));
+  }
   if (!job || job.status !== 'queued' || !job.tokenHash) return null;
+  if (now - job.createdAt > QUEUED_STALE_MS) return null;          // the token has expired
   const given = Buffer.from(sha256(String(token || '')), 'hex');
   const want = Buffer.from(job.tokenHash, 'hex');
   if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return null;
@@ -86,8 +105,10 @@ export async function claimJob(store, jobId, token, { now = Date.now(), deadline
   job.heartbeatAt = now;
   job.deadlineAt = now + deadlineMs;
   job.tokenHash = null;                          // single use
+  job.runId = runId;
   await putJSON(store, KEY.job(jobId), job);
-  return job;
+  const check = await getJSON(store, KEY.job(jobId));
+  return check && check.runId === runId ? check : null;
 }
 
 /* Read-modify-write on a job record. Returns the updated job, or null. */
@@ -99,9 +120,10 @@ export async function updateJob(store, jobId, mutate) {
   return job;
 }
 
-export async function failJob(store, jobId, err, { now = Date.now(), secrets = [] } = {}) {
+export async function failJob(store, jobId, err, { now = Date.now(), secrets = [], only = null } = {}) {
   return updateJob(store, jobId, (job) => {
     if (job.status === 'done' || job.status === 'error') return;
+    if (only && !only.includes(job.status)) return;         // it moved on since the caller looked
     job.status = 'error';
     job.finishedAt = now;
     job.tokenHash = null;
@@ -133,8 +155,17 @@ export async function pollJob(store, jobId, { now = Date.now() } = {}) {
   let job = await getJSON(store, KEY.job(jobId));
   if (!job) return null;
   if (job.status === 'queued' && now - job.createdAt > QUEUED_STALE_MS) {
-    job = await failJob(store, jobId, new AiError(CODES.WORKER,
-      'The background worker did not start. Check that the ai-worker-background function is deployed and that functions are running on this site.'), { now }) || job;
+    // Look again right before writing: a worker that started a moment ago must not be overwritten.
+    const fresh = await getJSON(store, KEY.job(jobId));
+    if (fresh && fresh.status === 'queued') {
+      const failed = await failJob(store, jobId, new AiError(CODES.WORKER,
+        'The background worker did not start. Check that the ai-worker-background function is deployed and that functions are running on this site.'), { now, only: ['queued'] });
+      if (failed && failed.status === 'error') {
+        // Nothing ran, so nothing was spent: give the reserved units back.
+        try { await releaseUnits(store, (job.request && job.request.variations) || 1, job.createdAt); } catch { /* best effort */ }
+        job = failed;
+      } else if (failed) job = failed;
+    } else if (fresh) job = fresh;
   } else if (job.status === 'running' && job.deadlineAt && now > job.deadlineAt + RUNNING_GRACE_MS) {
     const partial = (job.results || []).some((r) => r && r.ok);
     job = await updateJob(store, jobId, (j) => {

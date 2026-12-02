@@ -43,14 +43,25 @@ export function makeJobEndpoint(kind) {
           { retryAfterMs: reserve.retryAfterSec * 1000 });
       }
 
-      await pruneJobs(store, { now });
-      const { job, token } = await createJob(store, { kind, request, cfg, now });
+      let created;
+      try {
+        await pruneJobs(store, { now });
+        created = await createJob(store, { kind, request, cfg, now });
+      } catch (err) {
+        await releaseUnits(store, request.variations, now).catch(() => {});   // no job, so nothing was spent
+        throw err;
+      }
+      const { job, token } = created;
       try {
         await triggerWorker({ origin: requestOrigin(event), jobId: job.id, token });
       } catch (err) {
-        await failJob(store, job.id, err);                 // the job will never run
-        await releaseUnits(store, request.variations, now); // so nothing was spent
-        throw err;
+        // A timeout is ambiguous (the worker may have started and just been slow to answer), so
+        // leave the job queued: if it never starts, polling settles it and gives the units back.
+        if (!(err && err.details && err.details.ambiguous)) {
+          await failJob(store, job.id, err);                 // the job will never run
+          await releaseUnits(store, request.variations, now); // so nothing was spent
+          throw err;
+        }
       }
       logEvent('job.queued', { kind, variations: request.variations, model: cfg.model });
       return json(202, { ok: true, jobId: job.id, status: 'queued', pollAfterMs: 1500, usage: reserve.usage });
