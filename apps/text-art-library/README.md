@@ -83,6 +83,15 @@ To enable the auto-fix loop:
 
 You stay in the loop: the PRs are draft, so nothing merges without you reviewing on your phone.
 
+## AI Studio (editors)
+
+An editors-only assistant for making chat art: describe it, refine it in conversation,
+convert a picture, check it against the width rules below, keep it in a private library and
+publish it through the normal editor. It is a self-contained add-on (`ai/`,
+`netlify/functions/ai-*`, its own `frostline-ai` Blob store) and does nothing to the gallery
+on its own. Menu > **AI Studio**. AI drawing is off until `AI_API_KEY` is set in Netlify.
+Everything, including every setting, is documented in [`ai/README.md`](ai/README.md).
+
 ## File layout
 
 ```
