@@ -117,6 +117,48 @@ test('no credential-shaped literal sits in a committed file (Netlify fails deplo
   assert.deepEqual(hits, [], 'build these fakes at runtime instead:\n' + hits.join('\n'));
 });
 
+/* A replica of Netlify's "smart detection" (@netlify/build, plugins_core/secrets_scanning): a quote
+ * or "=" followed by a known key prefix and at least 12 more characters, accepted when the token's
+ * Shannon entropy is at least 4.5 bits per character. It fails a deploy on a hit, and it caused the one
+ * failed preview of this feature (a fake key in a test helper). */
+const PREFIXES = ['aws_', 'asia', 'akia', 'aida', 'ar0a', 'apka', 'abia', 'asca', 'xoxb-', 'xwfp-', 'xoxp-', 'xapp-', 'aiza', 'ya29', 'nf_',
+  'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_', 'shpss_', 'shpat_', 'shpca_', 'shppa_', 'sq0atp-', 'sk_', 'pat_', 'sk-', 'db_',
+  'api_', 'secret_', 'auth_', 'access_', 'twilio_', '-----begin', 'ls0tls1crudjtib'];
+const LIKELY_SECRET = new RegExp(`(?:["'\`]|[=]) *(?<token>(?<prefix>${PREFIXES.map((x) => x.replace(/[$*+?.()|[\]{}]/g, '\\$&')).join('|')})[a-zA-Z0-9-]{12}[a-zA-Z0-9-]*?)(?:["'\`]|$)`, 'gi');
+const entropy = (s) => {
+  const f = new Map();
+  for (const c of s) f.set(c, (f.get(c) || 0) + 1);
+  let h = 0;
+  for (const n of f.values()) h -= (n / s.length) * Math.log2(n / s.length);
+  return h;
+};
+const smartDetectionHits = (text) => [...text.matchAll(LIKELY_SECRET)].filter((m) => entropy(m.groups.token) >= 4.5).map((m) => m.groups.token);
+
+test('Netlify smart secret detection (replica of its rule) finds nothing anywhere in the app', () => {
+  const hits = [];
+  const skip = (rel) => /^(node_modules|\.git)\//.test(rel);
+  const all = (dir) => fs.readdirSync(path.join(ROOT, dir || '.'), { withFileTypes: true }).flatMap((e) => {
+    const rel = dir ? `${dir}/${e.name}` : e.name;
+    if (skip(`${rel}/`)) return [];
+    return e.isDirectory() ? all(rel) : [rel];
+  });
+  for (const f of all('')) {
+    let text;
+    try { text = read(f); } catch { continue; }
+    for (const token of smartDetectionHits(text)) hits.push(`${f}: ${token.slice(0, 40)}`);
+  }
+  assert.deepEqual(hits, [], `Netlify would fail the deploy:\n${hits.join('\n')}`);
+});
+
+test('the replica really does flag what failed the deploy (so the check above has teeth)', () => {
+  const fake = ['AI', 'zaSy', 'TESTKEY1234567890abcdefghijkl'].join('');
+  assert.equal(smartDetectionHits(`export const KEY = '${fake}';`).length, 1);
+  assert.equal(smartDetectionHits(`const x = "${['g', 'hp_', 'Qw7ErTy2UiOp9AsDf3GhJk5LzXc8VbNm1'].join('')}"`).length, 1);
+  assert.equal(smartDetectionHits(`const x = "${['s', 'k-', 'abcdefghijklmnopqrstuv'].join('')}"`).length, 0, 'an alphabet run falls just under the entropy threshold (4.48 < 4.5)');
+  assert.equal(smartDetectionHits(`const x = 'api_${'a'.repeat(30)}'`).length, 0, 'low entropy is not flagged');
+  assert.equal(smartDetectionHits(`const label = 'frostline:cache:v2'`).length, 0, 'ordinary strings are not flagged');
+});
+
 test('no file contains the exact values an owner is told to set in Netlify (a scanner would fail the deploy)', () => {
   // Assembled here for the same reason the sources assemble them.
   const model = ['gemini', '2.5', 'pro'].join('-');
