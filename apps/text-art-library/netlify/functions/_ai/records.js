@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import { CATEGORIES, MODES, SYMMETRY } from '../../../ai/schema.js';
 import { normalizeNewlines, segmentGraphemes, isBlankGrapheme, CONTROL_CHARS_RE } from '../../../ai/graphemes.js';
+import { cleanText, cleanPalette, cleanFingerprint } from '../../../ai/sanitize.js';
 import { wosClassifyWidth } from '../../../ai/width-model.js';
 import { AiError, CODES } from './errors.js';
 import { isValidId } from './store.js';
@@ -17,11 +18,9 @@ export const IMPORT_NOTE = 'Imported from backup';
 export const MAX_TURNS = 200;
 export const MAX_PROFILE_REFS = 12;
 
-const LIMIT = { title: 80, description: 400, note: 200, tag: 24, tags: 8, turn: 2000, profileName: 60, profileNotes: 600 };
+export { cleanText };
 
-export function cleanText(v, max) {
-  return String(v == null ? '' : v).replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
-}
+const LIMIT = { title: 80, description: 400, note: 200, tag: 24, tags: 8, turn: 2000, profileName: 60, profileNotes: 600 };
 
 const bad = (message) => new AiError(CODES.BAD_REQUEST, message);
 
@@ -228,18 +227,6 @@ export function sanitizeConversationImport(c) {
 
 /* ----------------------------------------------------------- style profiles */
 
-function cleanPalette(p) {
-  const seen = new Set();
-  const out = [];
-  for (const tok of Array.isArray(p) ? p : []) {
-    if (typeof tok !== 'string' || !tok || segmentGraphemes(tok).length > 12 || seen.has(tok)) continue;
-    seen.add(tok);
-    out.push(tok);
-    if (out.length >= 400) break;
-  }
-  return out;
-}
-
 function cleanDefaults(d) {
   const src = d && typeof d === 'object' ? d : {};
   const int = (v, min, max) => (Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Math.round(Number(v)))) : undefined);
@@ -251,27 +238,6 @@ function cleanDefaults(d) {
     if (v !== undefined) out[k] = v;
   }
   return out;
-}
-
-function cleanFingerprint(fp) {
-  if (!fp || typeof fp !== 'object' || Array.isArray(fp)) return null;
-  const num = (v, min, max) => (Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Number(v))) : 0);
-  const composition = {};
-  if (fp.composition && typeof fp.composition === 'object') {
-    for (const k of Object.keys(fp.composition).slice(0, 12)) composition[cleanText(k, 12)] = num(fp.composition[k], 0, 1);
-  }
-  return {
-    count: Math.round(num(fp.count, 0, 500)),
-    avgInk: num(fp.avgInk, 0, 1),
-    avgSymmetry: num(fp.avgSymmetry, 0, 1),
-    avgCols: Math.round(num(fp.avgCols, 0, 200)),
-    avgRows: Math.round(num(fp.avgRows, 0, 200)),
-    complexity: Math.round(num(fp.complexity, 1, 5)),
-    composition,
-    topChars: (Array.isArray(fp.topChars) ? fp.topChars : []).slice(0, 14)
-      .map((c) => ({ ch: segmentGraphemes(String((c && c.ch) || ''))[0] || '', share: num(c && c.share, 0, 1) }))
-      .filter((c) => c.ch),
-  };
 }
 
 export function sanitizeProfileInput(p) {

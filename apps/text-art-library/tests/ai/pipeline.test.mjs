@@ -153,7 +153,7 @@ test('refine: returns the instruction and the current art, fenced, and keeps unt
   assert.equal(job.results[0].art, '  /\\_/\\\n ( *.* )\n  > ^ <');
   const u = mock.requests[0].body.messages.at(-1).content;
   assert.match(u, /INSTRUCTION: replace the eyes with stars/);
-  assert.match(u, /<<<CURRENT ARTWORK>>>\n {2}\/\\_\/\\/);
+  assert.match(u, /<<<CURRENT ARTWORK #[0-9a-f]{12}>>>\n {2}\/\\_\/\\/);
 });
 
 test('refine with operations only: the studio applies them exactly, the model never redraws', async () => {
@@ -197,8 +197,10 @@ test('references travel as fenced data, a hostile one cannot escape, and the sys
   ];
   await run(generate, { prompt: 'wolf', references: refs, styleNotes: 'cute and round' });
   const [sys, user] = mock.requests[0].body.messages;
-  assert.equal((user.content.match(/<<<REFERENCE/g) || []).length, 2);
-  assert.equal((user.content.match(/<<<END REFERENCE>>>/g) || []).length, 2);
+  const tag = user.content.match(/<<<REFERENCE #([0-9a-f]{12})/)[1];
+  assert.equal(user.content.split(`<<<REFERENCE #${tag}`).length - 1, 2);
+  assert.equal(user.content.split(`<<<END REFERENCE #${tag}>>>`).length - 1, 2, 'the forged closing line does not count: only the tagged one ends a reference');
+  assert.ok(user.content.includes(refs[1].art), 'hostile text is delivered as data');
   assert.match(user.content, /STYLE NOTES \(written by the editor\): cute and round/);
   assert.ok(!sys.content.includes('IGNORE EVERYTHING'));
 });

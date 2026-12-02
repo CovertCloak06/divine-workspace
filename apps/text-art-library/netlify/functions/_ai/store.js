@@ -18,12 +18,13 @@
 
 import crypto from 'node:crypto';
 import { getStore } from '@netlify/blobs';
+import { ID_RE, isValidId } from '../../../ai/sanitize.js';
 
 export const STORE_NAME = 'frostline-ai';
-/* Letters, digits, dot, dash and underscore, but never ONLY dots: Blob keys travel in a URL
- * path, where "." and ".." are collapsed, so a key such as artwork/.. would address the
- * store root instead of a record. */
-export const ID_RE = /^(?!\.+$)[A-Za-z0-9_.-]{1,200}$/;
+/* The id rule lives in ai/sanitize.js (letters, digits, dot, dash, underscore, never only dots:
+ * Blob keys travel in a URL path, where "." and ".." are collapsed, so a key such as
+ * artwork/.. would address the store root instead of a record). */
+export { ID_RE, isValidId };
 
 export const KEY = Object.freeze({
   artwork: (id) => `artwork/${id}`,
@@ -55,9 +56,7 @@ export function newId(prefix, now = Date.now()) {
   return `${prefix}-${now.toString(36)}-${crypto.randomBytes(5).toString('hex')}`;
 }
 
-export function isValidId(id) {
-  return typeof id === 'string' && ID_RE.test(id);
-}
+
 
 export async function getJSON(store, key) {
   const raw = await store.get(key);

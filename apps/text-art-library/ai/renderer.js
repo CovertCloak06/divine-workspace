@@ -57,8 +57,30 @@ export function rowVisualWidth(row) {
   return w;
 }
 
+/* The blank Braille pattern is empty on screen (players use it as a spacer that does not
+ * collapse), so geometry ignores it exactly like a space. It is still kept in the art: it
+ * is structure, not noise. */
+const BRAILLE_BLANK = '\u{2800}';
+
 export function isInk(g) {
-  return !isBlankGrapheme(g);
+  return !isBlankGrapheme(g) && g !== BRAILLE_BLANK;
+}
+
+const isEmptyCell = (g) => !isInk(g);
+
+/* What to pad short rows with: a Braille drawing keeps its dot grid aligned with the blank
+ * Braille pattern, whereas a space is a different width in a proportional font. */
+function padFill(grid) {
+  let braille = 0;
+  let other = 0;
+  for (const row of grid) {
+    for (const g of row) {
+      if (!isInk(g)) continue;
+      if (isBrailleGrapheme(g)) braille++;
+      else other++;
+    }
+  }
+  return braille > other ? BRAILLE_BLANK : ' ';
 }
 
 function padRow(row, width, fill = ' ') {
@@ -217,9 +239,10 @@ export function mirrorHorizontal(art, { mode = 'flip', swap = true } = {}) {
   const W = R - L + 1;
   const sw = (g) => (swap ? mirrorGlyph(g, 'h') : g);
   const half = Math.ceil(W / 2);
+  const fill = padFill(grid);
   const out = grid.map((raw) => {
     if (!raw.some(isInk)) return raw;            // blank rows have nothing to mirror
-    const row = padRow(raw, R + 1);
+    const row = padRow(raw, R + 1, fill);
     const mid = row.slice(L, R + 1);
     let next;
     if (mode === 'flip') {
@@ -321,8 +344,10 @@ export function symmetrize(art, { prefer = 'auto', swap = true } = {}) {
 
 /* ------------------------------------------------------------- alignment */
 
+/* n whole spaces, never more than n: a fractional deficit (narrow characters count half) must
+ * not round UP and push the row past the width it was meant to fit. */
 function spaces(n) {
-  return n > 0 ? Array(Math.round(n)).fill(' ') : [];
+  return n >= 1 ? Array(Math.floor(n)).fill(' ') : [];
 }
 
 function trimRowBlanks(row, { regularOnly = true } = {}) {
@@ -519,7 +544,7 @@ export function inkRatio(art) {
 }
 
 function shiftGrapheme(g, steps) {
-  if (isBlankGrapheme(g)) return g;
+  if (isEmptyCell(g)) return g;
   if (RAMP_INDEX.has(g)) {
     const i = RAMP_INDEX.get(g);
     const next = Math.max(1, Math.min(ASCII_RAMP.length - 1, i + steps * 6));
@@ -567,7 +592,7 @@ export function remapToPalette(art, palette) {
   const seen = new Set();
   for (const p of palette || []) {
     for (const g of segmentGraphemes(p)) {
-      if (!seen.has(g) && !isBlankGrapheme(g)) {
+      if (!seen.has(g) && isInk(g)) {
         seen.add(g);
         members.push(g);
       }
@@ -578,7 +603,7 @@ export function remapToPalette(art, palette) {
   const cache = new Map();
   let changed = 0;
   const grid = toGrid(art).map((row) => row.map((g) => {
-    if (isBlankGrapheme(g) || seen.has(g)) return g;
+    if (isEmptyCell(g) || seen.has(g)) return g;
     if (!cache.has(g)) {
       const d = charDensity(g);
       const fam = family(g);
@@ -623,10 +648,10 @@ export function normalizeWhitespace(art, {
   let grid = toGrid(s);
   if (trimTrailing) grid = grid.map((r) => trimEndRegular(r));
   if (dropTrailingBlankRows) {
-    while (grid.length && grid[grid.length - 1].every(isBlankGrapheme)) grid.pop();
+    while (grid.length && grid[grid.length - 1].every(isEmptyCell)) grid.pop();
   }
   if (dropLeadingBlankRows) {
-    while (grid.length && grid[0].every(isBlankGrapheme)) grid.shift();
+    while (grid.length && grid[0].every(isEmptyCell)) grid.shift();
   }
   return fromGrid(grid);
 }
@@ -642,19 +667,19 @@ function trimEndRegular(row) {
 export function trimMargins(art, { leftIndent = true, rows = true } = {}) {
   let grid = toGrid(art);
   if (rows) {
-    while (grid.length && grid[grid.length - 1].every(isBlankGrapheme)) grid.pop();
-    while (grid.length && grid[0].every(isBlankGrapheme)) grid.shift();
+    while (grid.length && grid[grid.length - 1].every(isEmptyCell)) grid.pop();
+    while (grid.length && grid[0].every(isEmptyCell)) grid.shift();
   }
   if (leftIndent) {
     let common = Infinity;
     for (const row of grid) {
-      if (row.every(isBlankGrapheme)) continue;
+      if (row.every(isEmptyCell)) continue;
       let lead = 0;
       while (lead < row.length && row[lead] === ' ') lead++;
       common = Math.min(common, lead);
     }
     if (Number.isFinite(common) && common > 0) {
-      grid = grid.map((r) => (r.every(isBlankGrapheme) ? r : r.slice(common)));
+      grid = grid.map((r) => (r.every(isEmptyCell) ? r : r.slice(common)));
     }
   }
   return fromGrid(grid, { trimEnd: true });
@@ -722,15 +747,16 @@ export function composeVertical(blocks, { align = 'left', gap = 0 } = {}) {
 export function toBraille(art) {
   const grid = toGrid(art);
   const out = grid.map((row) => row.map((g) => {
-    const d = charDensity(g);
-    const n = Math.round(d * 8);
+    // Anything visible keeps at least one dot: a full stop or an apostrophe is faint but it is
+    // part of the picture, and rounding it down to an empty cell would erase it.
+    const n = isInk(g) ? Math.max(1, Math.round(charDensity(g) * 8)) : 0;
     let bits = 0;
     for (let i = 0; i < n; i++) bits |= BRAILLE_FILL_ORDER[i];
     return String.fromCodePoint(0x2800 + bits);
   }));
   return fromGrid(out.map((row) => {
     let e = row.length;
-    while (e > 0 && row[e - 1] === '\u{2800}') e--;
+    while (e > 0 && row[e - 1] === BRAILLE_BLANK) e--;
     return row.slice(0, e);
   }));
 }
@@ -754,14 +780,21 @@ function intIn(v, min, max, dflt) {
 /* Applies a list of operation descriptors ({ op, ...args }) in order. Unknown or
  * malformed operations are skipped and reported — never thrown — so one bad
  * instruction from a model can't discard the rest of its answer.
- * ctx: { palette?: string[], maxWidth?: number, maxHeight?: number } */
+ * ctx: { palette?: string[], maxWidth?: number, maxHeight?: number, maxChars?: number }
+ *
+ * `maxChars` bounds what a step may grow the art to (twice the final limit, so a step may
+ * overshoot a little on its way to something the later steps shrink). A step that would go
+ * beyond that is skipped and reported, and the art stays as it was: without this, twelve
+ * "replace every a with sixteen a" steps would build a string with 16^12 characters. */
 export function applyOperations(art, ops, ctx = {}) {
   let cur = normalizeNewlines(art);
   const applied = [];
   const maxW = ctx.maxWidth || 120;
   const maxH = ctx.maxHeight || 80;
+  const growthCap = Math.max(1, ctx.maxChars || 12000) * 2;
   for (const raw of Array.isArray(ops) ? ops.slice(0, 12) : []) {
     const op = raw && typeof raw === 'object' ? raw.op : undefined;
+    const before = cur;
     try {
       switch (op) {
         case 'mirror': {
@@ -792,7 +825,7 @@ export function applyOperations(art, ops, ctx = {}) {
           let n = 0;
           for (const [k, v] of Object.entries(raw.map || {})) {
             if (n++ >= 64) break;
-            if (typeof v === 'string' && v.length <= 16) map[k] = v;
+            if (typeof v === 'string' && v.length <= 16 && !/[\r\n]/.test(v) && v.replace(CONTROL_CHARS_RE, '') === v) map[k] = v;
           }
           cur = substituteChars(cur, map);
           break;
@@ -839,6 +872,11 @@ export function applyOperations(art, ops, ctx = {}) {
         default:
           applied.push({ op: String(op), ok: false, message: 'unknown operation — skipped' });
           continue;
+      }
+      if (cur.length > growthCap && cur.length > before.length) {
+        cur = before;
+        applied.push({ op, ok: false, message: 'result would be too large — skipped' });
+        continue;
       }
       applied.push({ op, ok: true });
     } catch (err) {

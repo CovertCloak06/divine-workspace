@@ -7,8 +7,9 @@
  */
 
 import { OPERATION_NAMES } from './renderer.js';
-import { normalizeNewlines, segmentGraphemes } from './graphemes.js';
+import { normalizeNewlines, CONTROL_CHARS_RE } from './graphemes.js';
 import { WOS_SAFE_WIDTH } from './width-model.js';
+import { ID_RE, clip, cleanText, cleanPalette, cleanFingerprint } from './sanitize.js';
 
 export const CATEGORIES = Object.freeze([
   'animal', 'character', 'object', 'scene', 'banner', 'border',
@@ -31,42 +32,9 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxHistory: 6,
 });
 
-const ID_RE = /^[A-Za-z0-9_.-]{1,200}$/;
-// eslint-disable-next-line no-control-regex
-const CTRL = /[\x00-\x08\x0B-\x1F\x7F-\x9F]/g;
-
 function clampInt(v, min, max, dflt) {
   const n = Number(v);
   return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : dflt;
-}
-
-function cleanText(v, max) {
-  return String(v == null ? '' : v).replace(CTRL, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
-}
-
-/* A style fingerprint comes from the browser; only plain bounded numbers and
- * single characters survive, so it can safely be described to a model. */
-function cleanFingerprint(fp) {
-  if (!fp || typeof fp !== 'object' || Array.isArray(fp)) return null;
-  const num = (v, min, max) => (Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Number(v))) : 0);
-  const composition = {};
-  if (fp.composition && typeof fp.composition === 'object') {
-    for (const k of Object.keys(fp.composition).slice(0, 12)) composition[cleanText(k, 12)] = num(fp.composition[k], 0, 1);
-  }
-  const topChars = (Array.isArray(fp.topChars) ? fp.topChars : []).slice(0, 14)
-    .map((c) => ({ ch: segmentGraphemes(String((c && c.ch) || ''))[0] || '', share: num(c && c.share, 0, 1) }))
-    .filter((c) => c.ch);
-  const out = {
-    count: Math.round(num(fp.count, 0, 500)),
-    avgInk: num(fp.avgInk, 0, 1),
-    avgSymmetry: num(fp.avgSymmetry, 0, 1),
-    avgCols: Math.round(num(fp.avgCols, 0, 200)),
-    avgRows: Math.round(num(fp.avgRows, 0, 200)),
-    complexity: Math.round(num(fp.complexity, 1, 5)),
-    composition,
-    topChars,
-  };
-  return out.count > 0 ? out : null;
 }
 
 /* --------------------------------------------------- request normalisation */
@@ -77,14 +45,14 @@ export function normalizeRequest(kind, input, limitsIn = {}) {
   const errors = [];
   const src = input && typeof input === 'object' ? input : {};
   const textKey = kind === 'refine' ? 'instruction' : 'prompt';
-  const text = String(src[textKey] == null ? '' : src[textKey]).replace(CTRL, ' ').trim();
+  const text = String(src[textKey] == null ? '' : src[textKey]).replace(CONTROL_CHARS_RE, ' ').trim();
 
   if (!text) errors.push(`${textKey} is required`);
   if (text.length > limits.maxPromptChars) errors.push(`${textKey} is longer than ${limits.maxPromptChars} characters`);
 
   const value = {
     kind,
-    text: text.slice(0, limits.maxPromptChars),
+    text: clip(text, limits.maxPromptChars),
     mode: MODES.includes(src.mode) ? src.mode : 'mixed',
     width: clampInt(src.width, 8, limits.maxWidth, WOS_SAFE_WIDTH),
     height: clampInt(src.height, 3, limits.maxHeight, 12),
@@ -106,14 +74,7 @@ export function normalizeRequest(kind, input, limitsIn = {}) {
     currentArt: null,
   };
 
-  if (Array.isArray(src.palette)) {
-    const seen = new Set();
-    for (const p of src.palette.slice(0, limits.maxPalette * 2)) {
-      if (typeof p !== 'string' || !p || segmentGraphemes(p).length > 12) continue;
-      if (!seen.has(p)) { seen.add(p); value.palette.push(p); }
-      if (value.palette.length >= limits.maxPalette) break;
-    }
-  }
+  value.palette = cleanPalette(src.palette, { max: limits.maxPalette });
   // References arrive WITH their art: the browser already holds the library the
   // editor is looking at, ranks it, and sends the few pieces it picked. The
   // server therefore never has to read the production library. The art is DATA;
@@ -123,7 +84,7 @@ export function normalizeRequest(kind, input, limitsIn = {}) {
     for (const r of src.references.slice(0, limits.maxRefs * 4)) {
       if (value.references.length >= limits.maxRefs) break;
       if (!r || typeof r !== 'object' || typeof r.art !== 'string') continue;
-      const art = normalizeNewlines(r.art).replace(CTRL, '').slice(0, limits.maxRefChars);
+      const art = clip(normalizeNewlines(r.art).replace(CONTROL_CHARS_RE, ''), limits.maxRefChars);
       if (!art.trim()) continue;
       value.references.push({
         id: typeof r.id === 'string' && ID_RE.test(r.id) ? r.id : null,
@@ -169,58 +130,131 @@ export function normalizeRequest(kind, input, limitsIn = {}) {
 
 /* ------------------------------------------------------ JSON extraction */
 
-/* Returns the substring of the first balanced top-level {...} (string- and
- * escape-aware), after stripping a markdown fence. null if none or unbalanced. */
-export function extractJsonText(text) {
-  let t = String(text == null ? '' : text).trim();
-  if (t.charCodeAt(0) === 0xfeff) t = t.slice(1).trim();
-  const fence = t.match(/^```[a-zA-Z0-9_-]*\s*\n?([\s\S]*?)\n?```\s*$/);
-  if (fence) t = fence[1].trim();
-  const start = t.indexOf('{');
-  if (start < 0) return null;
+const MAX_JSON_CANDIDATES = 6;
+const BACKSLASH = 92;
+const QUOTE = 34;
+const isJsonSpace = (c) => c === 32 || c === 9 || c === 10 || c === 13;
+
+/* Index of the "}" that closes the "{" at `start` (string- and escape-aware), or -1. */
+function balancedEnd(t, start) {
   let depth = 0;
   let inStr = false;
   let esc = false;
   for (let i = start; i < t.length; i++) {
-    const c = t[i];
+    const c = t.charCodeAt(i);
     if (inStr) {
       if (esc) esc = false;
-      else if (c === '\\') esc = true;
-      else if (c === '"') inStr = false;
+      else if (c === BACKSLASH) esc = true;
+      else if (c === QUOTE) inStr = false;
       continue;
     }
-    if (c === '"') inStr = true;
-    else if (c === '{') depth++;
-    else if (c === '}') {
+    if (c === QUOTE) inStr = true;
+    else if (c === 123) depth++;
+    else if (c === 125) {
       depth--;
-      if (depth === 0) return t.slice(start, i + 1);
+      if (depth === 0) return i;
     }
   }
-  return null;
+  return -1;
+}
+
+/* Every balanced top-level {...} in the text, in order (at most `max`). A model that
+ * mentions braces in prose before its real answer, or opens one it never closes, would
+ * otherwise hide the answer behind the first brace. Linear in the length of the text
+ * for each attempt, and the number of attempts is bounded. */
+export function extractJsonCandidates(text, max = MAX_JSON_CANDIDATES) {
+  let t = String(text == null ? '' : text);
+  if (t.charCodeAt(0) === 0xfeff) t = t.slice(1);
+  const out = [];
+  let from = 0;
+  for (let attempts = 0; out.length < max && attempts < max * 2; attempts++) {
+    const start = t.indexOf('{', from);
+    if (start < 0) break;
+    const end = balancedEnd(t, start);
+    if (end < 0) { from = start + 1; continue; }        // never closed: try the next brace
+    out.push(t.slice(start, end + 1));
+    from = end + 1;
+  }
+  return out;
+}
+
+/* The first balanced top-level {...}, or null. */
+export function extractJsonText(text) {
+  return extractJsonCandidates(text, 1)[0] || null;
+}
+
+/* Removes a comma that directly precedes "}" or "]" (models like to leave one), but only
+ * OUTSIDE strings: a row of art may well contain ",  }". */
+function dropTrailingCommas(s) {
+  const parts = [];
+  let inStr = false;
+  let esc = false;
+  let from = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === BACKSLASH) esc = true;
+      else if (c === QUOTE) inStr = false;
+      continue;
+    }
+    if (c === QUOTE) { inStr = true; continue; }
+    if (c !== 44) continue;
+    let j = i + 1;
+    while (j < s.length && isJsonSpace(s.charCodeAt(j))) j++;
+    const next = s.charCodeAt(j);
+    if (next === 125 || next === 93) { parts.push(s.slice(from, i)); from = i + 1; }
+  }
+  parts.push(s.slice(from));
+  return parts.join('');
 }
 
 function tryParse(s) {
   try { return JSON.parse(s); } catch { /* try repairs */ }
-  try { return JSON.parse(s.replace(/,\s*([}\]])/g, '$1')); } catch { return undefined; }
+  try { return JSON.parse(dropTrailingCommas(s)); } catch { return undefined; }
+}
+
+const looksLikeAnswer = (v) => 'art' in v || 'rows' in v || 'operations' in v;
+
+/* The first ``` block with a plain language tag (or none), without a regex that has to
+ * retry from every ``` in the text. */
+function firstFencedBlock(raw) {
+  let from = 0;
+  for (let tries = 0; tries < 6; tries++) {
+    const open = raw.indexOf('```', from);
+    if (open < 0) return null;
+    const nl = raw.indexOf('\n', open + 3);
+    if (nl < 0) return null;
+    if (/^[a-zA-Z0-9_-]*$/.test(raw.slice(open + 3, nl))) {
+      const close = raw.indexOf('```', nl + 1);
+      return close < 0 ? null : raw.slice(nl + 1, close);
+    }
+    from = open + 3;
+  }
+  return null;
 }
 
 /* -> { ok:true, value, degraded } | { ok:false, error, truncated } */
 export function parseModelJson(text) {
   const raw = String(text == null ? '' : text);
   if (!raw.trim()) return { ok: false, error: 'The model returned an empty response.' };
-  const candidate = extractJsonText(raw);
-  if (candidate) {
-    const v = tryParse(candidate);
-    if (v && typeof v === 'object' && !Array.isArray(v)) return { ok: true, value: v, degraded: false };
+  const candidates = extractJsonCandidates(raw);
+  let fallback = null;
+  for (const c of candidates) {
+    const v = tryParse(c);
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    if (looksLikeAnswer(v)) return { ok: true, value: v, degraded: false };
+    if (!fallback) fallback = v;
   }
+  if (fallback) return { ok: true, value: fallback, degraded: false };
   // A response that opens a JSON object but never closes it was cut off.
-  if (!candidate && /^\s*(```[a-z]*\s*)?\{/.test(raw)) {
+  if (!candidates.length && /^\s*(```[a-z]*\s*)?\{/.test(raw)) {
     return { ok: false, error: 'The model response was cut off before it finished.', truncated: true };
   }
   // Last resort: the model ignored the format and just drew inside a code fence.
-  const block = raw.match(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/);
-  if (block && block[1].trim()) {
-    return { ok: true, value: { art: block[1].replace(/\n$/, ''), title: 'Untitled' }, degraded: true };
+  const block = firstFencedBlock(raw);
+  if (block && block.trim()) {
+    return { ok: true, value: { art: block.replace(/\n$/, ''), title: 'Untitled' }, degraded: true };
   }
   return { ok: false, error: 'The model did not return the requested JSON format.' };
 }
@@ -250,12 +284,12 @@ export function sanitizeOperations(ops) {
     for (const key of OP_ARGS[raw.op]) {
       const v = raw[key];
       if (v == null) continue;
-      if (typeof v === 'string') clean[key] = v.slice(0, 200);
+      if (typeof v === 'string') clean[key] = clip(v, 200);
       else if (typeof v === 'number' && Number.isFinite(v)) clean[key] = v;
       else if (typeof v === 'boolean') clean[key] = v;
-      else if (key === 'palette' && Array.isArray(v)) clean[key] = v.filter((x) => typeof x === 'string').slice(0, 400).map((x) => x.slice(0, 16));
+      else if (key === 'palette' && Array.isArray(v)) clean[key] = v.filter((x) => typeof x === 'string').slice(0, 400).map((x) => clip(x, 16));
       else if (key === 'map' && typeof v === 'object' && !Array.isArray(v)) {
-        clean[key] = Object.fromEntries(Object.entries(v).slice(0, 64).filter(([, val]) => typeof val === 'string').map(([k, val]) => [k.slice(0, 8), val.slice(0, 16)]));
+        clean[key] = Object.fromEntries(Object.entries(v).slice(0, 64).filter(([, val]) => typeof val === 'string').map(([k, val]) => [clip(k, 8), clip(val, 16)]));
       }
     }
     out.push(clean);
@@ -267,7 +301,7 @@ export function sanitizeOperations(ops) {
 /* --------------------------------------------- generation validation */
 
 function cleanTag(t) {
-  return String(t == null ? '' : t).toLowerCase().replace(/[^\p{L}\p{N} &_-]/gu, '').trim().slice(0, 24);
+  return clip(String(t == null ? '' : t).toLowerCase().replace(/[^\p{L}\p{N} &_-]/gu, '').trim(), 24).trim();
 }
 
 /* A model that double-escapes newlines hands back one long line with literal

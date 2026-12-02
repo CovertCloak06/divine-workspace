@@ -103,7 +103,7 @@ test('style notes, fingerprint and history are bounded and cleaned', () => {
   assert.ok(r.value.styleNotes.startsWith('cute and round') && r.value.styleNotes.length <= 600);
   assert.deepEqual(r.value.fingerprint, {
     count: 3, avgInk: 1, avgSymmetry: 0, avgCols: 20, avgRows: 0, complexity: 5,
-    composition: { ascii: 0.5, evil: 0 }, topChars: [{ ch: '*', share: 0.2 }, { ch: 'a', share: 0.1 }],
+    composition: { ascii: 0.5 }, topChars: [{ ch: '*', share: 0.2 }, { ch: 'a', share: 0.1 }],     // unknown keys are dropped, not kept as 0
   });
   assert.equal(r.value.history.length, 6);
   assert.ok(r.value.history.every((h) => h.role === 'user' || h.role === 'assistant'));

@@ -151,6 +151,7 @@ export async function runJob({
         palette: request.palette,
         maxWidth: Math.max(cfg.limits.maxWidth, 34),
         maxHeight: cfg.limits.maxHeight,
+        maxChars: cfg.limits.maxChars,
       });
       art = r.art;
       applied = r.applied;
