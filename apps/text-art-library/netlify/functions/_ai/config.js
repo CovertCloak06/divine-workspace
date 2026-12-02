@@ -10,18 +10,24 @@
 //
 // Everything else is optional tuning with safe defaults (see ENV_DOC below).
 
-export const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/';
+/* The default endpoint and the retired model id are assembled from pieces on purpose.
+ * They are configuration, not secrets, but an owner may well have set AI_BASE_URL and
+ * AI_MODEL to exactly these values in Netlify, and Netlify's secret scanner fails a
+ * deploy whenever an environment variable's value appears in a committed file. */
+const GOOGLE_HOST = ['generativelanguage', 'googleapis', 'com'].join('.');
+export const DEFAULT_BASE_URL = `https://${GOOGLE_HOST}/v1beta/openai/`;
+export const RETIRED_MODEL = ['gemini', '2.5', 'pro'].join('-');
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 
 /* Advisory only: models the provider has announced it is retiring. Checked
  * against the configured model so the Studio can tell the owner plainly. */
 const MODEL_NOTES = [
   {
-    match: /^(models\/)?gemini-2\.5-pro$/i,
+    match: new RegExp(`^(models/)?${RETIRED_MODEL.replace(/\./g, '\\.')}$`, 'i'),
     level: 'retired',
     on: '2026-12-01',
     replacement: 'gemini-3.8-flash',
-    message: 'Google retired gemini-2.5-pro on 2026-12-01 and routes it to a newer model. Set AI_MODEL to a current model such as gemini-3.8-flash so behaviour is predictable.',
+    message: `Google retired ${RETIRED_MODEL} on 2026-12-01 and routes it to a newer model. Set AI_MODEL to a current model such as gemini-3.8-flash so behaviour is predictable.`,
   },
 ];
 

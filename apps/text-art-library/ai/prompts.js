@@ -59,6 +59,7 @@ export function systemPrompt(params = {}) {
     `- Width is measured in visual columns. Every character counts 1.0 EXCEPT narrow characters  ${[...WOS_NARROW_CHARS].join(' ')}  (0.5 each) and wide characters  ${[...WOS_WIDE_CHARS].join(' ')}  (1.5 each). Spaces count 1.0. Emoji, box-drawing, block, Braille, CJK and symbol characters count 1.0.`,
     `- Keep every row at or under ${target} visual columns. Never exceed ${WOS_HARD_LIMIT}.`,
     '- Spaces and indentation are preserved exactly, so use spaces for deliberate positioning. Do not add trailing spaces.',
+    '- The chat font is proportional for letters and punctuation, so columns built from ASCII characters drift out of line. Box-drawing, block, Braille, emoji and ideographic-space (U+3000) layouts keep their alignment, so prefer them when precise alignment matters and the chosen style allows.',
     '',
     'HOW TO ANSWER',
     'Reply with ONE JSON object and nothing else: no markdown fences, no commentary. Keys:',

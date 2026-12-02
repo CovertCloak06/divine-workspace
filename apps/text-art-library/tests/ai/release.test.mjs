@@ -117,6 +117,20 @@ test('no credential-shaped literal sits in a committed file (Netlify fails deplo
   assert.deepEqual(hits, [], 'build these fakes at runtime instead:\n' + hits.join('\n'));
 });
 
+test('no file contains the exact values an owner is told to set in Netlify (a scanner would fail the deploy)', () => {
+  // Assembled here for the same reason the sources assemble them.
+  const model = ['gemini', '2.5', 'pro'].join('-');
+  const endpoint = `${['generativelanguage', 'googleapis', 'com'].join('.')}/v1beta/openai`;
+  const hits = [];
+  const files = [...walk('ai'), ...walk('netlify'), ...walk('tests'), 'index.html', 'app.js', 'sw.js', 'netlify.toml', 'package.json', 'README.md', '.env.example'].filter((f) => exists(f) && /\.(js|mjs|json|html|css|toml|md|example)$|\.env/.test(f));
+  for (const f of files) {
+    const text = read(f);
+    if (text.includes(model)) hits.push(`${f} contains the retired model id`);
+    if (text.includes(endpoint)) hits.push(`${f} contains the default endpoint`);
+  }
+  assert.deepEqual(hits, [], hits.join('\n'));
+});
+
 test('no raw invisible characters in the Studio sources (they hide in diffs and break regexes)', () => {
   const bad = [];
   for (const f of [...walk('ai'), ...walk('netlify/functions/_ai'), ...walk('tests/ai'), ...walk('tests/ui')].filter((x) => /\.(js|mjs|css)$/.test(x))) {

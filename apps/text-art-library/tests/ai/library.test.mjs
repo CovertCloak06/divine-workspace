@@ -8,6 +8,7 @@ import { handler } from '../../netlify/functions/ai-library.js';
 import { __dump, __keys, __seed, __writesTo, writes } from './_helpers/blobs-stand-in.mjs';
 import { call, setEnv, resetAll, KEY, PASSWORD } from './_helpers/functions.mjs';
 import { hashPassword, newSalt } from '../../netlify/functions/_auth.js';
+import { RETIRED_MODEL } from '../../netlify/functions/_ai/config.js';
 import { startMockProvider } from './_helpers/mock-provider.mjs';
 
 beforeEach(() => {
@@ -506,7 +507,7 @@ test('status: unconfigured is reported plainly; configured never reveals the key
   assert.ok(s.problems.some((p) => /AI_API_KEY/.test(p)));
   assert.equal(s.store, 'frostline-ai');
 
-  setEnv({ AI_MODEL: 'gemini-2.5-pro' });
+  setEnv({ AI_MODEL: RETIRED_MODEL });
   const res = await act('status');
   s = res.json.status;
   assert.equal(s.configured, true);

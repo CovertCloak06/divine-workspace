@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readConfig, publicConfig, modelAdvisory, DEFAULT_BASE_URL } from '../../netlify/functions/_ai/config.js';
+import { readConfig, publicConfig, modelAdvisory, DEFAULT_BASE_URL, RETIRED_MODEL } from '../../netlify/functions/_ai/config.js';
 import { createProvider, upstreamMessage } from '../../netlify/functions/_ai/provider.js';
 import { AiError, CODES, redact, publicError } from '../../netlify/functions/_ai/errors.js';
 import { startMockProvider, okReply } from './_helpers/mock-provider.mjs';
@@ -67,10 +67,13 @@ test('config: publicConfig never contains the key and exposes only the host', ()
 });
 
 test('config: a retired model gets a plain advisory, a current one does not', () => {
-  assert.equal(modelAdvisory('gemini-2.5-pro').level, 'retired');
-  assert.equal(modelAdvisory('models/gemini-2.5-pro').replacement, 'gemini-3.8-flash');
+  assert.equal(modelAdvisory(RETIRED_MODEL).level, 'retired');
+  assert.equal(modelAdvisory(`models/${RETIRED_MODEL}`).replacement, 'gemini-3.8-flash');
+  assert.equal(modelAdvisory(RETIRED_MODEL.toUpperCase()).level, 'retired', 'ids are matched case-insensitively');
+  assert.equal(modelAdvisory(`${RETIRED_MODEL}-x`), null, 'only the exact retired id');
+  assert.match(modelAdvisory(RETIRED_MODEL).message, new RegExp(RETIRED_MODEL.replace(/\./g, '\\.')));
   assert.equal(modelAdvisory('gemini-3.8-flash'), null);
-  assert.equal(publicConfig(readConfig({ AI_API_KEY: KEY, AI_MODEL: 'gemini-2.5-pro' })).advisory.level, 'retired');
+  assert.equal(publicConfig(readConfig({ AI_API_KEY: KEY, AI_MODEL: RETIRED_MODEL })).advisory.level, 'retired');
 });
 
 /* --------------------------------------------------------------- redaction */

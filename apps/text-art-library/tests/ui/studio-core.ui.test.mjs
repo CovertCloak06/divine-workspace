@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { uiSuite, test, okReply, artJson, KEY, PASSWORD } from './harness.mjs';
 import { __dump, __keys, __writesBy } from '../ai/_helpers/blobs-stand-in.mjs';
+import { RETIRED_MODEL } from '../../netlify/functions/_ai/config.js';
 
 const WOLF = '  /\\_/\\\n ( o.o )\n  > ^ <';
 const send = async (page, text) => {
@@ -117,7 +118,7 @@ uiSuite('AI Studio: entry, isolation and honesty', (env) => {
   });
 
   test('a retired model is called out in the Studio', async () => {
-    await env.reset({ env: { AI_MODEL: 'gemini-2.5-pro' } });
+    await env.reset({ env: { AI_MODEL: RETIRED_MODEL } });
     const { page } = await env.studio();
     assert.match(await page.textContent('.ais-chatcol'), /retired gemini-2\.5-pro/);
   });
