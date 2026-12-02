@@ -31,7 +31,7 @@ const MAX_TITLE = 80;
 const MAX_ART = 20000;       // chars — generous for text art, blocks abuse blobs
 const MAX_TAGS = 8;
 const MAX_TAG_LEN = 24;
-const MAX_PIECES_PER_OWNER = 20;   // simple anti-spam cap on live pieces
+const MAX_PIECES_PER_OWNER = 100;  // simple anti-spam cap on live pieces
 
 // Narrow PROHIBITED-content screen — hard legal red lines only (terms that
 // suggest minors in an adult gallery). With no review queue, a match is
