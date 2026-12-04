@@ -4645,3 +4645,115 @@ html body .grid .card {
   }
 }
 /* End wos116 */
+
+/* ============================================================================
+ * wos119 — card footer: thumbs-up (Favorites) + a flag you can actually read.
+ *
+ * (1) FOOTER is a 3-column grid [like | Copy | flag]: Copy stays dead-center
+ *     whatever the side controls' widths, and each side control keeps its own
+ *     natural tap area (a flex "grow" would have stretched the one-tap flag's
+ *     hit area across the card).
+ * (2) FLAG: the old control was a bare 14px yellow square whose text label
+ *     wos60 collapsed to font-size:0 on phones — nobody could tell what it
+ *     was. It is now a flag icon with a visible "flag" caption. The legacy
+ *     .box stays in the DOM (flag code writes to it) but is hidden; the icon
+ *     follows the card's .flagged class instead.
+ * (3) LIKE: ice-blue thumbs-up, outline → filled + glow when liked.
+ * `html body .card …` out-specifies the older !important phone rules.
+ * Presentation only — no behavior changes here.
+ * ========================================================================== */
+html body .card .card-footer {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 4px !important;
+  min-height: 30px !important;
+}
+html body .card .card-footer .copy-btn { margin: 0 !important; justify-self: center; }
+html body .card .card-footer .like-btn { justify-self: start; }
+html body .card .card-footer .flag-corner { justify-self: end; }
+
+html body .card .card-footer .card-act {
+  appearance: none;
+  -webkit-appearance: none;
+  background: none;
+  border: 0;
+  margin: 0;
+  padding: 2px 2px;
+  min-width: 26px;
+  min-height: 28px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px !important;
+  font-family: "Fredoka", "Nunito", sans-serif;
+  font-size: 8.5px !important;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+  text-shadow: 0 1px 1px rgba(0, 10, 30, 0.75);
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  border-radius: 8px;
+  transition: filter 120ms ease, transform 80ms ease;
+}
+html body .card .card-footer .card-act:hover { filter: brightness(1.18); }
+html body .card .card-footer .card-act:active { transform: translateY(1px) scale(0.95); }
+html body .card .card-footer .card-act:focus-visible {
+  outline: 2px solid rgba(160, 225, 255, 0.9);
+  outline-offset: 1px;
+}
+.card-act .ico { width: 15px; height: 15px; fill: currentColor; display: block; }
+.card-act .f { display: none; }
+.flag-ico { display: block; line-height: 0; }
+
+/* like — ice blue; liked = filled + glowing */
+html body .card .card-footer .like-btn { color: var(--fl-ice-bright, #b8ecff); }
+.like-btn[aria-pressed="true"] .o { display: none; }
+.like-btn[aria-pressed="true"] .f { display: inline; }
+html body .card .card-footer .like-btn[aria-pressed="true"] { color: #ffffff; }
+.like-btn[aria-pressed="true"] .ico { filter: drop-shadow(0 0 4px rgba(130, 225, 255, 0.95)); }
+@keyframes fl-like-pop {
+  0%   { transform: scale(1); }
+  45%  { transform: scale(1.38) rotate(-9deg); }
+  100% { transform: scale(1); }
+}
+.like-btn.pop .ico { animation: fl-like-pop 300ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .like-btn.pop .ico { animation: none; }
+  html body .card .card-footer .card-act { transition: none; }
+}
+
+/* flag — amber to report; coral + filled once flagged */
+html body .card .card-footer .flag-corner { color: var(--warn-ink, #ffcf6b) !important; }
+html body .card .card-footer .flag-corner .box { display: none !important; }
+html body .card .card-footer .flag-corner .flag-label { display: block !important; }
+html body .card.flagged .card-footer .flag-corner { color: #ff7d6e !important; }
+.card.flagged .flag-corner .o { display: none; }
+.card.flagged .flag-corner .f { display: inline; }
+
+@media (max-width: 480px) {
+  /* 117px of footer on a 360px phone: shave Copy's side padding so the
+     captions never crowd it. */
+  html body .card .card-footer .copy-btn { padding: 3px 8px !important; }
+}
+@media (min-width: 481px) {
+  html body .card .card-footer .card-act { font-size: 10px !important; min-width: 34px; }
+  .card-act .ico { width: 17px; height: 17px; }
+}
+
+/* Favorites tab (theme strip, right after "All") */
+.theme-tab.favs-tab .ico {
+  width: 11px;
+  height: 11px;
+  fill: currentColor;
+  vertical-align: -1px;
+  margin-right: 4px;
+}
+.theme-tab.favs-tab .f { display: none; }
+.theme-tab.favs-tab.active .o { display: none; }
+.theme-tab.favs-tab.active .f { display: inline; }
+/* End wos119 */

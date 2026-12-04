@@ -584,6 +584,158 @@ function showToast(msg, ms = 2200) {
   t._hideTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
 
+/* ============ wos119: favorites (thumbs-up) ============
+ * A visitor taps the thumbs-up on any card to save that art to their own
+ * Favorites tab. Stored per DEVICE in localStorage (there are no accounts —
+ * same model as "my art"), as an ordered id list, oldest → newest.
+ *
+ * NOT to be confused with 'frostline:favorites' further down: that key is the
+ * EDITOR's favorite *characters* for the draw brush. This one is favorite *art*.
+ * The two never touch each other's storage.
+ *
+ * Safety properties:
+ *  - Ids are never pruned automatically. If the library fails to load (or a
+ *    piece is briefly missing) a prune would silently erase someone's
+ *    favorites; unknown ids are simply not rendered.
+ *  - Every toggle is read-modify-write against localStorage, never a write of
+ *    an in-memory copy, so two open tabs can't overwrite each other's likes. */
+const LIKED_KEY = 'frostline:liked-art';
+const LIKED_HINT_KEY = 'frostline:liked-hint';
+const LIKED_MAX = 1000;
+const LIKE_SVG = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+  + '<path class="o" d="M9 21h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2zM9 9l4.34-4.34L12 10h9v2l-3 7H9V9zM1 9h4v12H1z"/>'
+  + '<path class="f" d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/>'
+  + '</svg>';
+const FLAG_SVG = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+  + '<path class="o" d="M14.4 6L14 4H5v17h2v-7h5.6l.4 2h7V6h-5.6zm3.6 8h-4l-.4-2H7V6h5l.4 2H18v6z"/>'
+  + '<path class="f" d="M14.4 6L14 4H5v17h2v-7h5.6l.4 2h7V6z"/>'
+  + '</svg>';
+
+let likedCache = null;   // string[] — refreshed from storage on toggle / cross-tab change
+
+function readLiked() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(LIKED_KEY) || '[]');
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
+  } catch { return []; }
+}
+function likedIds() {
+  if (likedCache === null) likedCache = readLiked();
+  return likedCache;
+}
+function isLiked(id) { return likedIds().includes(id); }
+
+/* Add or remove one id. Returns false if the browser refused the write
+ * (blocked/full storage) so the caller can leave the button unchanged. */
+function setLiked(id, on) {
+  const cur = readLiked().filter((x) => x !== id);   // fresh read: no lost updates
+  if (on) cur.push(id);                              // newest last
+  const next = cur.length > LIKED_MAX ? cur.slice(cur.length - LIKED_MAX) : cur;
+  try { localStorage.setItem(LIKED_KEY, JSON.stringify(next)); }
+  catch { return false; }
+  likedCache = next;
+  return true;
+}
+
+/* Count of favorites that still exist in the live library (a deleted piece's
+ * id stays stored but must not inflate the tab badge). Before the library has
+ * loaded, show the stored count rather than flashing 0. */
+function liveLikedCount() {
+  const lib = state.merged || [];
+  const ids = likedIds();
+  if (!lib.length) return ids.length;
+  const set = new Set(ids);
+  let n = 0;
+  for (const p of lib) if (p && !p.draft && set.has(p.id)) n++;
+  return n;
+}
+
+/* One wording for the tab AND the active-theme pill: bare at zero, counted after. */
+function favoritesLabel() {
+  const n = liveLikedCount();
+  return n ? `favorites (${n})` : 'favorites';
+}
+
+function paintLike(btn, on) {
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  const msg = on ? 'Remove from favorites' : 'Add to favorites';
+  btn.setAttribute('aria-label', msg);
+  btn.title = msg;
+  const label = btn.querySelector('.act-label');
+  if (label) label.textContent = on ? 'liked' : 'like';
+}
+
+function onLikeClick(p, btn) {
+  const wasLiked = isLiked(p.id);
+  if (!setLiked(p.id, !wasLiked)) {
+    showToast('Could not save — this browser is blocking storage');
+    return;
+  }
+  paintLike(btn, !wasLiked);
+  if (!wasLiked) {
+    btn.classList.remove('pop');
+    void btn.offsetWidth;              // restart the animation on rapid re-likes
+    btn.classList.add('pop');
+    // One quiet pointer to the Favorites tab, the first time ever — then silence.
+    try {
+      if (!localStorage.getItem(LIKED_HINT_KEY)) {
+        localStorage.setItem(LIKED_HINT_KEY, '1');
+        showToast('Saved to your Favorites tab', 2600);
+      }
+    } catch { /* storage blocked — the button state already shows it worked */ }
+  }
+  // In the Favorites view an un-like leaves the card where it is (so an
+  // accidental tap can be undone) — it drops out the next time the view renders.
+  syncFavoritesTab();
+  syncActiveThemeChip();
+}
+
+/* The Favorites tab: always present (so the feature is discoverable), placed
+ * right after "All" so it is visible without scrolling the strip. The strip is
+ * rebuilt from scratch whenever the theme list refreshes, so this is called
+ * from syncFlaggedTab() — the same hook the admin Flagged tab uses. */
+function syncFavoritesTab() {
+  if (!els.themeTabs) return;
+  let tab = els.themeTabs.querySelector('.theme-tab.favs-tab');
+  if (!tab) {
+    tab = document.createElement('button');
+    tab.type = 'button';
+    tab.className = 'theme-tab favs-tab';
+    tab.dataset.tag = '__favs';
+    tab.setAttribute('role', 'tab');
+    tab.addEventListener('click', () => {
+      setActiveTag(state.activeTag === '__favs' ? 'all' : '__favs');
+    });
+    const first = els.themeTabs.firstElementChild;
+    els.themeTabs.insertBefore(tab, first ? first.nextSibling : null);
+    setTimeout(updateStripArrows, 0);   // strip got wider — recompute the ice arrows
+  }
+  const text = favoritesLabel();
+  if (tab.dataset.label !== text) {
+    tab.dataset.label = text;
+    tab.innerHTML = LIKE_SVG;
+    const span = document.createElement('span');
+    span.textContent = text;
+    tab.appendChild(span);
+  }
+  const on = state.activeTag === '__favs';
+  tab.classList.toggle('active', on);
+  if (on) tab.setAttribute('aria-selected', 'true');
+  else tab.removeAttribute('aria-selected');
+}
+
+// Another open tab of the app changed the list — pick it up.
+window.addEventListener('storage', (e) => {
+  if (e.key !== LIKED_KEY) return;
+  likedCache = null;
+  syncFavoritesTab();
+  for (const b of document.querySelectorAll('.like-btn[data-id]')) {
+    paintLike(b, isLiked(b.dataset.id));
+  }
+  if (state.activeTag === '__favs') render();
+});
+/* ============ end wos119 favorites ============ */
+
 /* ============ 04  State + boot ============ */
 const state = {
   bundled: [],           // copy of ART (seed/backup only — never overrides runtime)
@@ -610,7 +762,8 @@ async function boot() {
     state.query = sess.query;
     els.search.value = sess.query;
   }
-  if (sess.activeTag && (TAGS.includes(sess.activeTag) || sess.activeTag === '__flagged')) {
+  if (sess.activeTag && (TAGS.includes(sess.activeTag) || sess.activeTag === '__flagged'
+      || sess.activeTag === '__favs')) {
     state.activeTag = sess.activeTag;
   }
 
@@ -982,7 +1135,7 @@ async function saveTagsManager() {
   }
   // If the active tab was deleted, fall back to All (special tabs excepted).
   if (state.activeTag !== 'all' && state.activeTag !== '__mine' && state.activeTag !== 'flagged'
-      && !tags.includes(state.activeTag)) {
+      && state.activeTag !== '__favs' && !tags.includes(state.activeTag)) {
     state.activeTag = 'all';
   }
 
@@ -1155,6 +1308,7 @@ function syncActiveThemeChip() {
   const flagCount = liveFlagCount();
   // wos93: human labels for the submission destinations (not raw __ tags).
   const label = t === '__mine' ? 'my art'
+    : t === '__favs' ? favoritesLabel()
     : flagged ? `flagged (${flagCount})` : t;
   els.activeThemeLabel.textContent = label;
 }
@@ -1217,6 +1371,7 @@ function syncFlaggedTab() {
       tabFlagged.remove();
     }
   }
+  syncFavoritesTab();   // wos119
   syncActiveThemeChip();
 }
 
@@ -1307,6 +1462,10 @@ function filtered() {
     list = list.filter((p) => p && !p.draft);
     if (state.activeTag === '__flagged') {
       list = list.filter((p) => p.id in state.flags);
+    } else if (state.activeTag === '__favs') {
+      // wos119: this device's favorites, most recently liked first.
+      const rank = new Map(likedIds().map((id, i) => [id, i]));
+      list = list.filter((p) => rank.has(p.id)).sort((a, b) => rank.get(b.id) - rank.get(a.id));
     } else if (state.activeTag !== 'all') {
       list = list.filter((p) => Array.isArray(p.tags) && p.tags.includes(state.activeTag));
     }
@@ -1416,9 +1575,11 @@ function render() {
     // never claim the gallery is empty before the data has arrived.
     renderEmpty(!state.booted
       ? '❄ Gathering the gallery — one snowflake at a time…'
-      : (state.query || state.activeTag !== 'all'
-        ? 'No art matches.'
-        : 'Fresh snow! Be the first to submit some art. ❄'));
+      : (state.activeTag === '__favs' && !state.query.trim()
+        ? 'No favorites yet — tap the thumbs-up on any art to save it here. ❄'
+        : (state.query || state.activeTag !== 'all'
+          ? 'No art matches.'
+          : 'Fresh snow! Be the first to submit some art. ❄')));
     return;
   }
   els.grid.innerHTML = '';
@@ -1555,6 +1716,19 @@ function renderCard(p) {
   // compatibility. (wos107: no card risk badge either — the verdict lives in
   // the lightbox game view and the copy toast.)
 
+  // wos119: thumbs-up (left) — saves this art to the visitor's Favorites tab.
+  const like = document.createElement('button');
+  like.type = 'button';
+  like.className = 'like-btn card-act';
+  like.dataset.id = p.id;
+  like.innerHTML = LIKE_SVG + '<span class="act-label"></span>';
+  paintLike(like, isLiked(p.id));
+  like.addEventListener('click', (e) => {
+    e.stopPropagation();           // don't open the lightbox
+    onLikeClick(p, like);
+  });
+  footer.appendChild(like);
+
   // copy (center). Text-only so the glyph can't change the footer height.
   const copy = document.createElement('button');
   copy.className = 'copy-btn';
@@ -1567,7 +1741,21 @@ function renderCard(p) {
 
   // flag corner (right)
   const flag = document.createElement('span');
-  flag.className = 'flag-corner';
+  flag.className = 'flag-corner card-act';
+  // wos119: a real flag icon + visible caption. The old bare yellow square had
+  // its label hidden on phones, so nobody could tell what it was. The .box
+  // below stays in the DOM (toggleFlag/applyFlagDom/quickReportArt write to
+  // it) but CSS hides it — the icon's look follows the card's .flagged class.
+  flag.setAttribute('role', 'button');
+  flag.tabIndex = 0;
+  flag.title = 'Flag this art as broken';
+  flag.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flag.click(); }
+  });
+  const flagIco = document.createElement('span');
+  flagIco.className = 'flag-ico';
+  flagIco.innerHTML = FLAG_SVG;
+  flag.appendChild(flagIco);
   const box = document.createElement('span');
   box.className = 'box';
   box.textContent = (p.id in state.flags) ? '🚩' : '';
@@ -2239,7 +2427,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos118';
+const APP_VERSION = 'wos120';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
