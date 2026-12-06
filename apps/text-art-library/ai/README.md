@@ -203,9 +203,13 @@ while keeping the old history. It is independent of the gallery's own backups in
 ## Tests
 
 ```
-npm run test:ai   # unit, engine, pipeline, library, release hygiene (no browser)
-npm run test:ui   # real Chromium against the real function files (needs Playwright)
+npm run test:ai   # 379 tests: unit, engine, pipeline, library, release hygiene (no browser)
+npm run test:ui   # 72 tests: real Chromium against the real function files (needs Playwright)
 ```
+
+Both are zero-dependency (`node:test`); the browser tests skip themselves when Playwright is
+not installed. Fixes made after the security audit and code review each have a test that
+fails without the fix (checked by reverting the fix and watching the test go red).
 
 The provider adapter is tested over real sockets against a local mock; the function files
 run in-process against an in-memory Blobs stand-in (which can also fail an operation or answer
