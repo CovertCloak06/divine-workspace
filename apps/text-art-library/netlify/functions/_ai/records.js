@@ -12,6 +12,9 @@ import { AiError, CODES } from './errors.js';
 import { isValidId } from './store.js';
 
 export const MAX_REVISIONS = 50;
+/* Revision keys are zero-padded to six digits so they list in order, and the counter stops
+ * where the padding does (a seven-digit key would sort before a six-digit one). */
+export const MAX_REVISION_NUMBER = 999_999;
 /* Written when a backup brings an artwork back without its history. A real
  * revision from the same backup is allowed to replace it. */
 export const IMPORT_NOTE = 'Imported from backup';
@@ -19,6 +22,7 @@ export const MAX_TURNS = 200;
 export const MAX_PROFILE_REFS = 12;
 
 export { cleanText };
+export const TITLE_LIMIT = 80;
 
 const LIMIT = { title: 80, description: 400, note: 200, tag: 24, tags: 8, turn: 2000, profileName: 60, profileNotes: 600 };
 
@@ -175,7 +179,7 @@ export function buildRevision(artwork, { n, now, note, restoredFrom = null }) {
 export function sanitizeRevisionInput(r, { maxChars }) {
   if (!r || typeof r !== 'object') throw bad('revision must be an object.');
   const n = Number(r.n);
-  if (!Number.isInteger(n) || n < 1 || n > 1_000_000) throw bad('revision number is invalid.');
+  if (!Number.isInteger(n) || n < 1 || n > MAX_REVISION_NUMBER) throw bad('revision number is invalid.');
   const base = sanitizeArtworkInput(r, { maxChars });
   return {
     n,

@@ -12,12 +12,13 @@ import { readConfig, publicConfig } from './config.js';
 import { AiError, CODES } from './errors.js';
 import { createProvider } from './provider.js';
 import { readUsage } from './usage.js';
+import { clip } from '../../../ai/sanitize.js';
 import { pollJob } from './jobs.js';
 import {
   KEY, PREFIX, STORE_NAME, getJSON, putJSON, listKeys, mapLimit, newId, isValidId,
 } from './store.js';
 import {
-  MAX_REVISIONS, MAX_TURNS, IMPORT_NOTE, cleanText, sanitizeArtworkInput, buildArtwork, summarizeArtwork,
+  MAX_REVISIONS, MAX_REVISION_NUMBER, TITLE_LIMIT, MAX_TURNS, IMPORT_NOTE, cleanText, sanitizeArtworkInput, buildArtwork, summarizeArtwork,
   buildRevision, sanitizeRevisionInput, contentChanged, sanitizeTurns, sanitizeConversationImport,
   sanitizeProfileInput, sanitizeSettings,
 } from './records.js';
@@ -29,6 +30,21 @@ function needId(body, field = 'id') {
   if (!isValidId(body[field])) throw bad(`${field} is missing or invalid.`);
   return body[field];
 }
+
+/* Optimistic concurrency: when the browser says which version it was looking at and the
+ * record has moved on, refuse instead of silently overwriting someone else's change. */
+function checkVersion(record, body) {
+  if (body.expectedVersion == null) return;
+  const expected = Number(body.expectedVersion);
+  if (!Number.isInteger(expected)) throw bad('expectedVersion must be a whole number.');
+  if (record.version !== expected) {
+    throw new AiError(CODES.CONFLICT, 'This artwork was changed somewhere else. Reload it to see the latest version.', { details: { current: record } });
+  }
+}
+
+/* Revision keys sorted by their number, oldest first. */
+const revisionNumber = (key) => Number(key.slice(key.lastIndexOf('/') + 1));
+const byRevision = (keys) => keys.slice().sort((a, b) => revisionNumber(a) - revisionNumber(b));
 
 /* ------------------------------------------------------------------ status */
 
@@ -55,9 +71,13 @@ async function loadArtwork(store, id) {
   return a;
 }
 
+/* Housekeeping after a save. The save has already happened, so a failure here must not make it
+ * look as though it did not (the editor would save again and get a second copy). */
 async function pruneRevisions(store, id) {
-  const keys = (await listKeys(store, KEY.revisionPrefix(id))).sort();
-  for (const old of keys.slice(0, Math.max(0, keys.length - MAX_REVISIONS))) await store.delete(old);
+  try {
+    const keys = byRevision(await listKeys(store, KEY.revisionPrefix(id)));
+    for (const old of keys.slice(0, Math.max(0, keys.length - MAX_REVISIONS))) await store.delete(old);
+  } catch { /* the next save tidies up */ }
 }
 
 /* Create or update. Writes the revision before the artwork, so a failure in
@@ -75,6 +95,9 @@ async function writeArtwork(store, { id, input, expectedVersion, note, restoredF
   const changed = !existing || contentChanged(existing, draft);
   if (changed) {
     revision += 1;
+    if (revision > MAX_REVISION_NUMBER) {
+      throw new AiError(CODES.CONFLICT, 'This artwork has used up its history numbers. Duplicate it to carry on from here.');
+    }
     draft.revision = revision;
     await putJSON(store, KEY.revision(id, revision), buildRevision(draft, { n: revision, now, note: note || (existing ? 'Edited' : 'Created'), restoredFrom }));
   }
@@ -138,7 +161,7 @@ async function duplicate(body, { store, now, cfg }) {
   const src = await loadArtwork(store, needId(body));
   const input = sanitizeArtworkInput({
     ...src,
-    title: `${src.title} (copy)`,
+    title: `${clip(src.title, TITLE_LIMIT - ' (copy)'.length).trimEnd()} (copy)`,       // room for the suffix, so it is never cut off
     source: { ...src.source, kind: 'duplicate', duplicatedFrom: src.id },
   }, cfg.limits);
   const artwork = await writeArtwork(store, { id: newId('ai', now), input, note: `Duplicated from "${src.title}"`, now });
@@ -157,6 +180,7 @@ async function favorite(body, { store, now }) {
  * text: any later edit withdraws it (see buildArtwork). */
 async function verify(body, { store, now }) {
   const a = await loadArtwork(store, needId(body));
+  checkVersion(a, body);
   const verified = body.state === 'verified';
   a.verification = verified
     ? { state: 'verified', at: now, note: cleanText(body.note, 200), artHash: a.artHash }
@@ -169,6 +193,7 @@ async function verify(body, { store, now }) {
 
 async function markPublished(body, { store, now }) {
   const a = await loadArtwork(store, needId(body));
+  checkVersion(a, body);
   const pieceId = needId(body, 'pieceId');
   a.publishedPieceId = pieceId;
   a.publishedAt = now;
@@ -183,7 +208,7 @@ async function markPublished(body, { store, now }) {
 
 async function revisions(body, { store }) {
   const id = needId(body);
-  const keys = (await listKeys(store, KEY.revisionPrefix(id))).sort().reverse();
+  const keys = byRevision(await listKeys(store, KEY.revisionPrefix(id))).reverse();
   const items = (await mapLimit(keys, 10, (k) => getJSON(store, k))).filter(Boolean).map((r) => ({
     n: r.n, at: r.at, title: r.title, note: r.note, restoredFrom: r.restoredFrom,
     preview: r.art.split('\n').slice(0, 4).join('\n').slice(0, 300),
@@ -307,7 +332,7 @@ async function exportPart(body, { store }) {
   const section = body.section;
   if (section === 'revisions') {
     const id = needId(body);
-    const keys = (await listKeys(store, KEY.revisionPrefix(id))).sort();
+    const keys = byRevision(await listKeys(store, KEY.revisionPrefix(id)));
     return { section, id, items: (await mapLimit(keys, 10, (k) => getJSON(store, k))).filter(Boolean) };
   }
   if (!SECTIONS.includes(section)) throw bad(`section must be one of: ${[...SECTIONS, 'revisions'].join(', ')}.`);
@@ -326,8 +351,9 @@ async function exportPart(body, { store }) {
  * damaged or hand-edited backup cannot put a malformed record in the store. */
 async function importPart(body, { store, now, cfg }) {
   const section = body.section;
-  const items = Array.isArray(body.items) ? body.items.slice(0, PAGE * 2) : null;
-  if (!items) throw bad('items must be a list.');
+  if (!Array.isArray(body.items)) throw bad('items must be a list.');
+  if (body.items.length > PAGE * 2) throw bad(`Too many items in one import call (${body.items.length}; the most is ${PAGE * 2}). Send them in smaller pages.`);
+  const items = body.items;
   const overwrite = body.overwrite === true;
   let imported = 0;
   const skipped = [];
@@ -342,9 +368,12 @@ async function importPart(body, { store, now, cfg }) {
         const input = sanitizeArtworkInput({ ...raw, source: { ...(raw.source || {}), kind: 'import' } }, cfg.limits);
         // Keep the revision counter the backup recorded (never lower than what is
         // already here), so a later save cannot overwrite an imported revision.
-        const claimed = Number.isInteger(raw.revision) && raw.revision >= 1 && raw.revision <= 1_000_000 ? raw.revision : 1;
+        const claimed = Number.isInteger(raw.revision) && raw.revision >= 1 && raw.revision < MAX_REVISION_NUMBER ? raw.revision : 1;
         const rec = buildArtwork({ id: raw.id, input, existing: null, now, revision: Math.max(claimed, existing ? existing.revision : 1) });
         rec.version = existing ? existing.version + 1 : 1;
+        // Replacing an artwork with different content gives that content a revision of its own;
+        // otherwise the newest entry in its history would still show the text it replaced.
+        if (existing && contentChanged(existing, rec) && rec.revision < MAX_REVISION_NUMBER) rec.revision += 1;
         rec.createdAt = Number(raw.createdAt) > 0 ? Number(raw.createdAt) : now;
         const v = raw.verification;
         if (v && v.state === 'verified' && v.artHash === rec.artHash) {
@@ -366,7 +395,10 @@ async function importPart(body, { store, now, cfg }) {
   } else if (section === 'revisions') {
     const id = needId(body, 'artworkId');
     const art = await getJSON(store, KEY.artwork(id));
-    if (!art) throw notFound('The artwork these revisions belong to');
+    if (!art) {
+      // Its artwork was skipped or rejected earlier in this restore: report it, and let the rest carry on.
+      return { section, imported: 0, skipped: [], rejected: [{ id, reason: 'its artwork is not in the library, so its history was not restored' }] };
+    }
     let highest = art.revision;
     for (const raw of items) {
       try {
@@ -379,6 +411,7 @@ async function importPart(body, { store, now, cfg }) {
       } catch (err) { rejected.push({ n: raw && raw.n, reason: err instanceof AiError ? err.message : 'invalid record' }); }
     }
     if (highest > art.revision) await putJSON(store, KEY.artwork(id), { ...art, revision: highest });
+    if (imported) await pruneRevisions(store, id);
   } else if (section === 'conversations') {
     for (const raw of items) {
       try {

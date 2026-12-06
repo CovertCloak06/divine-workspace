@@ -481,7 +481,12 @@ test('a damaged or hostile backup cannot put a malformed record in the store', a
   assert.ok(__keys('frostline-ai').every((k) => /^(artwork|revisions|favorites|conversations|style-profiles|settings)\//.test(k)), 'only expected key families exist');
   assert.equal((await act('import', { section: 'bogus', items: [] })).status, 400);
   assert.equal((await act('import', { section: 'artwork' })).status, 400);
-  assert.equal((await act('import', { section: 'revisions', artworkId: 'ai-nope', items: [] })).status, 404);
+  // history for an artwork that is not here is reported, not an error that would stop the whole restore
+  const orphan = await act('import', { section: 'revisions', artworkId: 'ai-nope', items: [{ n: 1, title: 't', art: 'x' }] });
+  assert.equal(orphan.status, 200);
+  assert.equal(orphan.json.imported, 0);
+  assert.equal(orphan.json.rejected.length, 1);
+  assert.deepEqual(__keys('frostline-ai', 'revisions/ai-nope'), []);
 });
 
 test('export is paged so a response can never grow without bound', async () => {

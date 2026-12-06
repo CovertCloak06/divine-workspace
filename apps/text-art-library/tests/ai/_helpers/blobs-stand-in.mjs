@@ -80,6 +80,7 @@ export function getStore(arg) {
     },
     async list({ prefix = '' } = {}) {
       access.reads += 1;
+      maybeFail('list', prefix);
       return { blobs: [...data.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) };
     },
   };
