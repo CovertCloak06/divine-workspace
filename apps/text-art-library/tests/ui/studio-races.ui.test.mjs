@@ -298,12 +298,21 @@ uiSuite('AI Studio: a request in flight, and things done twice', (env) => {
     await page.waitForSelector('#ais-panel-library .ais-item');
     await page.click('#ais-panel-library .ais-item >> text=Open');
     await page.waitForSelector('#ais-panel-create:not([hidden])');
+    // the first chat save is slow, so the second line is sent while it is still in flight
+    let firstAppend = true;
+    await page.route((url) => url.pathname.endsWith('/ai-library'), async (route) => {
+      if ((route.request().postData() || '').includes('"action":"conversation-append"') && firstAppend) {
+        firstAppend = false;
+        await new Promise((r) => setTimeout(r, 900));
+      }
+      await route.continue();
+    });
     await page.fill('#ais-prompt', 'center it');
     await page.click('#ais-send');
     await page.fill('#ais-prompt', 'trim the extra margins');
     await page.click('#ais-send');
     await page.waitForFunction(() => document.querySelectorAll('.ais-msg.assistant').length >= 3);
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(2200);
     const chats = __keys('frostline-ai', 'conversations/');
     assert.equal(chats.length, 1, 'one conversation, not one per request');
     const turns = JSON.parse(__dump('frostline-ai')[chats[0]]).turns.map((t) => `${t.role}: ${t.content}`);
