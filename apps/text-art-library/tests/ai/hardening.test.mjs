@@ -15,7 +15,7 @@ import { readUsage, reserveUnits } from '../../netlify/functions/_ai/usage.js';
 import { normalizeRequest } from '../../ai/schema.js';
 import { readConfig } from '../../netlify/functions/_ai/config.js';
 import { aiStore, KEY as K, isValidId } from '../../netlify/functions/_ai/store.js';
-import { __keys, __failNext, access } from './_helpers/blobs-stand-in.mjs';
+import { __keys, __dump, __failNext, __serveStale, access, opened } from './_helpers/blobs-stand-in.mjs';
 import { call, setEnv, resetAll, installWorkerRouter, event } from './_helpers/functions.mjs';
 import { startMockProvider, okReply, artJson } from './_helpers/mock-provider.mjs';
 
@@ -318,4 +318,93 @@ test('a job that did reach the model keeps its units spent, whether it succeeded
   assert.ok(mock.requests.length >= 1, 'the provider was called');
   assert.equal(JSON.parse(await aiStore().get(K.job(bad.job.id))).status, 'error');
   assert.equal(await usedNow(bad.now), 2, 'a failed call may still have cost something, so it stays counted');
+});
+
+/* ------------------------------------------------------------- how the store is opened */
+
+test('the AI store is opened by name only, because strong consistency is not available to Lambda-style functions', async () => {
+  aiStore();
+  // `consistency: 'strong'` makes every read and write throw BlobsConsistencyError under connectLambda():
+  // that SDK call sets no uncached edge URL (see the comment on aiStore()). Do not "fix" this by asking for it.
+  assert.equal(opened.at(-1), 'frostline-ai');
+
+  // run the whole path: endpoint, worker, poll, library
+  const res = await call(generate, { body: { prompt: 'wolf' } });
+  await router.settle();
+  await call(library, { body: { action: 'job', id: res.json.jobId } });
+  await call(library, { body: { action: 'status' } });
+  for (const o of opened) {
+    const name = typeof o === 'string' ? o : o.name;
+    assert.ok(name === 'frostline-ai' || name === 'frostline', `unexpected store ${name}`);   // _auth.js reads the production password record
+    assert.equal(typeof o, 'string', 'opened by name, with no options that could fail on a read');
+  }
+});
+
+/* ------------------------------------- storage that answers with an older copy (eventual consistency) */
+
+test('a claim whose own write has not reached the reader yet still goes ahead, after looking again', async () => {
+  const { job, token, now } = await queued();
+  const key = K.job(job.id);
+  const unclaimed = await aiStore().get(key);
+  __serveStale(key, unclaimed, 1 + 2);                    // the read before the write, then two after it, are all the old copy
+  let waits = 0;
+  const got = await claimJob(aiStore(), job.id, token, { now, deadlineMs: 60_000, sleep: async () => { waits += 1; } });
+  assert.ok(got, 'carried on: nothing says anyone else holds it');
+  assert.equal(got.status, 'running');
+  assert.equal(waits, 2, 'it looked again twice before the real copy turned up');
+
+  // the old copy never goes away: it waits its few turns, then carries on
+  const second = await queued();
+  __serveStale(K.job(second.job.id), await aiStore().get(K.job(second.job.id)), 1000);
+  waits = 0;
+  assert.ok(await claimJob(aiStore(), second.job.id, second.token, { now: second.now, deadlineMs: 60_000, sleep: async () => { waits += 1; } }));
+  assert.equal(waits, 3, 'a bounded number of looks');
+});
+
+test('seeing another invocation\'s claim marker is the one thing that makes a claim stand down', async () => {
+  const { job, token, now } = await queued();
+  const key = K.job(job.id);
+  const other = { ...JSON.parse(await aiStore().get(key)), status: 'running', tokenHash: null, runId: 'someone-elses-run' };
+  __serveStale(key, other, 1000, { after: 1 });          // our first read is the real record, every read after our write shows theirs
+  let waits = 0;
+  const got = await claimJob(aiStore(), job.id, token, { now, deadlineMs: 60_000, sleep: async () => { waits += 1; } });
+  assert.equal(got, null);
+  assert.equal(waits, 0, 'no waiting once there is positive evidence');
+});
+
+test('the worker writes its own record: a stale copy of the job never turns a claimed job back into an unclaimed one', async () => {
+  const j = await reservedJob({}, 1);
+  const key = K.job(j.job.id);
+  const unclaimed = await aiStore().get(key);
+  __serveStale(key, unclaimed, 10_000);                  // every read of the job shows the pre-claim record
+  await j.run();
+  const rec = JSON.parse(__dump('frostline-ai')[key]);          // what is really stored, not what the stale layer shows
+  assert.equal(rec.status, 'done');
+  assert.equal(rec.tokenHash, null, 'the single-use token stays used');
+  assert.ok(rec.runId, 'and the claim marker is kept');
+  assert.equal(rec.results.length, 1);
+  assert.equal(rec.results[0].ok, true);
+  assert.equal(rec.progress.done, 1);
+});
+
+test('a worker that cannot see its job at first keeps looking for a while', async () => {
+  const cfg = readConfig(process.env);
+  const j = await reservedJob({}, 1);
+  const key = K.job(j.job.id);
+  const text = await aiStore().get(key);
+  await aiStore().delete(key);
+  let sleeps = 0;
+  const sleep = async (ms) => { sleeps += 1; if (sleeps === 6) await aiStore().set(key, text); assert.equal(ms, 1000); };
+  const got = await claimJob(aiStore(), j.job.id, j.token, { now: j.now, deadlineMs: cfg.jobDeadlineMs, retryMissing: 15, retryMs: 1000, sleep });
+  assert.ok(got, 'found it on the sixth look');
+  assert.equal(sleeps, 6 + 0, 'and did not keep waiting after that');
+});
+
+test('the worker itself waits for a job it cannot see yet, instead of giving up on the first look', async () => {
+  const j = await reservedJob({}, 1);
+  const key = K.job(j.job.id);
+  __serveStale(key, null, 3);                              // "not there" for the first three reads
+  await j.run();                                           // (real one-second waits between looks)
+  assert.equal(JSON.parse(__dump('frostline-ai')[key]).status, 'done');
+  assert.equal(mock.requests.length >= 1, true);
 });

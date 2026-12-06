@@ -150,6 +150,7 @@ const HINTS = {
   AI_BLOCKED: 'The AI declined this request. Try describing it differently.',
   AI_BAD_RESPONSE: 'The AI answered in a way that could not be used. Try again, or rephrase.',
   AI_TRUNCATED: 'The AI ran out of room before finishing. Ask for something simpler.',
+  AI_STALE: 'The library is still catching up with your last save. Wait a few seconds and try again.',
   UNAUTHORIZED: 'Your editor session is no longer valid. Lock and unlock the editor, then try again.',
   NETWORK: 'Could not reach the server. Check your connection and try again.',
   NOT_DEPLOYED: 'The AI Studio functions are not deployed on this site yet.',

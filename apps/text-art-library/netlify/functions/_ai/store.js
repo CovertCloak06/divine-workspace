@@ -47,9 +47,21 @@ export const PREFIX = Object.freeze({
   usage: 'usage/',
 });
 
+/* Opened by name only, deliberately. Netlify Blobs reads are eventually consistent (a write can take
+ * up to a minute to show up everywhere), and `consistency: 'strong'` would be the cure, but it needs
+ * an "uncached" edge URL that connectLambda() does not provide (checked in @netlify/blobs 8.2.0 and
+ * 11.1.12): asking for it makes every operation throw BlobsConsistencyError in the Lambda-style
+ * functions this app uses. So the code is written to tolerate a late read instead:
+ *   - a job claim is only given up on positive evidence of another claimer (jobs.js claimJob);
+ *   - the background worker writes whole job records from memory, never read-modify-write (the
+ *     worker is the only writer of a running job);
+ *   - a write that carries expectedVersion refuses to build on a read that is OLDER than that
+ *     version (library.js loadFresh) instead of overwriting newer data or reusing a revision number. */
 export function aiStore() {
   return getStore(STORE_NAME);
 }
+
+export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /* `<prefix>-<time base36>-<10 hex>`: sortable by creation time, URL and key safe. */
 export function newId(prefix, now = Date.now()) {

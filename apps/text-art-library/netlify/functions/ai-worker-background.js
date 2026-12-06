@@ -12,8 +12,8 @@ import { readConfig } from './_ai/config.js';
 import { AiError, CODES, logEvent } from './_ai/errors.js';
 import { createProvider } from './_ai/provider.js';
 import { runJob } from './_ai/engine.js';
-import { aiStore, KEY, isValidId } from './_ai/store.js';
-import { claimJob, updateJob, failJob } from './_ai/jobs.js';
+import { aiStore, KEY, isValidId, putJSON } from './_ai/store.js';
+import { claimJob, applyFailure } from './_ai/jobs.js';
 import { releaseUnits } from './_ai/usage.js';
 
 const ACCEPTED = { statusCode: 202 };
@@ -31,8 +31,14 @@ export const handler = async (event) => {
     if (!/^[0-9a-f]{48}$/.test(token) || !isValidId(jobId)) return ACCEPTED;
     store = aiStore();
 
-    const job = await claimJob(store, jobId, token, { now: Date.now(), deadlineMs: cfg.jobDeadlineMs, retryMissing: 5 });
+    // A job the endpoint has only just written may not be visible to this invocation yet.
+    const job = await claimJob(store, jobId, token, { now: Date.now(), deadlineMs: cfg.jobDeadlineMs, retryMissing: 15, retryMs: 1000 });
     if (!job) return ACCEPTED;                      // unknown job, wrong token or already claimed
+
+    // From here this invocation is the only writer of the job, so it keeps the record in memory and
+    // writes it whole. Reading it back from storage first would risk building on an older copy
+    // (storage reads can lag) and writing the claimed job back as unclaimed.
+    const save = () => putJSON(store, KEY.job(job.id), job);
 
     // Units are reserved when the job is created. If the model was never called, nothing was
     // spent, so they go back (best effort: the guard is a guard rail, not a meter).
@@ -54,30 +60,31 @@ export const handler = async (event) => {
       // Progress writes are queued so two finishing variations cannot interleave.
       let chain = Promise.resolve();
       const onProgress = (p) => {
-        chain = chain.then(() => updateJob(store, job.id, (j) => {
-          j.results = p.results;
-          j.progress = { total: p.total, done: p.done };
-          j.usage = p.usage;
-          j.heartbeatAt = Date.now();
-        })).catch(() => {});
+        chain = chain.then(() => {
+          job.results = p.results;
+          job.progress = { total: p.total, done: p.done };
+          job.usage = p.usage;
+          job.heartbeatAt = Date.now();
+          return save();
+        }).catch(() => {});
         return chain;
       };
 
       const out = await runJob({ request, provider, cfg, deadlineAt: job.deadlineAt, onProgress });
       modelReached = true;
       await chain;
-      await updateJob(store, job.id, (j) => {
-        j.status = out.ok ? 'done' : 'error';
-        j.results = out.results;
-        j.usage = out.usage;
-        j.error = out.ok ? null : out.error;
-        j.progress = { total: j.progress.total, done: out.results.length };
-        j.finishedAt = Date.now();
-      });
+      job.status = out.ok ? 'done' : 'error';
+      job.results = out.results;
+      job.usage = out.usage;
+      job.error = out.ok ? null : out.error;
+      job.progress = { total: job.progress.total, done: out.results.length };
+      job.finishedAt = Date.now();
+      await save();
       if (!out.ok && out.usage.calls === 0) await refundIfUnspent();
       logEvent('job.finished', { ok: out.ok, calls: out.usage.calls, variations: out.results.length });
     } catch (err) {
-      await failJob(store, job.id, err, { secrets: [cfg.apiKey] });
+      applyFailure(job, err, { secrets: [cfg.apiKey] });
+      try { await save(); } catch { /* the poll settles it */ }
       if (!modelReached && err instanceof AiError && err.code === CODES.NOT_CONFIGURED) await refundIfUnspent();
       logEvent('job.failed', { code: err && err.code ? err.code : 'UNKNOWN' });
     } finally {

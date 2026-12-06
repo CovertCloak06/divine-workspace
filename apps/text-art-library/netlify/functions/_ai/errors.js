@@ -20,6 +20,7 @@ export const CODES = Object.freeze({
   WORKER: 'AI_WORKER',              // background worker never started / stalled
   NOT_FOUND: 'AI_NOT_FOUND',
   CONFLICT: 'AI_CONFLICT',
+  STALE: 'AI_STALE',                // storage has not caught up with the caller's last save yet
 });
 
 /* HTTP status the Frostline endpoints answer with for each code. */
@@ -38,6 +39,7 @@ export const HTTP_STATUS = Object.freeze({
   AI_WORKER: 502,
   AI_NOT_FOUND: 404,
   AI_CONFLICT: 409,
+  AI_STALE: 503,
 });
 
 export class AiError extends Error {

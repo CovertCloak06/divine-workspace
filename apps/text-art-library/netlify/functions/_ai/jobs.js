@@ -16,7 +16,7 @@
 
 import crypto from 'node:crypto';
 import { AiError, CODES, publicError } from './errors.js';
-import { KEY, PREFIX, getJSON, putJSON, newId, listKeys, isValidId } from './store.js';
+import { KEY, PREFIX, getJSON, putJSON, newId, listKeys, isValidId, pause } from './store.js';
 import { releaseUnits } from './usage.js';
 
 export const WORKER_PATH = '/.netlify/functions/ai-worker-background';
@@ -24,7 +24,7 @@ export const WORKER_PATH = '/.netlify/functions/ai-worker-background';
  * stays valid: a claim after this is refused. Generous on purpose, because Blob reads
  * from another invocation can briefly lag and a started worker must not be written off. */
 export const QUEUED_STALE_MS = 120_000;
-const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const defaultSleep = pause;
 export const RUNNING_GRACE_MS = 30_000;     // past its own deadline with no result
 export const JOB_TTL_MS = 12 * 3600_000;
 
@@ -83,16 +83,25 @@ export async function triggerWorker({ origin, jobId, token, fetchImpl, timeoutMs
 
 /* The worker proves it holds the token; the job must still be queued and young.
  *
- * Single use is enforced in two steps because Blob storage has no compare-and-set here:
- * write a claim marker (runId), then read the record back and carry on only if the
- * marker is ours. Two invocations racing for the same job both write, but only the last
- * writer sees its own marker. `retryMissing` covers a brand-new job that this invocation
- * cannot see yet. */
-export async function claimJob(store, jobId, token, { now = Date.now(), deadlineMs, retryMissing = 0, sleep = defaultSleep, runId = crypto.randomBytes(8).toString('hex') } = {}) {
+ * There is no compare-and-set in the Blobs version this app uses, and reads are eventually
+ * consistent, so "exactly one claimer" is best effort. What is done: write a claim marker
+ * (runId) and read the record back.
+ *   - our own marker: we hold the job;
+ *   - a DIFFERENT marker: another invocation claimed it after us, so we stand down (positive
+ *     evidence, the only thing that makes us give up);
+ *   - neither (the record still looks unclaimed): most likely our own write has not reached this
+ *     reader yet, so look again a few times and then carry on.
+ * In practice the token is held by one caller who starts the worker once, so a second claimer
+ * only exists if the platform delivers a request twice.
+ * `retryMissing` covers a brand-new job that this invocation cannot see yet. */
+export async function claimJob(store, jobId, token, {
+  now = Date.now(), deadlineMs, retryMissing = 0, retryMs = 400, verifyTries = 3, verifyMs = 300,
+  sleep = defaultSleep, runId = crypto.randomBytes(8).toString('hex'),
+} = {}) {
   if (!isValidId(jobId)) return null;
   let job = await getJSON(store, KEY.job(jobId));
   for (let i = 0; !job && i < retryMissing; i++) {
-    await sleep(400);
+    await sleep(retryMs);
     job = await getJSON(store, KEY.job(jobId));
   }
   if (!job || job.status !== 'queued' || !job.tokenHash) return null;
@@ -107,8 +116,13 @@ export async function claimJob(store, jobId, token, { now = Date.now(), deadline
   job.tokenHash = null;                          // single use
   job.runId = runId;
   await putJSON(store, KEY.job(jobId), job);
-  const check = await getJSON(store, KEY.job(jobId));
-  return check && check.runId === runId ? check : null;
+  for (let i = 0; i <= verifyTries; i++) {
+    const check = await getJSON(store, KEY.job(jobId));
+    if (check && check.runId === runId) return check;
+    if (check && check.runId) return null;
+    if (i < verifyTries) await sleep(verifyMs);
+  }
+  return job;
 }
 
 /* Read-modify-write on a job record. Returns the updated job, or null. */
@@ -120,14 +134,21 @@ export async function updateJob(store, jobId, mutate) {
   return job;
 }
 
+/* Marks a job record failed, in place. Used on a record read from storage (failJob) and on the
+ * worker's own in-memory record. */
+export function applyFailure(job, err, { now = Date.now(), secrets = [] } = {}) {
+  job.status = 'error';
+  job.finishedAt = now;
+  job.tokenHash = null;
+  job.error = publicError(err, secrets);
+  return job;
+}
+
 export async function failJob(store, jobId, err, { now = Date.now(), secrets = [], only = null } = {}) {
   return updateJob(store, jobId, (job) => {
     if (job.status === 'done' || job.status === 'error') return;
     if (only && !only.includes(job.status)) return;         // it moved on since the caller looked
-    job.status = 'error';
-    job.finishedAt = now;
-    job.tokenHash = null;
-    job.error = publicError(err, secrets);
+    applyFailure(job, err, { now, secrets });
   });
 }
 

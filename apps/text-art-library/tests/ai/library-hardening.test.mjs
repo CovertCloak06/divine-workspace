@@ -5,10 +5,11 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { handler as library } from '../../netlify/functions/ai-library.js';
+import { dispatch } from '../../netlify/functions/_ai/library.js';
 import { KEY as K } from '../../netlify/functions/_ai/store.js';
 import { MAX_REVISIONS, MAX_REVISION_NUMBER, IMPORT_NOTE } from '../../netlify/functions/_ai/records.js';
 import { aiStore } from '../../netlify/functions/_ai/store.js';
-import { __keys, __failNext } from './_helpers/blobs-stand-in.mjs';
+import { __keys, __dump, __failNext, __serveStale } from './_helpers/blobs-stand-in.mjs';
 import { call, setEnv, resetAll } from './_helpers/functions.mjs';
 
 const GRIN = '\u{1F600}';
@@ -198,4 +199,67 @@ test('the store is still the only place any of this wrote to', async () => {
   await act('verify', { id: a.id, state: 'verified', expectedVersion: a.version });
   assert.ok(__keys('frostline-ai').every((k) => /^(artwork|revisions|favorites|conversations|style-profiles|settings|usage|jobs)\//.test(k)));
   assert.equal(await aiStore().get('piece/anything'), null);
+});
+
+/* ------------------------------------- a read that is older than what the caller already saw */
+
+test('a save made right after another one waits for storage to catch up instead of reporting a false conflict', async () => {
+  const a = await save({ art: 'v1 text' });
+  const v2 = (await act('save', { artwork: { ...art({ art: 'v2 text' }), id: a.id }, expectedVersion: a.version })).json.artwork;
+  assert.equal(v2.version, 2);
+  const old = await aiStore().get(K.artwork(a.id));
+  const stale = JSON.stringify({ ...JSON.parse(old), version: 1, art: 'v1 text', revision: 1 });
+  __serveStale(K.artwork(a.id), stale, 1);                // the next read shows the copy from before the last save
+  const res = await act('save', { artwork: { ...art({ art: 'v3 text' }), id: a.id }, expectedVersion: v2.version });
+  assert.equal(res.status, 200, 'not a conflict: the stale read was recognised as stale');
+  assert.equal(res.json.artwork.version, 3);
+  assert.equal(res.json.artwork.revision, 3, 'a new revision number, not a reuse of 2');
+  const history = (await act('revisions', { id: a.id })).json.items;
+  assert.deepEqual(history.map((h) => h.n), [3, 2, 1]);
+  assert.equal((await act('revision', { id: a.id, n: 2 })).json.revision.art, 'v2 text', 'the previous revision is intact');
+});
+
+test('if storage never catches up the caller is asked to retry and nothing is written', async () => {
+  const a = await save({ art: 'one' });
+  const v2 = (await act('save', { artwork: { ...art({ art: 'two' }), id: a.id }, expectedVersion: a.version })).json.artwork;
+  const stale = JSON.stringify({ ...JSON.parse(await aiStore().get(K.artwork(a.id))), version: 1, art: 'one', revision: 1 });
+  const before = __keys('frostline-ai', `revisions/${a.id}/`).length;
+  __serveStale(K.artwork(a.id), stale, 1000);
+  const waits = [];
+  const sleep = async (ms) => { waits.push(ms); };
+  for (const body of [
+    { action: 'save', artwork: { ...art({ art: 'three' }), id: a.id }, expectedVersion: v2.version },
+    { action: 'verify', id: a.id, state: 'verified', expectedVersion: v2.version },
+    { action: 'mark-published', id: a.id, pieceId: 'piece-9', expectedVersion: v2.version },
+    { action: 'restore', id: a.id, n: 1, expectedVersion: v2.version },
+  ]) {
+    waits.length = 0;
+    await assert.rejects(dispatch(body, aiStore(), Date.now(), { sleep }), (e) => e.code === 'AI_STALE' && e.retryable === true, body.action);
+    assert.ok(waits.length >= 3 && waits.length <= 5, `${body.action} looked again a bounded number of times (${waits.length})`);
+  }
+  assert.equal(__keys('frostline-ai', `revisions/${a.id}/`).length, before, 'no revision was written');
+  const kept = JSON.parse(__dump('frostline-ai')[K.artwork(a.id)]);        // what is really stored
+  assert.equal(kept.art, 'two');
+  assert.equal(kept.version, 2);
+  assert.equal(kept.verification.state, 'unverified');
+  assert.equal(kept.publishedPieceId, null);
+});
+
+test('the stale-read error reaches the browser as a 503 the client can explain', async () => {
+  const a = await save({ art: 'one' });
+  const v2 = (await act('save', { artwork: { ...art({ art: 'two' }), id: a.id }, expectedVersion: a.version })).json.artwork;
+  __serveStale(K.artwork(a.id), JSON.stringify({ ...JSON.parse(await aiStore().get(K.artwork(a.id))), version: 1 }), 1000);
+  // (real waits here: 0.5 + 1 + 1.5 + 2 seconds)
+  const res = await act('verify', { id: a.id, state: 'verified', expectedVersion: v2.version });
+  assert.equal(res.status, 503);
+  assert.equal(res.json.error, 'AI_STALE');
+  assert.match(res.json.message, /catching up/);
+});
+
+test('without expectedVersion there is nothing to compare, so nothing waits', async () => {
+  const a = await save({ art: 'one' });
+  const waits = [];
+  const out = await dispatch({ action: 'verify', id: a.id, state: 'verified' }, aiStore(), Date.now(), { sleep: async (ms) => { waits.push(ms); } });
+  assert.equal(out.artwork.verification.state, 'verified');
+  assert.deepEqual(waits, []);
 });

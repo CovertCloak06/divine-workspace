@@ -15,7 +15,7 @@ import { readUsage } from './usage.js';
 import { clip } from '../../../ai/sanitize.js';
 import { pollJob } from './jobs.js';
 import {
-  KEY, PREFIX, STORE_NAME, getJSON, putJSON, listKeys, mapLimit, newId, isValidId,
+  KEY, PREFIX, STORE_NAME, getJSON, putJSON, listKeys, mapLimit, newId, isValidId, pause,
 } from './store.js';
 import {
   MAX_REVISIONS, MAX_REVISION_NUMBER, TITLE_LIMIT, MAX_TURNS, IMPORT_NOTE, cleanText, sanitizeArtworkInput, buildArtwork, summarizeArtwork,
@@ -31,13 +31,18 @@ function needId(body, field = 'id') {
   return body[field];
 }
 
+/* The version the browser says it was looking at: null when it did not say. */
+function expectedVersionOf(body) {
+  if (body.expectedVersion == null) return null;
+  const n = Number(body.expectedVersion);
+  if (!Number.isInteger(n)) throw bad('expectedVersion must be a whole number.');
+  return n;
+}
+
 /* Optimistic concurrency: when the browser says which version it was looking at and the
  * record has moved on, refuse instead of silently overwriting someone else's change. */
-function checkVersion(record, body) {
-  if (body.expectedVersion == null) return;
-  const expected = Number(body.expectedVersion);
-  if (!Number.isInteger(expected)) throw bad('expectedVersion must be a whole number.');
-  if (record.version !== expected) {
+function checkVersion(record, expected) {
+  if (expected != null && record.version !== expected) {
     throw new AiError(CODES.CONFLICT, 'This artwork was changed somewhere else. Reload it to see the latest version.', { details: { current: record } });
   }
 }
@@ -71,6 +76,23 @@ async function loadArtwork(store, id) {
   return a;
 }
 
+/* Reads an artwork the caller last saw at `minVersion` (null: any). Blobs reads are eventually
+ * consistent, so right after a save an OLDER copy can still come back, and building on it would
+ * overwrite the newer text or reuse a revision number. Versions only ever go up, so a copy older
+ * than the caller's is certainly stale: wait for the newer one, and if it does not arrive, ask the
+ * caller to try again rather than risk their data. */
+async function loadFresh(store, id, minVersion, sleep = pause) {
+  let a = await getJSON(store, KEY.artwork(id));
+  for (let i = 0; a && minVersion != null && a.version < minVersion && i < 4; i++) {
+    await sleep(500 * (i + 1));
+    a = await getJSON(store, KEY.artwork(id));
+  }
+  if (a && minVersion != null && a.version < minVersion) {
+    throw new AiError(CODES.STALE, 'The library is still catching up with your last save. Wait a few seconds and try again.', { retryable: true });
+  }
+  return a;
+}
+
 /* Housekeeping after a save. The save has already happened, so a failure here must not make it
  * look as though it did not (the editor would save again and get a second copy). */
 async function pruneRevisions(store, id) {
@@ -82,13 +104,11 @@ async function pruneRevisions(store, id) {
 
 /* Create or update. Writes the revision before the artwork, so a failure in
  * between can only leave a harmless extra revision, never a missing one. */
-async function writeArtwork(store, { id, input, expectedVersion, note, restoredFrom = null, now }) {
-  const existing = await getJSON(store, KEY.artwork(id));
+async function writeArtwork(store, { id, input, expectedVersion, note, restoredFrom = null, now, sleep }) {
+  const existing = await loadFresh(store, id, expectedVersion, sleep);
   if (expectedVersion != null) {
     if (!existing) throw notFound('That artwork');
-    if (existing.version !== expectedVersion) {
-      throw new AiError(CODES.CONFLICT, 'This artwork was changed somewhere else. Reload it to see the latest version.', { details: { current: existing } });
-    }
+    checkVersion(existing, expectedVersion);
   }
   let revision = existing ? existing.revision : 0;
   const draft = buildArtwork({ id, input, existing, now, revision });
@@ -106,16 +126,14 @@ async function writeArtwork(store, { id, input, expectedVersion, note, restoredF
   return draft;
 }
 
-async function save(body, { store, now, cfg }) {
+async function save(body, { store, now, cfg, sleep }) {
   const raw = body.artwork;
   if (!raw || typeof raw !== 'object') throw bad('artwork is required.');
   const input = sanitizeArtworkInput(raw, cfg.limits);
   let id = raw.id;
   if (id != null && !isValidId(id)) throw bad('artwork id is invalid.');
   if (id == null) id = newId('ai', now);
-  const expected = body.expectedVersion == null ? null : Number(body.expectedVersion);
-  if (expected !== null && !Number.isInteger(expected)) throw bad('expectedVersion must be a whole number.');
-  const artwork = await writeArtwork(store, { id, input, expectedVersion: expected, note: body.note, now });
+  const artwork = await writeArtwork(store, { id, input, expectedVersion: expectedVersionOf(body), note: body.note, now, sleep });
   return { artwork };
 }
 
@@ -157,14 +175,14 @@ async function remove(body, { store }) {
   return { deleted: id, revisionsRemoved: revs.length };
 }
 
-async function duplicate(body, { store, now, cfg }) {
+async function duplicate(body, { store, now, cfg, sleep }) {
   const src = await loadArtwork(store, needId(body));
   const input = sanitizeArtworkInput({
     ...src,
     title: `${clip(src.title, TITLE_LIMIT - ' (copy)'.length).trimEnd()} (copy)`,       // room for the suffix, so it is never cut off
     source: { ...src.source, kind: 'duplicate', duplicatedFrom: src.id },
   }, cfg.limits);
-  const artwork = await writeArtwork(store, { id: newId('ai', now), input, note: `Duplicated from "${src.title}"`, now });
+  const artwork = await writeArtwork(store, { id: newId('ai', now), input, note: `Duplicated from "${src.title}"`, now, sleep });
   return { artwork };
 }
 
@@ -178,9 +196,11 @@ async function favorite(body, { store, now }) {
 
 /* "I pasted this into Whiteout Survival and it looked right." Bound to the exact
  * text: any later edit withdraws it (see buildArtwork). */
-async function verify(body, { store, now }) {
-  const a = await loadArtwork(store, needId(body));
-  checkVersion(a, body);
+async function verify(body, { store, now, sleep }) {
+  const expected = expectedVersionOf(body);
+  const a = await loadFresh(store, needId(body), expected, sleep);
+  if (!a) throw notFound('That artwork');
+  checkVersion(a, expected);
   const verified = body.state === 'verified';
   a.verification = verified
     ? { state: 'verified', at: now, note: cleanText(body.note, 200), artHash: a.artHash }
@@ -191,9 +211,11 @@ async function verify(body, { store, now }) {
   return { artwork: a };
 }
 
-async function markPublished(body, { store, now }) {
-  const a = await loadArtwork(store, needId(body));
-  checkVersion(a, body);
+async function markPublished(body, { store, now, sleep }) {
+  const expected = expectedVersionOf(body);
+  const a = await loadFresh(store, needId(body), expected, sleep);
+  if (!a) throw notFound('That artwork');
+  checkVersion(a, expected);
   const pieceId = needId(body, 'pieceId');
   a.publishedPieceId = pieceId;
   a.publishedAt = now;
@@ -222,14 +244,13 @@ async function revision(body, { store }) {
   return { revision: r };
 }
 
-async function restore(body, { store, now, cfg }) {
+async function restore(body, { store, now, cfg, sleep }) {
   const id = needId(body);
   const n = Number(body.n);
   const [current, rev] = await Promise.all([loadArtwork(store, id), getJSON(store, KEY.revision(id, n))]);
   if (!rev) throw notFound('That revision');
   const input = sanitizeArtworkInput({ ...rev, source: current.source }, cfg.limits);
-  const expected = body.expectedVersion == null ? null : Number(body.expectedVersion);
-  const artwork = await writeArtwork(store, { id, input, expectedVersion: expected, note: `Restored revision ${n}`, restoredFrom: n, now });
+  const artwork = await writeArtwork(store, { id, input, expectedVersion: expectedVersionOf(body), note: `Restored revision ${n}`, restoredFrom: n, now, sleep });
   return { artwork };
 }
 
@@ -476,8 +497,8 @@ const ACTIONS = {
 
 export const ACTION_NAMES = Object.keys(ACTIONS);
 
-export async function dispatch(body, store, now = Date.now()) {
+export async function dispatch(body, store, now = Date.now(), deps = {}) {
   const fn = typeof body.action === 'string' && Object.prototype.hasOwnProperty.call(ACTIONS, body.action) ? ACTIONS[body.action] : null;
   if (!fn) throw bad(`Unknown action. Use one of: ${ACTION_NAMES.join(', ')}.`);
-  return fn(body, { store, now, cfg: readConfig(process.env) });
+  return fn(body, { store, now, cfg: readConfig(process.env), sleep: deps.sleep || pause });
 }

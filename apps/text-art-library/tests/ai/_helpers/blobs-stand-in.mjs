@@ -15,11 +15,19 @@ export const fnContext = new AsyncLocalStorage();
 /* How much storage was touched: lets a test prove a request was turned away BEFORE
  * any storage access. */
 export const access = { opens: 0, reads: 0 };
+/* The argument of every getStore() call, so a test can check how a store was opened. */
+export const opened = [];
 /* Fault injection: the next `times` operations of kind `op` on keys starting with
  * `prefix` throw `error`. Inert unless a test arms it. */
 const faults = [];
 export function __failNext({ op = 'set', prefix = '', times = 1, error = new Error('injected storage failure') } = {}) {
   faults.push({ op, prefix, times, error });
+}
+/* Reads of `key` answer with `value` (an older copy; null for "not there yet") the next `times` times:
+ * how an eventually consistent store looks right after a write. */
+const stale = [];
+export function __serveStale(key, value, times = 1, { after = 0 } = {}) {
+  stale.push({ key, value: value == null ? null : (typeof value === 'string' ? value : JSON.stringify(value)), times, skip: after });
 }
 function maybeFail(op, key) {
   const f = faults.find((x) => x.op === op && x.times > 0 && String(key).startsWith(x.prefix));
@@ -33,8 +41,10 @@ export function __reset() {
   stores.clear();
   writes.length = 0;
   faults.length = 0;
+  stale.length = 0;
   access.opens = 0;
   access.reads = 0;
+  opened.length = 0;
 }
 export function __seed(storeName, key, value) {
   if (!stores.has(storeName)) stores.set(storeName, new Map());
@@ -61,10 +71,18 @@ export function getStore(arg) {
   if (!stores.has(name)) stores.set(name, new Map());
   const data = stores.get(name);
   access.opens += 1;
+  opened.push(arg);
   return {
     async get(key, opts) {
       access.reads += 1;
       maybeFail('get', key);
+      const old = stale.find((x) => x.key === key && x.times > 0);
+      if (old && old.skip > 0) old.skip -= 1;               // let the first `after` reads through
+      else if (old) {
+        old.times -= 1;
+        if (old.value != null && opts && opts.type === 'json') return JSON.parse(old.value);
+        return old.value;
+      }
       const v = data.has(key) ? data.get(key) : null;
       if (v != null && opts && opts.type === 'json') return JSON.parse(v);
       return v;
