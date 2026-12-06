@@ -84,12 +84,35 @@
   }
   const fit = (node) => need('fitFrozen')(node);
   const copy = (text, button) => need('copyArt')(String(text), button, false, null);
+
+  /* Copies text that is still being fetched. Browsers only allow a copy straight after a tap, and
+   * after an await the tap no longer counts (Safari refuses). A clipboard item built from a
+   * PROMISE is accepted at tap time and filled in when the text arrives. Falls back to an ordinary
+   * copy where that is not supported. */
+  function copyLater(textPromise, button) {
+    const canDefer = typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.write === 'function'
+      && typeof window.ClipboardItem === 'function';
+    if (!canDefer) return textPromise.then((t) => copy(t, button));
+    const item = new window.ClipboardItem({ 'text/plain': textPromise.then((t) => new Blob([toGameText(t)], { type: 'text/plain' })) });
+    return navigator.clipboard.write([item]).then(() => {
+      toast('Copied.');
+      if (button && button.isConnected) {
+        const was = button.textContent;
+        button.textContent = '✓';
+        setTimeout(() => { button.textContent = was; }, 1200);
+      }
+    }, async () => { copy(await textPromise, button); });
+  }
   const toast = (msg, ms) => { const t = need('toast'); if (t) t(msg, ms); };
 
-  /* Authenticated POST to one of the site's functions. Resolves with
+  /* Only the Studio's own endpoints may be called with the editor password. */
+  const ENDPOINTS = new Set(['ai-library', 'ai-generate', 'ai-refine']);
+
+  /* Authenticated POST to one of the Studio's functions. Resolves with
    * { status, data } and never throws for HTTP errors (only for network ones). */
   async function post(name, body, opts) {
     const s = need('state');
+    if (!ENDPOINTS.has(name)) return { status: 400, data: { ok: false, error: 'AI_BAD_REQUEST', message: 'Unknown endpoint.' } };
     if (!s || !s.password) return { status: 401, data: { ok: false, error: 'UNAUTHORIZED', message: 'Unlock the editor first.' } };
     const url = await need('fnUrl')(name);
     const res = await fetch(url, {
@@ -169,6 +192,7 @@
     previewNode,
     fit,
     copy,
+    copyLater,
     toast,
     post,
     openInEditor,

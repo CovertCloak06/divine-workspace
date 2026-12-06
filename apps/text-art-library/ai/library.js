@@ -52,8 +52,8 @@ export function createApi(host) {
     remove: (id) => lib('delete', { id }),
     duplicate: (id) => lib('duplicate', { id }).then((d) => d.artwork),
     favorite: (id, value) => lib('favorite', { id, value }),
-    verify: (id, state, note) => lib('verify', { id, state, note }).then((d) => d.artwork),
-    markPublished: (id, pieceId) => lib('mark-published', { id, pieceId }).then((d) => d.artwork),
+    verify: (id, state, note, expectedVersion) => lib('verify', { id, state, note, expectedVersion }).then((d) => d.artwork),
+    markPublished: (id, pieceId, expectedVersion) => lib('mark-published', { id, pieceId, expectedVersion }).then((d) => d.artwork),
     revisions: (id) => lib('revisions', { id }).then((d) => d.items),
     revision: (id, n) => lib('revision', { id, n }).then((d) => d.revision),
     restore: (id, n, expectedVersion) => lib('restore', { id, n, expectedVersion }).then((d) => d.artwork),
@@ -100,18 +100,25 @@ export function createApi(host) {
     return bundle;
   };
 
-  /* Restores a backup object. Existing records are skipped unless overwrite. */
+  /* Restores a backup object. Existing records are skipped unless overwrite. A page that fails
+   * is counted (`failed`) and the restore carries on with the rest; only a lost session stops it. */
   api.importBackup = async (bundle, { overwrite = false, onProgress = () => {} } = {}) => {
     if (!bundle || bundle.format !== BACKUP_FORMAT || !Array.isArray(bundle.artwork)) {
       throw new ApiError('BAD_BACKUP', 'That file is not a Frostline AI Studio backup.', 0);
     }
-    const total = { imported: 0, skipped: 0, rejected: 0 };
+    const total = { imported: 0, skipped: 0, rejected: 0, failed: 0 };
     const put = async (section, items, extra = {}) => {
       for (let i = 0; i < items.length; i += 25) {
-        const r = await lib('import', { section, items: items.slice(i, i + 25), overwrite, ...extra });
-        total.imported += r.imported;
-        total.skipped += r.skipped.length;
-        total.rejected += r.rejected.length;
+        const page = items.slice(i, i + 25);
+        try {
+          const r = await lib('import', { section, items: page, overwrite, ...extra });
+          total.imported += r.imported;
+          total.skipped += r.skipped.length;
+          total.rejected += r.rejected.length;
+        } catch (err) {
+          if (err instanceof ApiError && err.code === 'UNAUTHORIZED') throw err;       // every later page would fail the same way
+          total.failed += page.length;
+        }
         onProgress(`Restoring ${section}…`);
       }
     };

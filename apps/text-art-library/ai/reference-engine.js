@@ -61,9 +61,20 @@ function classify(g) {
 
 const featureCache = new Map();
 
+/* A 32-bit FNV-1a hash of the whole text, so two different pieces never share a cache entry
+ * just because they start the same way and are the same length. */
+function textHash(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
 export function pieceFeatures(piece) {
   const art = String(piece && piece.art ? piece.art : '');
-  const key = `${piece && piece.id}:${art.length}:${art.slice(0, 24)}`;
+  const key = `${piece && piece.id}:${art.length}:${textHash(art)}`;
   if (featureCache.has(key)) return featureCache.get(key);
 
   const grid = toGrid(art);

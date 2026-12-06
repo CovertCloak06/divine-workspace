@@ -5,24 +5,49 @@ import { h, clear } from './dom.js';
 let dialogHost = document.body;
 export function setDialogHost(el) { dialogHost = el; }
 
+/* Where an error thrown by a dialog button's action is reported (the Studio sets a toast). */
+let reportError = (err) => { console.error('AI Studio dialog action failed', err); };
+export function setErrorReporter(fn) { reportError = typeof fn === 'function' ? fn : reportError; }
+
 /* ------------------------------------------------------------------ dialogs */
 
 /* A bottom sheet on phones, a centred card on larger screens. Esc and a tap on
  * the dim area close it; focus goes in and comes back out. Returns { el, close }. */
 export function openDialog({ title, content, actions = [], onClose, labelledBy = 'ais-dialog-title' }) {
   const previous = document.activeElement;
+  const buttons = [];
+  let working = false;
+  // While an action is running (it may ask a question, or talk to the server) every button is off,
+  // so a second tap cannot run it twice; an action that throws is reported, and the dialog stays.
+  const run = async (a) => {
+    if (working) return;
+    working = true;
+    buttons.forEach((b) => { b.disabled = true; });
+    let keepOpen = false;
+    try {
+      keepOpen = a.onClick ? await a.onClick(api) === false : false;
+    } catch (err) {
+      reportError(err);
+      keepOpen = true;
+    } finally {
+      working = false;
+      buttons.forEach((b, i) => { b.disabled = Boolean(actions[i].disabled); });
+    }
+    if (!keepOpen) api.close();
+  };
   const dialog = h('div', { class: 'ais-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': labelledBy },
     title ? h('h3', { id: labelledBy }, title) : null,
     content,
-    actions.length ? h('div', { class: 'ais-dialog-actions' }, actions.map((a) => h('button', {
-      type: 'button',
-      class: `ais-btn ${a.kind === 'primary' || !a.kind ? '' : a.kind}`.trim(),
-      disabled: a.disabled,
-      onClick: async () => {
-        const keepOpen = a.onClick ? await a.onClick(api) === false : false;
-        if (!keepOpen) api.close();
-      },
-    }, a.label))) : null);
+    actions.length ? h('div', { class: 'ais-dialog-actions' }, actions.map((a) => {
+      const b = h('button', {
+        type: 'button',
+        class: `ais-btn ${a.kind === 'primary' || !a.kind ? '' : a.kind}`.trim(),
+        disabled: a.disabled,
+        onClick: () => run(a),
+      }, a.label);
+      buttons.push(b);
+      return b;
+    })) : null);
   const scrim = h('div', { class: 'ais-scrim' }, dialog);
   let closed = false;
   const api = {
@@ -134,15 +159,22 @@ export function badge(text, kind = '', title = '') {
   return h('span', { class: `ais-badge ${kind}`.trim(), title: title || undefined }, text);
 }
 
-/* The badges that describe an artwork's standing, honestly worded. */
-export function standingBadges(w, wosLevel) {
+/* The badges that describe an artwork's standing, honestly worded. `dirty`: the text on screen is
+ * not what was saved, so a "tested" mark (which vouches for one exact text) and a "published"
+ * mark no longer describe it. */
+export function standingBadges(w, wosLevel, { dirty = false } = {}) {
   const out = [];
   if (w.favorite) out.push(badge('★ Favourite', 'warn'));
-  const v = w.verification && w.verification.state === 'verified';
+  const v = w.verification && w.verification.state === 'verified' && !dirty;
   out.push(v
     ? badge('✓ Tested in game by you', 'good', 'You marked this as pasted into Whiteout Survival and looking right.')
-    : badge('Not tested in game', '', 'Compatibility is a prediction until you paste it into the game and mark it tested.'));
-  if (w.published) out.push(badge(w.published.current ? '↑ Published' : '↑ Published (older version)', w.published.current ? 'good' : 'warn'));
+    : badge('Not tested in game', '', dirty && w.verification && w.verification.state === 'verified'
+      ? 'This was tested before you changed it. A tested mark only covers the exact text that was pasted.'
+      : 'Compatibility is a prediction until you paste it into the game and mark it tested.'));
+  if (w.published) {
+    const current = w.published.current && !dirty;
+    out.push(badge(current ? '↑ Published' : '↑ Published (older version)', current ? 'good' : 'warn'));
+  }
   if (wosLevel === 'warn') out.push(badge('Near width limit', 'warn'));
   if (wosLevel === 'fail') out.push(badge('Too wide', 'bad'));
   return out;

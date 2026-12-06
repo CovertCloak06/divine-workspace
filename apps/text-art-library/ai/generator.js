@@ -39,7 +39,14 @@ const NEEDS_NAME = re('add (?:an? |the )?(?:alliance |clan |team |guild |group )
 const PALETTE_SWAP = re('(?:preserve|keep) (?:the )?(?:original )?shape(?:,? but| and)? (?:change|swap|switch|use|apply) (?:the |my )?(?:character )?palette');
 const VARIATIONS = /\b(one|two|three|four|five|six|\d)\s+(?:different\s+|new\s+|more\s+)?(?:variations?|versions?|options|alternatives)\b/i;
 
-const clean = (s) => String(s || '').trim().replace(/[.!?\s]+$/g, '').replace(/\s+/g, ' ');
+/* Tidies a chat line for matching: no trailing punctuation or space, single spaces. The trailing
+ * strip is a plain loop: a regex for it retries from every space of a long run of spaces. */
+function clean(s) {
+  const t = String(s || '').trim();
+  let end = t.length;
+  while (end > 0 && /[.!?\s]/.test(t[end - 1])) end--;
+  return t.slice(0, end).replace(/\s+/g, ' ');
+}
 
 /* -> { kind: 'local', ops, label } | { kind: 'ask', message } | { kind: 'ai', variations? } */
 export function interpretCommand(text, { hasArt = false, palette = [] } = {}) {
@@ -112,26 +119,51 @@ export function buildRequest({ kind, text, controls, work, library = [], refs, p
 
 const TERMINAL = new Set(['done', 'error']);
 
+const cancelled = () => new ApiError('CANCELLED', 'Stopped waiting for the AI.', 0);
+
+/* A sleep that ends the moment the signal aborts, so Stop (or switching away) is not held up by
+ * the wait between two polls. */
+function abortableSleep(ms, signal, sleep) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { signal.removeEventListener('abort', done); resolve(); };
+    signal.addEventListener('abort', done, { once: true });
+    Promise.resolve(sleep(ms)).then(done, done);
+  });
+}
+
+/* How long after submitting a "no such job" answer is put down to storage not having caught up. */
+const NOT_FOUND_GRACE_MS = 20_000;
+
 /* Waits for a job to finish. onUpdate(job) fires on every poll. Tolerates up to
- * 3 failed polls in a row (a phone changing network is not a failed job). */
+ * 3 failed polls in a row (a phone changing network is not a failed job), and a job
+ * that is briefly "not found" right after it was created (storage can be a moment
+ * behind the request that made it). */
 export async function pollJob(api, jobId, { onUpdate, signal, intervalMs = 1500, maxMs = 9 * 60_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
   const started = now();
   let blips = 0;
   let delay = intervalMs;
   for (;;) {
-    if (signal && signal.aborted) throw new ApiError('CANCELLED', 'Stopped waiting for the AI.', 0);
-    await sleep(delay);
-    if (signal && signal.aborted) throw new ApiError('CANCELLED', 'Stopped waiting for the AI.', 0);
+    if (signal && signal.aborted) throw cancelled();
+    await abortableSleep(delay, signal, sleep);
+    if (signal && signal.aborted) throw cancelled();
     let job;
     try {
-      job = await api.job(jobId);
+      job = await api.job(jobId, { signal });
       blips = 0;
     } catch (err) {
+      if (signal && signal.aborted) throw cancelled();
+      if (err instanceof ApiError && err.code === 'AI_NOT_FOUND' && now() - started < NOT_FOUND_GRACE_MS) {
+        delay = Math.min(delay * 1.3, 4000);
+        continue;
+      }
       if (err instanceof ApiError && ['UNAUTHORIZED', 'AI_NOT_FOUND'].includes(err.code)) throw err;
       if (++blips >= 3) throw err;
       delay = Math.min(delay * 1.5, 5000);
       continue;
     }
+    if (signal && signal.aborted) throw cancelled();
     if (onUpdate) onUpdate(job);
     if (TERMINAL.has(job.status)) return job;
     if (now() - started > maxMs) throw new ApiError('AI_TIMEOUT', 'The AI is taking too long. Try a simpler request or fewer variations.', 0);

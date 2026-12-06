@@ -149,7 +149,7 @@ export function modelAdvisory(model) {
  * two cannot drift apart. Each row: [name, default, meaning]. */
 export const ENV_DOC = [
   ['AI_API_KEY', '(required)', 'Provider secret key. Server-side only; never sent to the browser.'],
-  ['AI_BASE_URL', DEFAULT_BASE_URL, 'Any OpenAI-compatible endpoint (Google, OpenAI, DeepSeek, Anthropic compatibility layer, a local server...).'],
+  ['AI_BASE_URL', DEFAULT_BASE_URL, 'Any OpenAI-compatible endpoint (Google, OpenAI, DeepSeek, Anthropic compatibility layer, a local server...). No user name, password, query string or fragment in it: the key belongs in AI_API_KEY.'],
   ['AI_MODEL', DEFAULT_GEMINI_MODEL + ' (default endpoint only)', 'Model id. Required when AI_BASE_URL is customised.'],
   ['AI_JSON_MODE', 'auto', 'auto | on | off. Ask the provider for a JSON object; auto falls back if unsupported.'],
   ['AI_REASONING_EFFORT', '(unset)', 'none | minimal | low | medium | high, for providers that support it.'],

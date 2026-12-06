@@ -1,8 +1,8 @@
 /* Frostline AI Studio — the Library tab: the AI library, chat history, and its own backup. */
 
 import { h, clear, debounce, plural, timeAgo, downloadText, readFileText } from './dom.js';
-import { artThumb, badge, confirmDialog, openDialog, infoDialog } from './widgets.js';
-import { loadWork, blankWork } from './state.js';
+import { artThumb, badge, confirmDialog, openDialog } from './widgets.js';
+import { bumpEpoch } from './state.js';
 import { friendlyError } from './generator.js';
 import { CATEGORIES } from './schema.js';
 import { nextId } from './pickers.js';
@@ -18,6 +18,7 @@ export function createLibraryView(ctx) {
   let loading = false;
   let error = '';
   let stale = true;
+  let loadSeq = 0;      // only the newest request may paint: a slow answer to an older one is ignored
 
   const search = h('input', { type: 'search', placeholder: 'Search your AI library…', 'aria-label': 'Search your AI library', autocomplete: 'off' });
   const filtersEl = h('div', { class: 'ais-filters', role: 'group', 'aria-label': 'Filter' });
@@ -64,16 +65,19 @@ export function createLibraryView(ctx) {
       error = '';
       renderGrid();
     }
+    const mine = ++loadSeq;
     try {
       const query = { q: q.text, category: q.category || undefined, limit: 60 };
       if (q.filter === 'favorite') query.favorite = true;
       if (q.filter === 'verified') query.verified = true;
       if (q.filter === 'published') query.published = true;
       const r = await api.list(query);
+      if (mine !== loadSeq) return;
       items = r.items;
       total = r.total;
       stale = false;
     } catch (err) {
+      if (mine !== loadSeq) return;
       items = [];
       error = friendlyError(err);
     }
@@ -100,7 +104,6 @@ export function createLibraryView(ctx) {
   function card(it) {
     const th = artThumb(host, it.preview);
     requestAnimationFrame(th.fit);
-    const ids = ['ais-lib', it.id];
     return h('article', { class: 'ais-item', 'aria-label': it.title },
       th.el,
       h('h4', { title: it.title }, it.title),
@@ -121,8 +124,10 @@ export function createLibraryView(ctx) {
   async function fav(it) {
     try { await api.favorite(it.id, !it.favorite); if (S.work.id === it.id) S.work.favorite = !it.favorite; await load(); S.emit('work'); } catch (err) { host.toast(friendlyError(err), 3000); }
   }
-  async function copyOne(it, btn) {
-    try { const { artwork } = await api.get(it.id); host.copy(artwork.art, btn); } catch (err) { host.toast(friendlyError(err), 3000); }
+  function copyOne(it, btn) {
+    // The text is fetched after the tap, so hand the clipboard a promise (browsers refuse a copy that
+    // starts after an await).
+    host.copyLater(api.get(it.id).then((r) => r.artwork.art), btn).catch((err) => host.toast(friendlyError(err), 3000));
   }
   async function dup(it) {
     try { await api.duplicate(it.id); host.toast('Made a copy.'); await load(); } catch (err) { host.toast(friendlyError(err), 3000); }
@@ -149,8 +154,10 @@ export function createLibraryView(ctx) {
     clear(gridEl);
     clear(msgEl);
     msgEl.append(h('p', { class: 'ais-empty', role: 'status' }, 'Loading…'));
+    const mine = ++loadSeq;
     try {
       const chats = await api.conversations();
+      if (mine !== loadSeq || !q.chats) return;
       clear(msgEl);
       if (!chats.length) { msgEl.append(h('p', { class: 'ais-empty' }, 'No saved chats yet. Your conversations with the AI appear here.')); return; }
       for (const c of chats) {
@@ -161,11 +168,18 @@ export function createLibraryView(ctx) {
             h('button', { type: 'button', class: 'ais-btn small', onClick: () => openChat(c.id) }, 'Open'),
             h('button', { type: 'button', class: 'ais-btn danger small', 'aria-label': `Delete chat ${c.title}`, onClick: () => delChat(c) }, '🗑'))));
       }
-    } catch (err) { clear(msgEl); msgEl.append(h('p', { class: 'ais-empty' }, friendlyError(err))); }
+    } catch (err) {
+      if (mine !== loadSeq) return;
+      clear(msgEl);
+      msgEl.append(h('p', { class: 'ais-empty' }, friendlyError(err)));
+    }
   }
   async function openChat(id) {
+    if (!(await ctx.guardBusy())) return;
     try {
       const c = await api.conversation(id);
+      await ctx.flushTurns();
+      bumpEpoch(S);
       S.chat = c.turns.map((t) => ({ role: t.role, content: t.content, at: t.at }));
       S.conversationId = c.id;
       host.toast('Chat opened. Carry on from here.');
@@ -224,7 +238,7 @@ export function createLibraryView(ctx) {
     backupMsg.textContent = 'Restoring…';
     try {
       const r = await api.importBackup(bundle, { overwrite: over.checked, onProgress: (m) => { backupMsg.textContent = m; } });
-      backupMsg.textContent = `Restored ${r.imported}, skipped ${r.skipped} that already existed${r.rejected ? `, ${r.rejected} could not be used` : ''}.`;
+      backupMsg.textContent = `Restored ${r.imported}, skipped ${r.skipped} that already existed${r.rejected ? `, ${r.rejected} could not be used` : ''}${r.failed ? `. ${r.failed} could not be sent to the server, so run the restore again to retry them` : ''}.`;
       stale = true;
       load();
     } catch (err) { backupMsg.textContent = friendlyError(err); }

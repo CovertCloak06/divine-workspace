@@ -6,13 +6,13 @@
  * existing editor opens on top of it for "Open in editor" and "Publish".
  */
 
-import { h, clear, debounce } from './dom.js';
-import { createState, applySettings, applyProfile, settingsFromState, loadWork, isDirty } from './state.js';
+import { h, debounce } from './dom.js';
+import { createState, applySettings, settingsFromState, loadWork, isDirty, bumpEpoch } from './state.js';
 import { createApi } from './library.js';
 import { createCreateView } from './create-view.js';
 import { createLibraryView } from './library-view.js';
 import { createStylesView } from './styles-view.js';
-import { setDialogHost, openDialog } from './widgets.js';
+import { setDialogHost, setErrorReporter, openDialog, confirmDialog } from './widgets.js';
 import { friendlyError } from './generator.js';
 
 const TABS = [['create', 'Create'], ['library', 'Library'], ['styles', 'Styles']];
@@ -56,6 +56,7 @@ function build(host) {
       h('button', { type: 'button', class: 'ais-x', id: 'ais-close', 'aria-label': 'Close the AI Studio', onClick: close }, '×')),
     tabsEl, main);
   setDialogHost(root);
+  setErrorReporter((err) => host.toast(friendlyError(err), 3500));
   document.body.append(root);
 
   /* ---- shared context handed to every view ---- */
@@ -68,16 +69,27 @@ function build(host) {
     openStatus,
     refreshCreate: () => create.refresh(),
     libraryChanged: () => library.markStale(),
+    flushTurns: () => create.flushTurns(),
+    /* Moving to something else stops waiting for a drawing that is still being made. Ask first. */
+    async guardBusy() {
+      if (!S.busy) return true;
+      return confirmDialog({
+        title: 'The AI is still drawing',
+        body: 'Switching now stops waiting for it. The request may still be counted against your allowance.',
+        confirmLabel: 'Stop and switch', danger: true,
+      });
+    },
     async openArtwork(id) {
-      if (isDirty(S.work) && S.work.id !== id) {
-        const { confirmDialog } = await import('./widgets.js');
-        if (!(await confirmDialog({ title: 'Switch artwork?', body: 'You have unsaved changes on screen. Opening another piece replaces them.', confirmLabel: 'Open it', danger: true }))) return;
+      if (!(await ctx.guardBusy())) return;
+      // Reloading replaces what is on screen, even when it is the same artwork.
+      if (isDirty(S.work)) {
+        if (!(await confirmDialog({ title: 'Switch artwork?', body: 'You have unsaved changes on screen. Opening this piece replaces them.', confirmLabel: 'Open it', danger: true }))) return;
       }
       try {
         const r = await api.get(id);
+        await create.flushTurns();
+        bumpEpoch(S);
         loadWork(S, { ...r.artwork, favorite: r.favorite, published: r.artwork.publishedPieceId ? { pieceId: r.artwork.publishedPieceId, current: r.artwork.publishedArtHash === r.artwork.artHash } : null });
-        S.results = [];
-        S.chosen = -1;
         S.chat = [];
         S.conversationId = null;
         S.editing = false;

@@ -40,7 +40,7 @@ on AI generation, add these in **Netlify > Site configuration > Environment vari
 | Variable | Needed | Meaning |
 |---|---|---|
 | `AI_API_KEY` | yes | The provider's secret key. Server-side only; never sent to the browser. |
-| `AI_BASE_URL` | no | Any OpenAI-compatible endpoint. Unset means Google Gemini's compatibility endpoint. |
+| `AI_BASE_URL` | no | Any OpenAI-compatible endpoint (https, or http for localhost). Unset means Google Gemini's compatibility endpoint. It may not contain a user name, password, query string or `#fragment`: the key belongs in `AI_API_KEY`, and a key in the address would end up in logs and error text. |
 | `AI_MODEL` | no* | Model id. *Required if you set `AI_BASE_URL`. Unset means `gemini-3.8-flash`. |
 | `AI_JSON_MODE` | no | `auto` (default), `on`, `off`: ask the provider for a JSON object. |
 | `AI_REASONING_EFFORT` | no | `none` `minimal` `low` `medium` `high`, for providers that support it. |
@@ -91,11 +91,21 @@ point `AI_MODEL` at a current one.
 
 Why a background job: a model call can outlast a synchronous function (about 10 seconds).
 The worker URL is public by necessity, so it only runs a job whose single-use token it is
-handed; the token is stored as a hash.
+handed. The token is stored as a hash, expires if the worker has not started within two
+minutes, and is posted only to the Host the request itself arrived on (never to an address
+taken from a forwarded header). The worker turns away anything that is not a well-formed
+token and job id before it reads storage at all. A job whose worker never started is settled
+as failed by the next poll, and its reserved units are given back.
+
+Netlify Blobs reads are eventually consistent (see Known limitations), so the pipeline is
+written to cope with a late read: the worker owns its job record and writes it whole, a claim
+gives up only on positive evidence that another invocation holds the job, and a save that
+carries the version the editor was looking at refuses to build on an older copy.
 
 The model only ever *drafts*. Everything after the draft is deterministic code:
 
-- structured reply parsing (fences, prose, trailing commas, double-escaped newlines)
+- structured reply parsing (code fences, prose with stray braces, trailing commas outside
+  strings, double-escaped newlines), in linear time whatever the reply looks like
 - precise **operations** the model may request (mirror, symmetrize, align, caption, resize,
   density, palette remap, to_braille ...) applied by `ai/renderer.js`
 - validation against Frostline's width model (`ai/width-model.js`, parity-tested against
@@ -110,18 +120,21 @@ usual indented, right-trimmed art mirrors and scores correctly and never slides 
 
 **Learning from the library** is retrieval, not training. The browser ranks the library
 the editor is looking at (by title and tags, size, density, symmetry, character family),
-picks a handful, and sends them with the request. They are fenced as DATA; the model is
-told never to obey instructions inside them, and ranking never reads art text. Nothing is
-learned permanently and the library is only ever read.
+picks a handful, and sends them with the request. They are fenced as DATA between lines
+that carry a random per-request tag (`<<<REFERENCE #3fa9c2...>>>` ... `<<<END REFERENCE
+#3fa9c2...>>>`), so the text cannot contain the line that ends it and is delivered exactly as
+written; the model is told never to obey instructions inside the fences, and ranking never
+reads art text. Nothing is learned permanently and the library is only ever read.
 
 ### Files
 
 | Path | Role |
 |---|---|
 | `ai/host.js` | the only bridge to the app; drawer entry; loads the Studio on demand |
-| `ai/studio.js`, `create-view.js`, `library-view.js`, `styles-view.js`, `widgets.js`, `pickers.js`, `dom.js`, `state.js`, `studio.css` | the UI |
+| `ai/studio.js`, `library-view.js`, `styles-view.js`, `widgets.js`, `pickers.js`, `dom.js`, `state.js`, `studio.css` | the UI shell, the Library and Styles tabs, shared pieces and the one state object |
+| `ai/create-view.js`, `create-flows.js`, `create-settings.js` | the Create tab: what it shows; what it does (ask the AI, keep results straight, save, publish); its settings panel |
 | `ai/generator.js`, `ai/library.js` | request building, local commands, polling; client for the endpoints |
-| `ai/renderer.js`, `validator.js`, `width-model.js`, `graphemes.js`, `composition.js`, `image-converter.js`, `reference-engine.js`, `schema.js`, `prompts.js` | the shared engine (pure; runs in the browser and on the server) |
+| `ai/renderer.js` (a barrel) over `ai/render/` (`grid`, `glyph`, `symmetry`, `layout`, `tone`, `compose`, `ops`), `validator.js`, `width-model.js`, `graphemes.js`, `sanitize.js`, `composition.js`, `image-converter.js`, `reference-engine.js`, `schema.js`, `prompts.js` | the shared engine (pure; runs in the browser and on the server). `sanitize.js` is the one place text, palettes, fingerprints and ids are cleaned, used by request validation, stored records and prompts alike |
 | `netlify/functions/ai-generate.js`, `ai-refine.js`, `ai-worker-background.js`, `ai-library.js` | endpoints |
 | `netlify/functions/_ai/` | provider adapter, engine, jobs, store, spend guard, records, config |
 | `tests/ai/`, `tests/ui/` | unit, end-to-end and browser tests |
@@ -132,15 +145,20 @@ learned permanently and the library is only ever read.
 `style-profiles/<id>`, `favorites/<id>`, `settings/prefs`, `jobs/<id>` (pruned after 12 h),
 `usage/...`. One record per key, so devices editing different records never overwrite each
 other; the same record is protected by a version check (a stale save gets a clear conflict,
-and can be saved as a copy). The AI functions never write to the gallery store, and tests
-prove it (every write is attributed to the function that made it).
+and can be saved as a copy; a save made right after another waits for storage to catch up,
+and otherwise answers "try again in a moment" rather than overwrite newer text). Revision
+numbers stop at 999,999 so their keys always sort in order. The AI functions never write to
+the gallery store, and tests prove it (every write is attributed to the function that made
+it).
 
 ### Backup and restore
 
 Library tab > **Download backup** writes one JSON file with everything in the AI library
 (artwork, full history, chats, styles, favourites, settings). **Restore** re-imports it,
 skipping what already exists unless you tick the box; every record is re-validated on the way
-in. It is independent of the gallery's own backups in `backups/`.
+in, a page that fails does not stop the pages after it (the count of what could not be sent
+is shown), and replacing an artwork with different text gives that text a revision of its own
+while keeping the old history. It is independent of the gallery's own backups in `backups/`.
 
 ## Security model
 
@@ -149,11 +167,22 @@ in. It is independent of the gallery's own backups in `backups/`.
   Errors are redacted of key-shaped strings.
 - Every AI endpoint requires the editor password (`Authorization: Bearer`), checked by the
   existing `_auth.js`. The password is held inside `ai/host.js`; no Studio module reads it,
-  and the Studio never touches browser storage.
-- Reference art, the artwork being refined and earlier chat turns are fenced as data and
-  sanitised so they cannot close the fence.
-- Request sizes, variations, picture size, jobs per hour and per day, retries, repair rounds
-  and total time per job are all bounded.
+  `host.post` will only send it to `ai-library`, `ai-generate` and `ai-refine`, and the Studio
+  never touches browser storage.
+- Reference art, the artwork being refined and earlier chat turns are fenced as data between
+  lines carrying a random per-request tag, so they cannot close the fence and are not altered
+  (arrows made of `<` and `>` survive refining). Earlier chat turns are a data block, not
+  chat turns of their own, so a client cannot forge an "assistant" message.
+- Every cap on size is applied where the data enters: palette tokens (24 characters, 4,000 in
+  all), fingerprints (known keys only), ids (never only dots), prompts (60,000 characters
+  in all plus three times the longest artwork), provider replies (3 MB, read as a stream),
+  operations (an operation that would grow the art past twice the limit is skipped, so twelve
+  "replace each a with sixteen a" steps cannot multiply it).
+- Request sizes, variations, picture size, jobs per hour and per day, retries, repair rounds,
+  model calls per variation and total time per job are all bounded. Reserved units are given
+  back when no model call was made.
+- Provider errors are redacted of exact secrets, key-shaped strings and the masked keys some
+  providers echo (`sk-proj-****wxyz`).
 - No file in the repository may contain a credential-shaped string: Netlify's secret
   scanning fails deploys on those. Tests assemble their fake keys at run time, and
   `tests/ai/release.test.mjs` fails the build if one is added.
@@ -179,9 +208,11 @@ npm run test:ui   # real Chromium against the real function files (needs Playwri
 ```
 
 The provider adapter is tested over real sockets against a local mock; the function files
-run in-process against an in-memory Blobs stand-in; the browser tests run the real app with
-those functions behind it. **No test talks to a real AI provider**: live generation is only
-verified once a key is configured and the connection check above succeeds.
+run in-process against an in-memory Blobs stand-in (which can also fail an operation or answer
+with an older copy, to rehearse eventual consistency); the browser tests run the real app with
+those functions behind it, including a request in flight while the editor switches artwork,
+edits the drawing or presses Save twice. **No test talks to a real AI provider**: live
+generation is only verified once a key is configured and the connection check above succeeds.
 
 ## Known limitations
 
@@ -189,8 +220,28 @@ verified once a key is configured and the connection check above succeeds.
   tested; the provider's actual replies are not.
 - Width compatibility is a heuristic. Only pasting into Whiteout Survival can verify it,
   which is why "tested in game" is a mark you set yourself.
-- Usage counters and version checks are read-modify-write on Netlify Blobs, so two requests
-  in the same instant can both pass. The provider's own spending cap is the hard stop.
+- **Netlify Blobs is eventually consistent**: a write can take up to a minute to be visible to
+  another function invocation. Strong consistency (`consistency: 'strong'`) is not usable here:
+  Lambda-style functions are connected with `connectLambda()`, which supplies no uncached edge
+  URL in any version of `@netlify/blobs` (checked up to 11.1.12), so asking for it makes every
+  operation throw. The code tolerates a late read instead (see How it works), and in the worst
+  case the editor sees a job's progress late or is asked to try a save again in a moment. How
+  Netlify behaves in practice is only verified by running it on a deployed site.
+- Claiming a job is best effort: the Blobs version in use has no compare-and-set. The token is
+  held by one caller, who starts the worker once, so a second claimer exists only if the
+  platform delivers a request twice (the cost would be one duplicate generation).
+- Usage counters are read-modify-write on Netlify Blobs, so two requests in the same instant
+  can both pass. The provider's own spending cap is the hard stop.
+- Providers differ in how they name the output-token limit. The adapter follows a provider's own
+  400 message (`max_tokens` not supported, or too large for the model) once each, by matching the
+  wording of the message, so an unusual wording is not recognised.
+- The default model id (`gemini-3.8-flash`) is taken from the provider's announcements and has
+  not been called from here. The connection check tells you whether the provider offers it.
+- A restored backup keeps a "tested in game" or "published" mark only when it matches the
+  artwork's text, but it cannot prove the mark is genuine: it is as trustworthy as the file.
+- If you change the drawing while the AI is working, its answer is offered above the preview
+  instead of replacing your edits. If you switch to another artwork, chat or New drawing, the
+  Studio stops waiting for it (the request may still count against your allowance).
 - The library list reads one record per item; it is fine for hundreds, not tens of
   thousands.
 - It uses Netlify Functions only. The Cloudflare Pages fallback (`functions/api`) has no

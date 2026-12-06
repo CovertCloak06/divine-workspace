@@ -66,6 +66,8 @@ export function createState() {
     chosen: -1,
     chat: [],
     conversationId: null,
+    epoch: 0,            // bumped whenever the Studio moves to something else (see bumpEpoch)
+    sendMode: 'refine',  // what the next message does: change the art on screen, or start a new drawing
     busy: false,
     progress: '',
     abort: null,
@@ -84,6 +86,22 @@ export function createState() {
     },
   };
   return S;
+}
+
+/* Called whenever the Studio moves on to something else: New, another artwork, another chat.
+ * Whatever is still being waited for belongs to the old context. The epoch tells that pending
+ * request so (it checks it before writing anything), the abort stops its polling, and the state
+ * a request leaves behind (busy, progress, offered results) is cleared. Returns the new epoch. */
+export function bumpEpoch(S) {
+  S.epoch += 1;
+  if (S.abort) { try { S.abort.abort(); } catch { /* already stopped */ } }
+  S.abort = null;
+  S.busy = false;
+  S.progress = '';
+  S.results = [];
+  S.chosen = -1;
+  S.sendMode = 'refine';
+  return S.epoch;
 }
 
 /* ------------------------------------------------------------------ history */
