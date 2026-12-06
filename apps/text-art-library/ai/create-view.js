@@ -403,7 +403,7 @@ export function createCreateView(ctx) {
   }
 
   function fixAuto(rep) {
-    const fx = autoFix(S.work.art, rep, { palette: S.controls.palette });
+    const fx = autoFix(S.work.art, rep, { palette: S.controls.palette, paletteStrict: true });      // an explicit Fix: enforce the palette
     if (!fx.changed) { toast('Nothing to fix automatically.'); return; }
     setArt(S, fx.art);
     toast(`Fixed: ${fx.applied.join('; ')}.`);

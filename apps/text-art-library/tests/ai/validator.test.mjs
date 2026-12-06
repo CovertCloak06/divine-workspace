@@ -112,9 +112,14 @@ test('palette: soft mode warns, strict mode errors, auto-fix remaps by density',
   const strict = validateArt(art, { palette: ['#', '.'], paletteStrict: true });
   assert.equal(find(strict, ISSUE.PALETTE_VIOLATION).severity, 'error');
   assert.equal(strict.ok, false);
-  const fixed = autoFix(art, strict, { palette: ['#', '.'] });
+  const fixed = autoFix(art, strict, { palette: ['#', '.'], paletteStrict: true });
   assert.equal(validateArt(fixed.art, { palette: ['#', '.'], paletteStrict: true }).ok, true);
   assert.match(fixed.applied.join(' '), /palette/);
+  // a palette that is only PREFERRED is reported, not enforced behind the editor's back
+  const kept = autoFix(art, soft, { palette: ['#', '.'] });
+  assert.equal(kept.art, art);
+  assert.equal(kept.changed, false);
+  assert.ok(find(validateArt(kept.art, { palette: ['#', '.'] }), ISSUE.PALETTE_VIOLATION), 'and the warning stays');
   // multi-character palette tokens (kaomoji parts) contribute their graphemes
   assert.ok(!find(validateArt('(\u{25D5}\u{25D5})', { palette: ['(\u{25D5}\u{25D5})'] }), ISSUE.PALETTE_VIOLATION));
 });

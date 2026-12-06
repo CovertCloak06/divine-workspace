@@ -227,7 +227,7 @@ uiSuite('AI Studio: generating and refining', (env) => {
     await previewMatches(page, /\*\.\*/);
     const body = env.mock.requests.at(-1).body.messages.at(-1).content;
     assert.match(body, /INSTRUCTION: Replace the eyes with stars/);
-    assert.match(body, /<<<CURRENT ARTWORK>>>/);
+    assert.match(body, /<<<CURRENT ARTWORK #[0-9a-f]{12}>>>/);
     await page.click('#ais-root button[aria-label="Undo"]');
     await previewMatches(page, /o\.o/);
   });

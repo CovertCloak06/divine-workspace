@@ -14,6 +14,7 @@ import { createProvider } from './_ai/provider.js';
 import { runJob } from './_ai/engine.js';
 import { aiStore, KEY, isValidId } from './_ai/store.js';
 import { claimJob, updateJob, failJob } from './_ai/jobs.js';
+import { releaseUnits } from './_ai/usage.js';
 
 const ACCEPTED = { statusCode: 202 };
 
@@ -33,6 +34,12 @@ export const handler = async (event) => {
     const job = await claimJob(store, jobId, token, { now: Date.now(), deadlineMs: cfg.jobDeadlineMs, retryMissing: 5 });
     if (!job) return ACCEPTED;                      // unknown job, wrong token or already claimed
 
+    // Units are reserved when the job is created. If the model was never called, nothing was
+    // spent, so they go back (best effort: the guard is a guard rail, not a meter).
+    const refundIfUnspent = async () => {
+      try { await releaseUnits(store, (job.request && job.request.variations) || 1, job.createdAt); } catch { /* best effort */ }
+    };
+    let modelReached = false;
     try {
       if (!cfg.configured) {
         throw new AiError(CODES.NOT_CONFIGURED, `AI generation is not set up on the server. ${cfg.problems.join(' ')}`.trim());
@@ -57,6 +64,7 @@ export const handler = async (event) => {
       };
 
       const out = await runJob({ request, provider, cfg, deadlineAt: job.deadlineAt, onProgress });
+      modelReached = true;
       await chain;
       await updateJob(store, job.id, (j) => {
         j.status = out.ok ? 'done' : 'error';
@@ -66,9 +74,11 @@ export const handler = async (event) => {
         j.progress = { total: j.progress.total, done: out.results.length };
         j.finishedAt = Date.now();
       });
+      if (!out.ok && out.usage.calls === 0) await refundIfUnspent();
       logEvent('job.finished', { ok: out.ok, calls: out.usage.calls, variations: out.results.length });
     } catch (err) {
       await failJob(store, job.id, err, { secrets: [cfg.apiKey] });
+      if (!modelReached && err instanceof AiError && err.code === CODES.NOT_CONFIGURED) await refundIfUnspent();
       logEvent('job.failed', { code: err && err.code ? err.code : 'UNKNOWN' });
     } finally {
       try { await store.delete(KEY.jobImage(job.id)); } catch { /* best effort */ }

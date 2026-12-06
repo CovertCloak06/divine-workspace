@@ -11,7 +11,8 @@ import { handler as library } from '../../netlify/functions/ai-library.js';
 import { handler as worker } from '../../netlify/functions/ai-worker-background.js';
 import { claimJob, createJob, failJob, pollJob, QUEUED_STALE_MS } from '../../netlify/functions/_ai/jobs.js';
 import { requestOrigin } from '../../netlify/functions/_ai/http.js';
-import { readUsage } from '../../netlify/functions/_ai/usage.js';
+import { readUsage, reserveUnits } from '../../netlify/functions/_ai/usage.js';
+import { normalizeRequest } from '../../ai/schema.js';
 import { readConfig } from '../../netlify/functions/_ai/config.js';
 import { aiStore, KEY as K, isValidId } from '../../netlify/functions/_ai/store.js';
 import { __keys, __failNext, access } from './_helpers/blobs-stand-in.mjs';
@@ -276,4 +277,45 @@ test('hostile event shapes do not crash the endpoints', async () => {
     const out = await generate(ev);
     assert.ok([400, 401].includes(out.statusCode), `status ${out.statusCode}`);
   }
+});
+
+/* ------------------------------------------------ units for work that never happened */
+
+/* Reserves units and writes a queued job for them, as the endpoint does, and returns what the
+ * worker would be handed. */
+async function reservedJob(requestPatch = {}, variations = 2) {
+  const cfg = readConfig(process.env);
+  const now = Date.now();
+  const request = { ...normalizeRequest('generate', { prompt: 'wolf', variations }, cfg.limits).value, ...requestPatch };
+  assert.equal((await reserveUnits(aiStore(), cfg.usage, request.variations, now)).ok, true);
+  const created = await createJob(aiStore(), { kind: 'generate', request, cfg, now });
+  const headers = { 'x-ai-job-token': created.token };
+  return { ...created, now, run: () => worker({ httpMethod: 'POST', headers, body: JSON.stringify({ jobId: created.job.id }) }) };
+}
+
+test('a job refused before the model was called gives its units back', async () => {
+  const j = await reservedJob({ text: 'x'.repeat(200_000) });           // far beyond what one model call may carry
+  assert.equal(await usedNow(j.now), 2);
+  await j.run();
+  const rec = JSON.parse(await aiStore().get(K.job(j.job.id)));
+  assert.equal(rec.status, 'error');
+  assert.equal(rec.error.code, 'AI_BAD_REQUEST');
+  assert.equal(mock.requests.length, 0, 'the provider was never called');
+  assert.equal(await usedNow(j.now), 0, 'so nothing was spent');
+});
+
+test('a job that did reach the model keeps its units spent, whether it succeeded or not', async () => {
+  const ok = await reservedJob({}, 1);
+  await ok.run();
+  assert.equal(JSON.parse(await aiStore().get(K.job(ok.job.id))).status, 'done');
+  assert.equal(await usedNow(ok.now), 1);
+
+  mock.close && await mock.close();
+  mock = await startMockProvider(() => ({ status: 500, body: { error: { message: 'down' } } }));
+  setEnv({ AI_BASE_URL: mock.url });
+  const bad = await reservedJob({}, 1);
+  await bad.run();
+  assert.ok(mock.requests.length >= 1, 'the provider was called');
+  assert.equal(JSON.parse(await aiStore().get(K.job(bad.job.id))).status, 'error');
+  assert.equal(await usedNow(bad.now), 2, 'a failed call may still have cost something, so it stays counted');
 });

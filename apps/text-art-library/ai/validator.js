@@ -15,7 +15,6 @@
 
 import {
   segmentGraphemes,
-  isBlankGrapheme,
   normalizeNewlines,
   CONTROL_CHARS_RE,
 } from './graphemes.js';
@@ -34,6 +33,7 @@ import {
   normalizeWhitespace,
   trimMargins,
   symmetrize,
+  isInk,
 } from './renderer.js';
 
 export const ISSUE = Object.freeze({
@@ -80,7 +80,7 @@ export function validateArt(art, opts = {}) {
 
   const normalized = normalizeNewlines(src);
   const grid = toGrid(normalized);
-  const hasInk = grid.some((r) => r.some((g) => !isBlankGrapheme(g)));
+  const hasInk = grid.some((r) => r.some(isInk));
 
   if (!hasInk) {
     add(ISSUE.EMPTY, 'error', 'The artwork is empty.');
@@ -142,7 +142,7 @@ export function validateArt(art, opts = {}) {
     const stray = new Map();
     for (const row of grid) {
       for (const g of row) {
-        if (!isBlankGrapheme(g) && !allowed.has(g)) stray.set(g, (stray.get(g) || 0) + 1);
+        if (isInk(g) && !allowed.has(g)) stray.set(g, (stray.get(g) || 0) + 1);
       }
     }
     if (stray.size) {
@@ -185,7 +185,7 @@ export function validateArt(art, opts = {}) {
 }
 
 function lastContentRow(grid) {
-  for (let i = grid.length - 1; i >= 0; i--) if (grid[i].some((g) => !isBlankGrapheme(g))) return i;
+  for (let i = grid.length - 1; i >= 0; i--) if (grid[i].some(isInk)) return i;
   return -1;
 }
 
@@ -203,7 +203,8 @@ export function issueScore(report) {
  * hygiene, palette substitution by density, symmetry mirroring, and trimming
  * shared margins. Anything that needs real redesign (e.g. an over-wide
  * composition) is left to an AI correction round, which the engine accepts only
- * if it keeps the original shape. */
+ * if it keeps the original shape.
+ * opts: { palette?: string[], paletteStrict?: boolean } */
 export function autoFix(art, report, opts = {}) {
   let cur = normalizeNewlines(art);
   const applied = [];
@@ -220,7 +221,10 @@ export function autoFix(art, report, opts = {}) {
       applied.push('normalized whitespace');
     }
   }
-  if (codes.has(ISSUE.PALETTE_VIOLATION) && opts.palette && opts.palette.length) {
+  // A palette the editor only PREFERS is not enforced behind their back: the model's
+  // character choices stand and the report says so. Strict palettes, and an explicit "Fix"
+  // from the editor (which passes paletteStrict), are remapped.
+  if (codes.has(ISSUE.PALETTE_VIOLATION) && opts.paletteStrict && opts.palette && opts.palette.length) {
     const { art: next, changed } = remapToPalette(cur, opts.palette);
     if (changed) {
       cur = next;

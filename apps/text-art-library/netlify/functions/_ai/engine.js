@@ -22,7 +22,7 @@ import {
 } from '../../../ai/prompts.js';
 import { parseModelJson, validateGeneration } from '../../../ai/schema.js';
 import { applyOperations, normalizeWhitespace } from '../../../ai/renderer.js';
-import { validateArt, autoFix, issueScore } from '../../../ai/validator.js';
+import { validateArt, autoFix, issueScore, ISSUE } from '../../../ai/validator.js';
 import { keepsComposition } from '../../../ai/composition.js';
 import { budgetReferences } from '../../../ai/reference-engine.js';
 import { segmentGraphemes, isBlankGrapheme } from '../../../ai/graphemes.js';
@@ -31,6 +31,23 @@ import { AiError, CODES, publicError } from './errors.js';
 const FATAL = new Set([CODES.AUTH, CODES.MODEL_NOT_FOUND, CODES.NOT_CONFIGURED]);
 const REPAIR_MARGIN_MS = 15_000;         // no repair round this close to the deadline
 const MIN_CALL_MS = 3_000;               // no model call with less time than this left
+
+/* The most text one model call may carry: room for the instructions, references, palette and
+ * history, plus three times the longest artwork allowed. Every field is capped on its own as
+ * well; this is the backstop that keeps the sum from ever being a surprise (cost, latency, and
+ * providers that reject an oversized request). Pictures are not counted. */
+export function promptBudget(cfg) {
+  return 30_000 + 3 * cfg.limits.maxChars;
+}
+
+export function promptChars(messages) {
+  let n = 0;
+  for (const m of messages || []) {
+    if (typeof m.content === 'string') n += m.content.length;
+    else if (Array.isArray(m.content)) for (const p of m.content) if (p && p.type === 'text') n += String(p.text || '').length;
+  }
+  return n;
+}
 
 /* Notes for choices a model made that do not match the requested mode. These
  * are advisory only: a mixed-character drawing is never rejected. */
@@ -73,7 +90,12 @@ export async function runJob({
   const total = request.variations;
   const results = new Array(total).fill(null);
   const usage = { calls: 0, promptTokens: 0, completionTokens: 0 };
-  const callBudget = total * (1 + cfg.maxFormatRetries + cfg.maxCorrections);
+  // One variation can make a draft and up to maxCorrections repairs, each of which may be re-asked
+  // maxFormatRetries times. Each variation gets exactly that many calls, so a variation in
+  // trouble cannot use up the calls the others need; the job total is the sum.
+  const perVariationCalls = (1 + cfg.maxFormatRetries) * (1 + cfg.maxCorrections);
+  const callBudget = total * perVariationCalls;
+  const maxPrompt = promptBudget(cfg);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.max(0, deadlineAt - now()));
   let fatal = null;
@@ -96,11 +118,17 @@ export async function runJob({
 
   const timeLeft = () => deadlineAt - now();
 
-  async function ask(messages) {
-    if (usage.calls >= callBudget) {
+  async function ask(messages, tally) {
+    if (tally.calls >= perVariationCalls || usage.calls >= callBudget) {
       throw new AiError(CODES.LIMIT, 'This job used up its allowance of model calls.');
     }
+    const size = promptChars(messages);
+    if (size > maxPrompt) {
+      throw new AiError(CODES.BAD_REQUEST,
+        `This request is too large for one model call (${size.toLocaleString('en-US')} characters of text; the limit is ${maxPrompt.toLocaleString('en-US')}). Use fewer references, a shorter palette or smaller artwork.`);
+    }
     if (timeLeft() < minCallMs) throw new AiError(CODES.TIMEOUT, 'The job ran out of time before the AI finished.');
+    tally.calls += 1;
     usage.calls += 1;
     const out = await provider.chat(messages, {
       signal: ctrl.signal,
@@ -116,11 +144,11 @@ export async function runJob({
 
   /* One model exchange that must yield a usable structured reply; re-asks (with
    * the reason) a bounded number of times when it does not. */
-  async function askForArt(messages, { requireArt }) {
+  async function askForArt(messages, { requireArt, tally }) {
     let msgs = messages;
     let problem = '';
     for (let attempt = 0; attempt <= cfg.maxFormatRetries; attempt++) {
-      const out = await ask(msgs);
+      const out = await ask(msgs, tally);
       const parsed = parseModelJson(out.text);
       if (parsed.ok) {
         const v = validateGeneration(parsed.value, { ...cfg.limits, requireArt });
@@ -162,7 +190,7 @@ export async function runJob({
 
   function validateAndFix(art, fixes) {
     let report = validateArt(art, vopts);
-    const fx = autoFix(art, report, { palette: request.palette });
+    const fx = autoFix(art, report, { palette: request.palette, paletteStrict: request.paletteStrict });
     if (fx.changed) {
       art = fx.art;
       fixes.push(...fx.applied);
@@ -173,13 +201,14 @@ export async function runJob({
 
   async function produceVariation(index) {
     if (fatal) return { index, ok: false, error: publicError(fatal, [cfg.apiKey]) };
+    const tally = { calls: 0 };
     try {
       const variation = total > 1 ? { index, total } : undefined;
       const messages = build({
         params, references: refs, styleNotes: request.styleNotes,
         fingerprint: request.fingerprint, variation, history: request.history,
       });
-      const draft = await askForArt(messages, { requireArt: kind === 'generate' });
+      const draft = await askForArt(messages, { requireArt: kind === 'generate', tally });
       const warnings = [...draft.warnings];
       const fixes = [];
 
@@ -187,6 +216,11 @@ export async function runJob({
       const first = assemble(draft.value, base);
       let { art, report } = validateAndFix(first.art, fixes);
       const operationsApplied = first.applied;
+      if (report.issues.some((i) => i.code === ISSUE.EMPTY)) {
+        throw new AiError(CODES.BAD_RESPONSE, kind === 'refine' && draft.value.art == null
+          ? 'Those operations would have removed all of the artwork, so nothing was changed.'
+          : 'The model returned artwork with nothing visible in it.');
+      }
       if (kind === 'refine' && draft.value.art == null && operationsApplied.every((o) => !o.ok)) {
         warnings.push('None of the requested operations could be applied, so the artwork is unchanged.');
       }
@@ -195,13 +229,13 @@ export async function runJob({
       // drawing survives. A repair that changes the picture is thrown away.
       let corrections = 0;
       let rejected = 0;
-      while (corrections < cfg.maxCorrections && !fatal && timeLeft() > repairMarginMs && usage.calls < callBudget) {
+      while (corrections < cfg.maxCorrections && !fatal && timeLeft() > repairMarginMs && tally.calls < perVariationCalls) {
         const fixable = report.issues.filter((i) => i.fixable === 'ai' && i.severity !== 'info');
         if (!fixable.length) break;
         corrections += 1;
         let candidate;
         try {
-          candidate = await askForArt(buildCorrectionMessages({ params, art, issues: fixable }), { requireArt: true });
+          candidate = await askForArt(buildCorrectionMessages({ params, art, issues: fixable }), { requireArt: true, tally });
         } catch (err) {
           if (err instanceof AiError && FATAL.has(err.code)) throw err;
           warnings.push('A repair attempt failed and was skipped.');
@@ -211,7 +245,15 @@ export async function runJob({
         const nextFixes = [];
         const fixed = validateAndFix(next.art, nextFixes);
         const keeps = keepsComposition(art, fixed.art);
-        if (keeps.ok && issueScore(fixed.report) < issueScore(report)) {
+        // Better means fewer or lighter problems. A drawing that is still too wide but clearly
+        // narrower than before is progress too (models often take two or three rounds to get
+        // under a width), so it is accepted when the width was the problem being repaired.
+        const widthIssue = fixable.some((i) => i.code === ISSUE.TOO_WIDE || i.code === ISSUE.CAUTION_WIDTH);
+        const before = issueScore(report);
+        const after = issueScore(fixed.report);
+        const narrower = fixed.report.metrics.visualWidth <= report.metrics.visualWidth - 0.5;
+        if (keeps.ok && !fixed.report.issues.some((i) => i.code === ISSUE.EMPTY)
+            && (after < before || (after === before && widthIssue && narrower))) {
           art = fixed.art;
           report = fixed.report;
           fixes.push('asked the model for a smaller repair', ...nextFixes);
