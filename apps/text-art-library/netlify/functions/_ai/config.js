@@ -59,6 +59,12 @@ export function readConfig(env = process.env) {
     const okProtocol = u.protocol === 'https:' || (u.protocol === 'http:' && isLoopback(u.hostname));
     if (!okProtocol) problems.push('AI_BASE_URL must be an https URL (http is allowed only for localhost).');
     baseHost = u.host;
+    // The key belongs in AI_API_KEY, where it is sent as a header and kept out of logs and error
+    // text. A key inside the URL would be written wherever the URL is (and a query string would be
+    // dropped when the request path is added anyway).
+    if (u.username || u.password || u.search || u.hash) {
+      problems.push('AI_BASE_URL must not contain a user name, password, query string or fragment. Put the key in AI_API_KEY.');
+    }
     if (!baseUrl.endsWith('/')) baseUrl += '/';
   } catch {
     problems.push('AI_BASE_URL is not a valid URL.');

@@ -19,6 +19,9 @@ import { AiError, CODES, redact, logEvent } from './errors.js';
 const USER_AGENT = 'Frostline-AI-Studio/1';   // generic on purpose: no personal details
 const MAX_BACKOFF_MS = 8_000;
 const MAX_RETRY_AFTER_MS = 20_000;
+/* A chat answer is a few kilobytes and a model list a few tens. Anything near this size is a
+ * broken or hostile endpoint, and it is never read into memory past the limit. */
+export const MAX_RESPONSE_BYTES = 3 * 1024 * 1024;
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -39,6 +42,50 @@ export function upstreamMessage(text) {
   }
   if (!msg) msg = String(text || '');
   return msg.replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
+const tooLarge = () => new AiError(CODES.BAD_RESPONSE,
+  `The AI provider's answer was larger than ${Math.round(MAX_RESPONSE_BYTES / (1024 * 1024))} MB, so it was discarded. Check AI_BASE_URL.`);
+
+/* The response body as text, never holding more than `limit` bytes. */
+async function readBounded(res, limit) {
+  const declared = Number(res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-length') : NaN);
+  if (Number.isFinite(declared) && declared > limit) throw tooLarge();
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text();                       // a stand-in without a stream (tests)
+    if (text.length > limit) throw tooLarge();
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      try { await reader.cancel(); } catch { /* closing anyway */ }
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/* What a 400 about the token limit asks for: a different parameter name (newer OpenAI models
+ * accept only max_completion_tokens) or a smaller number (a model's own ceiling). */
+export function tokenLimitFix(message, current, usingParam) {
+  const msg = String(message || '');
+  if (usingParam === 'max_tokens' && /max_completion_tokens/i.test(msg) && /max_tokens/i.test(msg)
+      && /unsupported|not supported|instead|use /i.test(msg)) {
+    return { param: 'max_completion_tokens' };
+  }
+  if (/max(_completion)?_tokens|output tokens|completion tokens|max output/i.test(msg)
+      && /too (large|high|big)|at most|maximum|must be|exceed|between|up to|not more than|limit/i.test(msg)) {
+    const numbers = (msg.match(/\d[\d,]*/g) || []).map((n) => Number(n.replace(/,/g, ''))).filter((n) => n >= 16 && n < current);
+    if (numbers.length) return { cap: Math.max(...numbers) };
+  }
+  return null;
 }
 
 function parseRetryAfter(value) {
@@ -90,7 +137,7 @@ function createOpenAICompatible(cfg, deps = {}) {
   const random = deps.random || Math.random;
   const now = deps.now || Date.now;
   const secrets = [cfg.apiKey];
-  const state = { jsonUnsupported: false };
+  const state = { jsonUnsupported: false, tokenParam: 'max_tokens', tokenCap: null };
 
   const headers = () => ({
     'Content-Type': 'application/json',
@@ -111,9 +158,10 @@ function createOpenAICompatible(cfg, deps = {}) {
     }
     try {
       const res = await fetchImpl(url, { ...init, signal: ctrl.signal });
-      const text = await res.text();
+      const text = await readBounded(res, MAX_RESPONSE_BYTES);
       return { status: res.status, text, headers: res.headers };
     } catch (err) {
+      if (err instanceof AiError) throw err;
       if (timedOut) {
         throw new AiError(CODES.TIMEOUT, `The AI provider did not answer within ${Math.round(timeoutMs / 1000)} seconds.`, { retryable: true });
       }
@@ -132,7 +180,7 @@ function createOpenAICompatible(cfg, deps = {}) {
       model: cfg.model,
       messages,
       stream: false,
-      max_tokens: maxTokens,
+      [state.tokenParam]: state.tokenCap ? Math.min(maxTokens, state.tokenCap) : maxTokens,
     };
     if (cfg.temperature != null) body.temperature = cfg.temperature;
     if (cfg.reasoningEffort) body.reasoning_effort = cfg.reasoningEffort;
@@ -186,6 +234,8 @@ function createOpenAICompatible(cfg, deps = {}) {
       let json = opts.json !== false && cfg.jsonMode !== 'off' && !(cfg.jsonMode === 'auto' && state.jsonUnsupported);
       let attempt = 0;
       let downgraded = false;
+      let renamed = false;
+      let capped = false;
       for (;;) {
         if (opts.signal && opts.signal.aborted) {
           throw new AiError(CODES.TIMEOUT, 'The job ran out of time before the AI provider answered.');
@@ -204,6 +254,21 @@ function createOpenAICompatible(cfg, deps = {}) {
             json = false;
             state.jsonUnsupported = true;
             continue;
+          }
+          // Provider does not accept our token-limit parameter or value: adapt once each, remember.
+          if (err.code === CODES.BAD_REQUEST && (!renamed || !capped)) {
+            const current = state.tokenCap ? Math.min(maxTokens, state.tokenCap) : maxTokens;
+            const fix = tokenLimitFix(err.message, current, state.tokenParam);
+            if (fix && fix.param && !renamed) {
+              renamed = true;
+              state.tokenParam = fix.param;
+              continue;
+            }
+            if (fix && fix.cap && !capped) {
+              capped = true;
+              state.tokenCap = fix.cap;
+              continue;
+            }
           }
           if (!err.retryable || attempt >= maxRetries) throw err;
           const backoff = Math.min(MAX_BACKOFF_MS, 500 * 2 ** attempt) * (0.5 + random() * 0.5);

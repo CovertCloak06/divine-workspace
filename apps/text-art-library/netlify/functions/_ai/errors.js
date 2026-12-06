@@ -57,6 +57,10 @@ const SECRET_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{16,}/g,                      // OpenAI / Anthropic style keys
   /\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi,          // bearer tokens
   /([?&](?:key|api_key|apikey|access_token|token)=)[^&\s"']+/gi,
+  // Providers often echo a MASKED key back ("sk-proj-********wxyz", "AIza**********1234",
+  // "sk-...wxyz"). The mask is theirs, but the beginning and end of a key are still part of it.
+  /[A-Za-z0-9_-]{2,}[*\u2022]{4,}[A-Za-z0-9_-]*/g,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{0,12}\.{3}[A-Za-z0-9_-]{2,8}/g,
 ];
 
 /* Removes known secrets (exact values) and anything shaped like one. */
@@ -68,7 +72,9 @@ export function redact(text, secrets = []) {
   out = out.replace(SECRET_PATTERNS[0], '[redacted]')
     .replace(SECRET_PATTERNS[1], '[redacted]')
     .replace(SECRET_PATTERNS[2], 'Bearer [redacted]')
-    .replace(SECRET_PATTERNS[3], '$1[redacted]');
+    .replace(SECRET_PATTERNS[3], '$1[redacted]')
+    .replace(SECRET_PATTERNS[4], '[redacted]')
+    .replace(SECRET_PATTERNS[5], '[redacted]');
   return out;
 }
 
