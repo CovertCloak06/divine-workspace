@@ -1,7 +1,7 @@
 {
-  "lastRunUtc": "2026-12-07T21:25:14.841Z",
+  "lastRunUtc": "2026-12-08T09:28:12.355Z",
   "source": "https://frostline-art.netlify.app/.netlify/functions/get-art",
   "pieces": 330,
   "deletedIds": 76,
-  "changed": false
+  "changed": true
 }
