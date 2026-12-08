@@ -74,12 +74,12 @@ function applyThemeTags(list) {
 // list arriving late — never let it undo what the editor just did.
 function adoptServerThemes(list) {
   if (pendingThemes) {
-    const same = sameList(list.filter((t) => t !== 'all'), pendingThemes.tags);
-    if (same || Date.now() - pendingThemes.at >= THEMES_PENDING_MS) {
-      pendingThemes = null;
-    } else {
-      return;
-    }
+    // Inside the window the list THIS device saved stands, even after the server
+    // has answered with it once: a later read can still come from a node that
+    // hasn't caught up and would bring the old list back. (A change made on
+    // another device shows up once the window is over.)
+    if (Date.now() - pendingThemes.at < THEMES_PENDING_MS) return;
+    pendingThemes = null;
   }
   applyThemeTags(list);
 }
@@ -1233,7 +1233,8 @@ async function saveTagsManager() {
       if (hit) {
         p.tags = [...new Set(next)];
         touched++;
-        recentEdits.set(p.id, { rec: { ...p }, ts: Date.now() });   // survive a late get-art read
+        rememberEdit({ ...p });          // survive a late get-art read (even across a reload)
+        syncDraftTags(p.id, p.tags);     // …and an old autosaved editor draft
       }
     }
     if (touched) await API.savePieces(state.library, [...state.deletedIds], state.password);
@@ -1276,11 +1277,13 @@ async function saveTagsManager() {
  * both places say so and offer a way to publish. */
 let catId = null;        // piece open in the card picker
 let catDirty = false;    // did anything change since it opened?
-let catChain = Promise.resolve();   // saves go one after another, never out of order
 
 // Apply `mutate` to the library copy of piece `id`, show it at once, and save.
-// A failed save puts the old copy back so the screen never claims what the server
-// doesn't have.
+// Saves for one piece go one at a time: `base` is the last copy the server is KNOWN
+// to have, taps made while a save is in flight are folded into the next save (so
+// quick taps can't land out of order), and if the server refuses, `base` goes back
+// — never a half-way copy — so the screen never claims what the server doesn't have.
+const editBursts = new Map();   // id -> { base, saving, again }
 function editPieceNow(id, mutate) {
   const idx = state.library.findIndex((x) => x && x.id === id);
   if (idx < 0) return;
@@ -1289,27 +1292,58 @@ function editPieceNow(id, mutate) {
   const lib = state.library.slice();
   lib[idx] = piece;
   state.library = lib;
-  recentEdits.set(id, { rec: piece, ts: Date.now() });
+  rememberEdit(piece);
+  syncDraftTags(id, piece.tags);
   recomputeMerged();
   cacheNow();
   catDirty = true;
-  catChain = catChain.then(async () => {
-    const r = await API.savePiece(piece, state.password);
-    if (r.ok && !r.local) return;
-    if (r.ok && r.local) { showToast('Saved on this device only — the server could not be reached'); return; }
-    const i = state.library.findIndex((x) => x && x.id === id);
-    if (i >= 0 && state.library[i] === piece) {   // nothing newer happened since
-      const back = state.library.slice();
-      back[i] = before;
-      state.library = back;
-      recentEdits.delete(id);
-      recomputeMerged();
-      cacheNow();
-      paintCatPicker();
-      render();
-    }
-    showToast('Couldn’t save that — ' + (r.error || 'try again'));
-  });
+  let burst = editBursts.get(id);
+  if (!burst) { burst = { base: before, saving: false, again: false }; editBursts.set(id, burst); }
+  if (burst.saving) { burst.again = true; return; }
+  flushEdits(id, burst);
+}
+async function flushEdits(id, burst) {
+  burst.saving = true;
+  let failed = null;
+  try {
+    do {
+      burst.again = false;
+      const cur = state.library.find((x) => x && x.id === id);
+      if (!cur) break;                                    // deleted meanwhile — nothing to save
+      const r = await API.savePiece(cur, state.password);
+      if (!r.ok) { failed = r.error || 'try again'; break; }
+      burst.base = cur;
+      if (r.local) showToast('Saved on this device only — the server could not be reached');
+    } while (burst.again);
+  } catch { failed = 'try again'; }
+  editBursts.delete(id);
+  if (failed) revertEdit(id, burst.base, failed);
+}
+function revertEdit(id, base, why) {
+  const i = state.library.findIndex((x) => x && x.id === id);
+  if (i >= 0) {
+    const back = state.library.slice();
+    back[i] = base;
+    state.library = back;
+    forgetEdit(id);
+    syncDraftTags(id, base.tags);
+    recomputeMerged();
+    cacheNow();
+    try { paintCatPicker(); render(); } catch { /* the message below still tells the truth */ }
+  }
+  showToast('Couldn’t save that — ' + why);
+}
+// An autosaved editor draft remembers the Tags text it was opened with. If the picker
+// (or a tab rename) changes the piece's tags afterwards, that draft would put the OLD
+// tags back the next time the piece is edited — keep it in step.
+function syncDraftTags(id, tags) {
+  try {
+    const all = loadDrafts();
+    const d = all['edit:' + id];
+    if (!d) return;
+    d.tags = (Array.isArray(tags) ? tags : []).join(', ');
+    saveDrafts(all);
+  } catch { /* storage unavailable */ }
 }
 
 function paintCatPicker() {
@@ -3014,12 +3048,26 @@ async function copyArt(text, btn, isLightbox, id) {
     try { document.execCommand('copy'); } catch {}
     ta.remove();
   }
-  const original = isLightbox ? '📋 Copy to Clipboard' : '📋 Copy';
+  // wos120: a card footer is one tight row (Copy · thumbs-up · flag). The button
+  // used to come back as "📋 Copy" (wider than the card's plain "Copy") and say
+  // "✓ Copied!" in between (much wider) — either could push the flag onto a second
+  // row on a phone. So: remember the button's REAL label the first time and put
+  // exactly that back, and on a card keep the button the same width while it shows
+  // "copied" (just the check mark; it is also green). The big lightbox button has
+  // the room, so it still says "✓ Copied!".
+  if (btn.dataset.label === undefined) btn.dataset.label = btn.textContent;
+  clearTimeout(btn._copiedTimer);
+  if (!isLightbox && !btn.classList.contains('copied')) {
+    btn.style.minWidth = btn.getBoundingClientRect().width + 'px';
+  }
   btn.classList.add('copied');
-  btn.textContent = '✓︎ Copied!';
-  setTimeout(() => {
+  btn.textContent = isLightbox ? '✓︎ Copied!' : '✓︎';
+  if (!isLightbox) btn.setAttribute('aria-label', 'Copied');
+  btn._copiedTimer = setTimeout(() => {
     btn.classList.remove('copied');
-    btn.textContent = original;
+    btn.textContent = btn.dataset.label;
+    btn.style.minWidth = '';
+    btn.removeAttribute('aria-label');
   }, 1400);
 }
 
@@ -5009,11 +5057,36 @@ const recentDels = new Map();   // id -> ts
 // edit would blink back out of the gallery ("I put it in a tab and it isn't
 // there"). Overlaid in resolveLibrary for the same 90s window.
 const recentEdits = new Map();  // id -> { rec, ts }
+const RECENT_EDITS_KEY = 'frostline:recent-edits:v1';
+// Kept in localStorage as well as memory: a reload inside the window starts with an
+// empty map, while the store may still be serving the old copy of the piece.
+(() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(RECENT_EDITS_KEY) || '{}');
+    const now = Date.now();
+    for (const [id, v] of Object.entries(saved || {})) {
+      if (v && v.rec && v.rec.id === id && now - v.ts < RECENT_WINDOW_MS) recentEdits.set(id, v);
+    }
+  } catch { /* storage unavailable or unreadable — start empty */ }
+})();
+function persistRecentEdits() {
+  try {
+    if (!recentEdits.size) { localStorage.removeItem(RECENT_EDITS_KEY); return; }
+    const text = JSON.stringify(Object.fromEntries(recentEdits));
+    // a huge batch (e.g. renaming a tab used by hundreds of pieces) stays memory-only
+    if (text.length < 900000) localStorage.setItem(RECENT_EDITS_KEY, text);
+    else localStorage.removeItem(RECENT_EDITS_KEY);
+  } catch { /* storage full or blocked */ }
+}
+function rememberEdit(rec) { recentEdits.set(rec.id, { rec, ts: Date.now() }); persistRecentEdits(); }
+function forgetEdit(id) { if (recentEdits.delete(id)) persistRecentEdits(); }
 function pruneRecent() {
   const now = Date.now();
   for (const [id, v] of recentSubs) if (now - v.ts > RECENT_WINDOW_MS) recentSubs.delete(id);
   for (const [id, ts] of recentDels) if (now - ts > RECENT_WINDOW_MS) recentDels.delete(id);
-  for (const [id, v] of recentEdits) if (now - v.ts > RECENT_WINDOW_MS) recentEdits.delete(id);
+  let dropped = false;
+  for (const [id, v] of recentEdits) if (now - v.ts > RECENT_WINDOW_MS) { recentEdits.delete(id); dropped = true; }
+  if (dropped) persistRecentEdits();
 }
 async function refreshMyArt() {
   const t = ownerToken(false);
@@ -5115,7 +5188,7 @@ async function commitSave() {
     alert('Save failed: ' + (r.error || 'unknown'));
     return;
   }
-  recentEdits.set(piece.id, { rec: piece, ts: Date.now() });   // wos120
+  rememberEdit(piece);   // wos120
   cacheNow();
   recomputeMerged();
   clearDraft(); // successful save → autosaved draft is now obsolete
@@ -5140,7 +5213,7 @@ async function deletePiece(p) {
 
   state.library = state.library.filter((u) => u.id !== p.id);
   state.deletedIds.add(p.id); // tombstone so a redeploy can't bring it back
-  recentEdits.delete(p.id);   // wos120: a deleted piece must not be re-added from the edit overlay
+  forgetEdit(p.id);           // wos120: a deleted piece must not be re-added from the edit overlay
 
   const r = await API.deletePiece(p.id, state.password);
   if (!r.ok) {

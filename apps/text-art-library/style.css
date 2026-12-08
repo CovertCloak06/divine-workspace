@@ -4781,12 +4781,34 @@ html body .card .card-footer .copy-btn {
   margin: 0 !important;
   flex: 0 0 auto;
   white-space: nowrap;
-  padding: 3px 6px !important;
+}
+@media (max-width: 480px) {
+  /* phones only: a 360px phone has ~117px of footer; desktop keeps the 4px 12px pill */
+  html body .card .card-footer .copy-btn { padding: 3px 6px !important; }
 }
 html body .card .card-footer .card-act { flex: 0 0 auto; white-space: nowrap; }
 html body .card .card-footer .flag-corner { min-width: 4.2em; }
 html body .card .card-footer .act-label,
 html body .card .card-footer .flag-label { white-space: nowrap; }
+
+/* When the three controls cannot share one row, the THUMBS-UP is the one that moves: it
+   takes its own row on top, so Copy and the flag stay together on the bottom row, in
+   the two bottom corners. (Plain wrapping would have sent the flag — the last cell —
+   down alone, leaving Copy up on the first row.)
+   The footer is a size container, so this is decided from the room it really has, in
+   em of its own text size: the controls scale with the text, so a larger system font
+   needs proportionally more room. The wrapping above stays as the last-resort
+   fallback (browsers without container queries, or a screen so narrow that even
+   Copy + flag cannot share a row). */
+html body .card .card-footer { container-type: inline-size; font-size: 10px; }
+@container (max-width: 11.2em) {
+  html body .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
+}
+@media (min-width: 481px) {
+  @container (max-width: 13.9em) {
+    html body .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
+  }
+}
 
 /* ---- Favorites: its own button in the header, mirroring the menu button ---- */
 .favs-btn {
@@ -4865,7 +4887,13 @@ html body .card .card-footer .flag-label { white-space: nowrap; }
   flex-wrap: wrap;
   gap: 8px;
   margin: 8px 0 4px;
+  padding: 3px;                      /* room for the lit chip's ring so scrolling never clips it */
+  overflow-y: auto;                  /* up to 40 tabs: the list scrolls, the buttons below stay on screen */
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
+#cat-chips { max-height: 42vh; max-height: 42dvh; }
+#edit-cats { max-height: 24vh; max-height: 24dvh; }
 .cat-chip {
   appearance: none;
   -webkit-appearance: none;
