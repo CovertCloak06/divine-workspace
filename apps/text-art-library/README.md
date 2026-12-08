@@ -131,6 +131,29 @@ You can ship with either or both backends in the folder — the client picks whi
 - Tap the **snowflake icon** in the header **7 times within 3 seconds** to open the auth modal.
 - Editor mode lasts until the tab is closed or refreshed.
 
+## Tabs and categorising (wos120)
+
+- The gallery starts with just the built-in **All** tab (it always shows every published piece).
+  The editor builds the rest: **✎ edit** on the tab bar → type a name → **+ Add** → **Save tabs**.
+- A tab shows every published piece whose `tags` include the tab's name (compared lowercase, single-spaced).
+  To put art in a tab: tap **🏷 tabs** on the card (saves instantly), or tap the tab chips in the save sheet.
+  Drafts never show in tabs — the picker says so and has a **Publish it** button.
+- The tab list lives at the blob key `config/theme-tags` as `{ "v": 2, "tags": [...] }` (`save-tags` writes it,
+  `get-art` returns it as `themeTags`). A bare array there is the pre-wos120 list and is read as "erased"; it stays
+  in storage untouched until the editor saves a new list. An empty list is valid (= only **All**).
+- Renaming a tab renames that tag on every piece. Removing a tab never touches the art.
+- **Favorites** is its own header button (top-right), not a tab; likes are per device (`frostline:liked-art`).
+
+## Tests (site)
+
+Browser tests run the real function files against an in-memory Blobs stand-in (no network, no real data):
+
+```bash
+node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
+```
+
+They need Playwright (preinstalled in the cloud sandbox; the browser tests skip themselves without it).
+
 ## WoS rules (cheat-sheet)
 
 Whiteout Survival chat renders in a proportional font, so raw character counts
