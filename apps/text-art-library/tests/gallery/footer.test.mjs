@@ -5,23 +5,32 @@
 //   node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
 
 import assert from 'node:assert/strict';
-import { siteSuite, test, SEED } from './harness.mjs';
+import { siteSuite, test } from './harness.mjs';
 import { __seed } from './_helpers/blobs-stand-in.mjs';
 
 const WIDTHS = [320, 340, 360, 390, 412, 480, 481, 600, 768, 1100, 1440];
 const SCALES = [1, 1.15, 1.3, 1.5];
 const FLAGGED = ['wolf-1', 'cat-1', 'banner-1', 'plain-1'];
 
-/* Imitates the browser's text-size setting: only the TEXT grows (computed font sizes) while boxes,
- * paddings and gaps stay put — which is what the real setting does. Runs in the page. */
-function setTextScale(scale) {
+/* Imitates the browser's text-size setting: only the TEXT grows while boxes, paddings and gaps stay put.
+ * A real phone may do this in either of two ways, and the page has to cope with both:
+ *   'all'      — computed font sizes grow, the footer's own too (so em units grow with them)
+ *   'controls' — only the glyphs of Copy / thumbs-up / flag grow; the footer's computed size (the em that
+ *                the CSS thresholds are measured in) stays the same
+ * Runs in the page. */
+function setTextScale({ scale, mode }) {
   for (const f of document.querySelectorAll('.card-footer')) {
-    for (const el of [f, ...f.querySelectorAll('.copy-btn, .card-act')]) {
+    const els = [...f.querySelectorAll('.copy-btn, .card-act')];
+    if (mode === 'all') els.push(f);
+    for (const el of els) {
       if (el.dataset.fs0 === undefined) el.dataset.fs0 = getComputedStyle(el).fontSize;
       el.style.setProperty('font-size', `${parseFloat(el.dataset.fs0) * scale}px`, 'important');
     }
   }
+  window.dispatchEvent(new Event('resize'));   // the page re-measures its footers on a resize
 }
+const MODES = ['all', 'controls'];
+const settle = (page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
 /* Runs in the page: the problems found on EVERY card in the grid (an empty list = all clear). */
 function problems({ width, scale }) {
@@ -86,16 +95,19 @@ siteSuite('card footer', (env) => {
 
   for (const width of WIDTHS) {
     for (const editor of [false, true]) {
-      test(`${width}px, ${editor ? 'editor' : 'visitor'}: Copy left, flag right, nothing overlaps (flagged and not, text up to 150%)`, async () => {
+      test(`${width}px, ${editor ? 'editor' : 'visitor'}: Copy left, flag right, nothing overlaps (flagged and not, text up to 150%, both ways a phone can enlarge it)`, async () => {
         env.reset();
         flagSome();
         const { page, errors } = await env.app({ width, height: 900, unlocked: editor });
-        for (const scale of SCALES) {
-          await page.evaluate(setTextScale, scale);
-          const r = await page.evaluate(problems, { width, scale });
-          assert.ok(r.cards >= 7, 'the whole test library is on screen');
-          assert.equal(r.flagged, FLAGGED.length, 'the flagged cards are shown flagged');
-          assert.deepEqual(r.problems, [], `at ${scale}x text: ${JSON.stringify(r.problems.slice(0, 2))}`);
+        for (const mode of MODES) {
+          for (const scale of SCALES) {
+            await page.evaluate(setTextScale, { scale, mode });
+            await settle(page);
+            const r = await page.evaluate(problems, { width, scale });
+            assert.ok(r.cards >= 7, 'the whole test library is on screen');
+            assert.equal(r.flagged, FLAGGED.length, 'the flagged cards are shown flagged');
+            assert.deepEqual(r.problems, [], `at ${scale}x text (${mode}): ${JSON.stringify(r.problems.slice(0, 2))}`);
+          }
         }
         assert.deepEqual(errors, []);
       });
@@ -116,14 +128,36 @@ siteSuite('card footer', (env) => {
   test('when text is bigger and the three cannot share a row, the THUMBS-UP moves up — Copy and the flag stay at the bottom corners', async () => {
     env.reset();
     flagSome();
-    for (const [width, scale] of [[360, 1.15], [360, 1.3], [390, 1.3], [412, 1.3], [412, 1.5], [340, 1.3], [768, 1.5]]) {
-      const { page, ctx } = await env.app({ width, height: 900, unlocked: false });
-      await page.evaluate(setTextScale, scale);
-      const r = await page.evaluate(problems, { width, scale });
-      assert.equal(r.kinds.stacked, r.cards, `${width}px at ${scale}x: ${JSON.stringify(r.kinds)}`);
-      assert.deepEqual(r.problems, []);
-      await ctx.close();
+    // (the em-based CSS rule is deliberately a little conservative, so with 'all' it also stacks a bit earlier than
+    //  strictly needed; with 'controls' only the measured switch can stack, and it stacks exactly when the controls do not fit)
+    const PAIRS = {
+      all: [[360, 1.15], [360, 1.3], [390, 1.3], [412, 1.3], [412, 1.5], [340, 1.3], [768, 1.5]],
+      controls: [[360, 1.15], [360, 1.3], [340, 1.3], [390, 1.5], [768, 1.5]],
+    };
+    for (const mode of MODES) {
+      for (const [width, scale] of PAIRS[mode]) {
+        const { page, ctx } = await env.app({ width, height: 900, unlocked: false });
+        await page.evaluate(setTextScale, { scale, mode });
+        await settle(page);
+        const r = await page.evaluate(problems, { width, scale });
+        assert.equal(r.kinds.stacked, r.cards, `${width}px at ${scale}x (${mode}): ${JSON.stringify(r.kinds)}`);
+        assert.deepEqual(r.problems, []);
+        await ctx.close();
+      }
     }
+  });
+
+  test('the page measures the real widths: a text-size change that leaves em alone still stacks the footer, and undoing it un-stacks', async () => {
+    env.reset();
+    const { page } = await env.app({ width: 360, height: 900, unlocked: false });
+    const tight = () => page.$eval('#grid', (g) => g.classList.contains('footer-tight'));
+    assert.equal(await tight(), false, 'normal text on a normal phone: one row');
+    await page.evaluate(setTextScale, { scale: 1.3, mode: 'controls' });
+    await settle(page);
+    assert.equal(await tight(), true, 'bigger glyphs, same em: measured, so stacked');
+    await page.evaluate(setTextScale, { scale: 1, mode: 'controls' });
+    await settle(page);
+    assert.equal(await tight(), false, 'back to normal: one row again');
   });
 
   test('flagging a card as the editor does not move Copy or change the footer height', async () => {
@@ -166,16 +200,38 @@ siteSuite('card footer', (env) => {
     assert.equal(await page.locator('#lightbox.open').count(), 0, 'none of the three opened the picture view');
   });
 
-  test('keyboard order follows the picture: Copy, then thumbs-up, then flag', async () => {
+  test('Copy puts the art itself on the clipboard (spaces as non-breaking spaces, as the game needs)', async () => {
     env.reset();
-    const { page } = await env.app({ width: 1100, height: 900, unlocked: false });
-    const order = await page.evaluate(() => [...document.querySelector('.card .card-footer').querySelectorAll('button, [role="button"]')]
-      .map((e) => (e.classList.contains('copy-btn') ? 'copy' : e.classList.contains('like-btn') ? 'like' : 'flag')));
-    assert.deepEqual(order, ['copy', 'like', 'flag']);
+    const { page } = await env.app({ width: 360, height: 900, unlocked: false, clipboard: true });
+    await page.click('.card[data-id="cat-1"] .copy-btn');
+    await page.waitForFunction(() => document.querySelector('.card[data-id="cat-1"] .copy-btn').classList.contains('copied'));
+    const clip = await page.evaluate(() => navigator.clipboard.readText());
+    const art = await page.evaluate(() => spacesToNbsp(state.library.find((p) => p.id === 'cat-1').art));
+    assert.equal(clip, art);
+    assert.ok(clip.includes('\u00A0') && !clip.includes(' '), 'no plain spaces left');
+    assert.ok(clip.includes('( -.- )'.replace(/ /g, '\u00A0')), 'it is that piece');
   });
 
-  test('the library the test uses is what we think it is', () => {
-    assert.ok(SEED.length >= 8);
+  test('keyboard order: Copy, thumbs-up, flag — the picture\'s order in the normal one-row footer', async () => {
+    env.reset();
+    const { page } = await env.app({ width: 1100, height: 900, unlocked: false });
+    const orders = () => page.evaluate(() => {
+      const ctl = [...document.querySelector('.card .card-footer').querySelectorAll('button, [role="button"]')];
+      const name = (e) => (e.classList.contains('copy-btn') ? 'copy' : e.classList.contains('like-btn') ? 'like' : 'flag');
+      const visual = [...ctl].sort((a, b) => { const x = a.getBoundingClientRect(), y = b.getBoundingClientRect(); return (Math.abs(x.top - y.top) > 6 ? x.top - y.top : x.left - y.left); });
+      return { dom: ctl.map(name), visual: visual.map(name) };
+    });
+    const one = await orders();
+    assert.deepEqual(one.dom, ['copy', 'like', 'flag']);
+    assert.deepEqual(one.visual, one.dom, 'one row: tab order == what the eye sees');
+    // Known and accepted: when the thumbs-up moves ABOVE the other two (narrow phone / big text) it is first to the
+    // eye but still second for the Tab key — the order the footer has in the common case.
+    await page.setViewportSize({ width: 360, height: 900 });
+    await page.evaluate(setTextScale, { scale: 1.3, mode: 'controls' });
+    await settle(page);
+    const two = await orders();
+    assert.deepEqual(two.dom, ['copy', 'like', 'flag']);
+    assert.deepEqual(two.visual, ['like', 'copy', 'flag']);
   });
 });
 
@@ -185,27 +241,34 @@ siteSuite('card footer: tapping Copy', (env) => {
     // positions are measured from the card's own corner, so scrolling the page (a click scrolls) never counts as movement
     const o = c.getBoundingClientRect();
     const r = (s) => { const b = c.querySelector(s).getBoundingClientRect(); return { l: +(b.left - o.left).toFixed(1), r: +(b.right - o.left).toFixed(1), t: +(b.top - o.top).toFixed(1), b: +(b.bottom - o.top).toFixed(1) }; };
-    return { copy: r('.copy-btn'), like: r('.like-btn'), flag: r('.flag-corner'), footerH: +c.querySelector('.card-footer').getBoundingClientRect().height.toFixed(1), cardH: +c.getBoundingClientRect().height.toFixed(1), label: c.querySelector('.copy-btn').textContent };
+    const btn = c.querySelector('.copy-btn');
+    return { copy: r('.copy-btn'), like: r('.like-btn'), flag: r('.flag-corner'), footerH: +c.querySelector('.card-footer').getBoundingClientRect().height.toFixed(1), cardH: +c.getBoundingClientRect().height.toFixed(1), label: btn.textContent, aria: btn.getAttribute('aria-label') };
   }, id);
+  const size = (box) => ({ w: +(box.r - box.l).toFixed(1), h: +(box.b - box.t).toFixed(1) });
 
-  for (const width of [350, 360, 390, 412, 1100]) {
-    test(`${width}px: nothing in the footer moves while it says "copied", and the button comes back as plain "Copy"`, async () => {
+  for (const width of [350, 360, 390, 412, 481, 520, 560, 600, 768, 850, 1100]) {
+    test(`${width}px: nothing in the footer moves or resizes while it says "copied", and the button comes back as plain "Copy"`, async () => {
       env.reset();
       const { page } = await env.app({ width, height: 900, unlocked: false });
       const before = await snapshot(page, 'cat-1');
       assert.equal(before.label, 'Copy');
+      assert.equal(before.aria, null);
       await page.click('.card[data-id="cat-1"] .copy-btn');
       await page.waitForFunction(() => document.querySelector('.card[data-id="cat-1"] .copy-btn').classList.contains('copied'));
       const during = await snapshot(page, 'cat-1');
+      assert.equal(during.aria, 'Copied', 'the check mark has a name for screen readers');
       assert.equal(during.cardH, before.cardH, 'the card does not grow');
       assert.equal(during.footerH, before.footerH, 'the footer does not wrap');
       assert.deepEqual(during.like, before.like, 'the thumbs-up does not move');
       assert.deepEqual(during.flag, before.flag, 'the flag does not move');
+      // the button itself: the same width AND the same height (±0.5px), at the same place
+      assert.ok(Math.abs(size(during.copy).w - size(before.copy).w) <= 0.5, `width ${size(before.copy).w} -> ${size(during.copy).w}`);
+      assert.ok(Math.abs(size(during.copy).h - size(before.copy).h) <= 0.5, `height ${size(before.copy).h} -> ${size(during.copy).h}`);
       assert.equal(during.copy.l, before.copy.l);
-      assert.ok(during.copy.r - during.copy.l >= before.copy.r - before.copy.l - 0.5, 'the button does not shrink');
       await page.waitForFunction(() => !document.querySelector('.card[data-id="cat-1"] .copy-btn').classList.contains('copied'), null, { timeout: 4000 });
       const after = await snapshot(page, 'cat-1');
       assert.equal(after.label, 'Copy', 'the original label, not a different one');
+      assert.equal(after.aria, null, 'the temporary name is gone');
       assert.deepEqual(after, before, 'exactly as before');
     });
   }

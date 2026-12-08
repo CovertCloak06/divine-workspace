@@ -187,6 +187,76 @@ siteSuite('tabs: making tabs', (env) => {
   });
 });
 
+siteSuite('renaming a tab is safe', (env) => {
+  test('only the pieces that carry the old name are sent (never the whole library)', async () => {
+    env.reset({ tabs: { v: 2, tags: ['animal'] } });
+    const { page, requests } = await env.app();
+    await openManager(page);
+    await page.fill('#tagm-list .tagm-row input', 'creatures');
+    await page.click('#tags-save');
+    await page.waitForSelector('#tags-modal', { state: 'hidden' });
+    const posts = requests.filter((r) => r.method === 'POST' && /save-art/.test(r.url)).map((r) => JSON.parse(r.body));
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].pieces.map((p) => p.id).sort(), ['cat-1', 'wolf-1'], 'just the two pieces labelled "animal"');
+    assert.deepEqual(posts[0].deletedIds, []);
+  });
+
+  test('if the art cannot be renamed, NOTHING changes: not the tab list, not the pieces, and the dialog says why', async () => {
+    env.reset({ tabs: { v: 2, tags: ['animal'] } });
+    const { page } = await env.app();
+    const listBefore = JSON.stringify(serverTabs());
+    const wolfBefore = JSON.stringify(serverPiece('wolf-1'));
+    await page.route('**/.netlify/functions/save-art', (route) => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Blob write failed"}' }));
+    await openManager(page);
+    await page.fill('#tagm-list .tagm-row input', 'creatures');
+    await page.click('#tags-save');
+    await page.waitForFunction(() => /nothing was changed/.test(document.getElementById('tags-error').textContent));
+    assert.equal(await page.isVisible('#tags-modal'), true, 'the dialog stays open');
+    assert.equal(JSON.stringify(serverTabs()), listBefore, 'the tab list was not touched');
+    assert.equal(JSON.stringify(serverPiece('wolf-1')), wolfBefore);
+    assert.deepEqual(await libTags(page, 'wolf-1'), ['wolf', 'animal', 'night'], 'the screen still has the old name');
+    assert.deepEqual(await tabNames(page), ['all', 'animal']);
+    // …and trying again once the server is back works
+    await page.unroute('**/.netlify/functions/save-art');
+    await page.click('#tags-save');
+    await page.waitForSelector('#tags-modal', { state: 'hidden' });
+    await selectTab(page, 'creatures');
+    assert.deepEqual(await ids(page), ['cat-1', 'wolf-1']);
+    await waitFor(() => serverTabs()?.tags.includes('creatures'), 'the tab list followed');
+  });
+
+  test('if the art was renamed but the tab list could not be saved, the screen shows exactly that and a retry finishes the job', async () => {
+    env.reset({ tabs: { v: 2, tags: ['animal'] } });
+    const { page } = await env.app();
+    await page.route('**/.netlify/functions/save-tags', (route) => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Blob write failed"}' }));
+    await openManager(page);
+    await page.fill('#tagm-list .tagm-row input', 'creatures');
+    await page.click('#tags-save');
+    await page.waitForFunction(() => /Save failed/.test(document.getElementById('tags-error').textContent));
+    assert.deepEqual(serverTabs(), { v: 2, tags: ['animal'] }, 'the list on the server is unchanged');
+    assert.ok(serverPiece('wolf-1').tags.includes('creatures'), 'the art did move');
+    await page.unroute('**/.netlify/functions/save-tags');
+    await page.click('#tags-save');
+    await page.waitForSelector('#tags-modal', { state: 'hidden' });
+    await selectTab(page, 'creatures');
+    assert.deepEqual(await ids(page), ['cat-1', 'wolf-1']);
+    assert.deepEqual(serverTabs(), { v: 2, tags: ['creatures'] });
+  });
+
+  test('a rename does not overwrite what ANOTHER device saved to an unrelated piece in the meantime', async () => {
+    env.reset({ tabs: { v: 2, tags: ['animal'] } });
+    const { page } = await env.app();
+    // another device edits an unrelated piece after this page loaded
+    __seed('frostline', 'piece/banner-1', { ...serverPiece('banner-1'), title: 'Renamed on the other device' });
+    await openManager(page);
+    await page.fill('#tagm-list .tagm-row input', 'creatures');
+    await page.click('#tags-save');
+    await page.waitForSelector('#tags-modal', { state: 'hidden' });
+    await waitFor(() => serverPiece('wolf-1').tags.includes('creatures'), 'rename saved');
+    assert.equal(serverPiece('banner-1').title, 'Renamed on the other device', 'the unrelated piece kept the other device\'s change');
+  });
+});
+
 siteSuite('categorising: art put in a tab appears in it', (env) => {
   test('tap 🏷 on a card, tap a tab, and the art is in that tab — now and after a reload', async () => {
     env.reset();
@@ -263,15 +333,6 @@ siteSuite('categorising: art put in a tab appears in it', (env) => {
     assert.deepEqual(await ids(page), ['plain-1']);
     await selectTab(page, 'two');
     assert.deepEqual(await ids(page), ['plain-1']);
-  });
-
-  test('quick taps are saved in order — the last tap wins, nothing is lost', async () => {
-    env.reset({ tabs: { v: 2, tags: ['a', 'b', 'c'] } });
-    const { page } = await env.app();
-    await openPicker(page, 'plain-2');
-    for (const t of ['a', 'b', 'c', 'b']) await toggleInPicker(page, t);
-    await waitFor(() => JSON.stringify(serverPiece('plain-2').tags) === JSON.stringify(['a', 'c']), 'final labels');
-    await closePicker(page);
   });
 
   test('the art keeps its other labels and everything else about it', async () => {
@@ -500,6 +561,8 @@ const openEditOf = async (page, id) => {
 };
 const cancelEdit = async (page) => { await page.click('#edit-cancel'); await page.waitForSelector('#edit', { state: 'hidden' }); };
 const libTags = (page, id) => page.evaluate((x) => state.library.find((p) => p.id === x).tags, id);
+/* what this device wrote down about a piece it just saved (null = nothing) */
+const remembered = (page, id) => page.evaluate((x) => { const o = JSON.parse(localStorage.getItem('frostline:recent-edits:v1') || '{}'); return o[x] ? o[x].rec.tags : null; }, id);
 
 siteSuite('the picker: an old editor draft cannot bring back tags it just changed', (env) => {
   const draftThenCancel = async (page, id) => {
@@ -627,6 +690,12 @@ siteSuite('the picker: a refused save is undone cleanly', (env) => {
     assert.equal(await pressed(page, 'sign cat'), 'false');
     assert.deepEqual(await libTags(page, 'plain-1'), []);
     assert.deepEqual(serverPiece('plain-1').tags, []);
+    assert.equal(await remembered(page, 'plain-1'), null, 'nothing is remembered for a change the server refused');
+    await page.evaluate(() => refresh());
+    assert.deepEqual(await libTags(page, 'plain-1'), [], 'and a later refresh does not bring it back');
+    await page.reload();
+    await page.waitForSelector('.grid .card');
+    assert.deepEqual(await libTags(page, 'plain-1'), [], 'nor does a reload');
   });
 
   test('two quick taps that are BOTH refused leave the piece exactly as it was (not half-way)', async () => {
@@ -646,6 +715,145 @@ siteSuite('the picker: a refused save is undone cleanly', (env) => {
     assert.deepEqual(cached, []);
   });
 
+  test('saves go ONE AT A TIME per piece, taps made meanwhile are folded into one follow-up save, and the last tap wins', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a', 'b', 'c'] } });
+    const { page } = await env.app();
+    await openPicker(page, 'plain-1');
+    let inFlight = 0, maxInFlight = 0, posts = 0, release;
+    const held = new Promise((r) => { release = r; });
+    await page.route('**/.netlify/functions/save-art', async (route) => {
+      posts++; inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      if (posts === 1) await held;                 // the FIRST save is slow; every later one would be instant
+      await route.continue();
+      inFlight--;
+    });
+    // four taps in the same instant, while nothing has been saved yet
+    await page.evaluate(() => { for (const t of ['a', 'b', 'c', 'b']) document.querySelector(`#cat-chips .cat-chip[data-tab="${t}"]`).click(); });
+    assert.equal(await pressed(page, 'a'), 'true');
+    assert.equal(await pressed(page, 'b'), 'false', 'b was tapped twice: off');
+    assert.equal(await pressed(page, 'c'), 'true');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(posts, 1, 'only the first save is out; the other taps wait for it');
+    release();
+    await waitFor(() => JSON.stringify(serverPiece('plain-1').tags) === JSON.stringify(['a', 'c']) && posts >= 2, 'the follow-up save');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(maxInFlight, 1, 'never two saves of the same piece at once');
+    assert.equal(posts, 2, 'the three later taps went out as ONE follow-up save');
+    assert.deepEqual(serverPiece('plain-1').tags, ['a', 'c']);
+  });
+
+  test('an edit the server accepted stays protected even if a LATER tap is refused', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a', 'b'] } });
+    const { page } = await env.app();
+    const oldCopy = serverPiece('plain-1');
+    await openPicker(page, 'plain-1');
+    await toggleInPicker(page, 'a');
+    await waitFor(() => serverPiece('plain-1').tags.includes('a'), 'a saved');
+    await refuseSaves(page);
+    await toggleInPicker(page, 'b');
+    await page.waitForFunction(() => /save that/i.test(document.querySelector('.session-toast')?.textContent || ''));
+    assert.equal(await pressed(page, 'a'), 'true', 'a (accepted) is still on');
+    assert.equal(await pressed(page, 'b'), 'false', 'b (refused) is off');
+    assert.deepEqual(await remembered(page, 'plain-1'), ['a'], 'the accepted copy is still remembered');
+    await page.unroute('**/.netlify/functions/save-art');
+    await closePicker(page);
+    __serveStale('piece/plain-1', JSON.stringify(oldCopy), 60);     // a slow read of the OLD piece
+    await page.reload();
+    await page.waitForSelector('.grid .card');
+    assert.deepEqual(await libTags(page, 'plain-1'), ['a'], 'a survives the reload');
+  });
+
+  test('a change is written down only once the server has CONFIRMED it', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a'] } });
+    const { page } = await env.app();
+    await openPicker(page, 'plain-1');
+    let release;
+    const held = new Promise((r) => { release = r; });
+    await page.route('**/.netlify/functions/save-art', async (route) => { await held; await route.continue(); });
+    await toggleInPicker(page, 'a');
+    assert.equal(await pressed(page, 'a'), 'true', 'shown at once');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(await remembered(page, 'plain-1'), null, 'not written down while the server has not answered');
+    release();
+    await waitFor(() => serverPiece('plain-1').tags.includes('a'), 'saved');
+    await page.waitForFunction(() => { const o = JSON.parse(localStorage.getItem('frostline:recent-edits:v1') || '{}'); return Boolean(o['plain-1']); });
+    assert.deepEqual(await remembered(page, 'plain-1'), ['a']);
+  });
+
+  test('a save that hangs is given up on (20s), the screen goes back and says so', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a'] } });
+    const { page } = await env.app();
+    await openPicker(page, 'plain-1');
+    await page.route('**/.netlify/functions/save-art', () => { /* never answers */ });
+    await page.clock.install();
+    await toggleInPicker(page, 'a');
+    assert.equal(await pressed(page, 'a'), 'true');
+    await page.clock.fastForward(21000);
+    await page.waitForFunction(() => /save that/i.test(document.querySelector('.session-toast')?.textContent || ''));
+    assert.match(await page.textContent('.session-toast'), /could not be reached/);
+    assert.equal(await pressed(page, 'a'), 'false');
+    assert.equal(await remembered(page, 'plain-1'), null);
+  });
+
+  test('a server that cannot be reached counts as refused (the change is not left looking saved)', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a'] } });
+    const { page } = await env.app();
+    await openPicker(page, 'plain-1');
+    await page.route('**/.netlify/functions/save-art', (route) => route.abort('connectionrefused'));
+    await toggleInPicker(page, 'a');
+    await page.waitForFunction(() => /save that/i.test(document.querySelector('.session-toast')?.textContent || ''));
+    assert.equal(await pressed(page, 'a'), 'false');
+    assert.deepEqual(await libTags(page, 'plain-1'), []);
+  });
+
+  test('a full / blocked storage never leaves an OLDER snapshot behind to be applied after a reload', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a'] } });
+    const { page } = await env.app();
+    // an older snapshot from a previous save is sitting in storage…
+    await page.evaluate(() => {
+      const p = state.library.find((x) => x.id === 'plain-1');
+      localStorage.setItem('frostline:recent-edits:v1', JSON.stringify({ 'plain-1': { rec: { ...p, tags: ['stale'] }, ts: Date.now() } }));
+      // …and from now on the browser refuses to write that key (quota)
+      const orig = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) { if (k === 'frostline:recent-edits:v1') throw new DOMException('quota', 'QuotaExceededError'); return orig.call(this, k, v); };
+    });
+    await openPicker(page, 'plain-1');
+    await toggleInPicker(page, 'a');
+    await waitFor(() => serverPiece('plain-1').tags.includes('a'), 'saved');
+    await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => localStorage.getItem('frostline:recent-edits:v1')), null, 'the stale snapshot is gone');
+  });
+
+  test('a full storage does not leave stale tags in an editor draft either (the draft is dropped instead)', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a'] } });
+    const { page } = await env.app();
+    await page.evaluate(() => {
+      localStorage.setItem('frostline:drafts:v1', JSON.stringify({ 'edit:plain-1': { title: 'No labels yet', tags: '', art: '~~~~\\n~~~~', ts: Date.now() } }));
+      const orig = Storage.prototype.setItem;
+      let armed = true;
+      Storage.prototype.setItem = function (k, v) { if (k === 'frostline:drafts:v1' && armed && String(v).includes('"tags":"a"')) { armed = false; throw new DOMException('quota', 'QuotaExceededError'); } return orig.call(this, k, v); };
+    });
+    await openPicker(page, 'plain-1');
+    await toggleInPicker(page, 'a');
+    await waitFor(() => serverPiece('plain-1').tags.includes('a'), 'saved');
+    const drafts = await page.evaluate(() => JSON.parse(localStorage.getItem('frostline:drafts:v1') || '{}'));
+    assert.equal(drafts['edit:plain-1'], undefined, 'no stale draft left to put the old tags back');
+  });
+
+  test('a refused delete gives the piece back with its protection', async () => {
+    env.reset({ tabs: { v: 2, tags: ['a'] } });
+    const { page } = await env.app();
+    await openPicker(page, 'plain-1');
+    await toggleInPicker(page, 'a');
+    await waitFor(() => serverPiece('plain-1').tags.includes('a'), 'saved');
+    await closePicker(page);
+    await refuseSaves(page);
+    await page.evaluate(() => { window.confirm = () => true; });
+    await page.click('.card[data-id="plain-1"] .icon-btn.danger');
+    await page.waitForFunction(() => document.querySelector('.card[data-id="plain-1"]') !== null, null, { timeout: 4000 });
+    assert.deepEqual(await remembered(page, 'plain-1'), ['a'], 'its protection came back with it');
+  });
+
   test('after a refusal the very next tap saves normally (nothing is stuck)', async () => {
     env.reset({ tabs: { v: 2, tags: ['a'] } });
     const { page } = await env.app();
@@ -658,15 +866,6 @@ siteSuite('the picker: a refused save is undone cleanly', (env) => {
     await waitFor(() => serverPiece('plain-1').tags.includes('a'), 'saved after the refusal');
   });
 
-  test('a tap made while the previous save is still in flight is saved too (nothing dropped)', async () => {
-    env.reset({ tabs: { v: 2, tags: ['a', 'b'] } });
-    const { page } = await env.app();
-    await openPicker(page, 'plain-1');
-    await page.route('**/.netlify/functions/save-art', async (route) => { await new Promise((r) => setTimeout(r, 400)); await route.continue(); });
-    await toggleInPicker(page, 'a');
-    await toggleInPicker(page, 'b');
-    await waitFor(() => JSON.stringify(serverPiece('plain-1').tags) === JSON.stringify(['a', 'b']), 'both saved');
-  });
 });
 
 siteSuite('tab list guard lasts the whole window', (env) => {

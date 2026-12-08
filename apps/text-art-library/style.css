@@ -4781,10 +4781,21 @@ html body .card .card-footer .copy-btn {
   margin: 0 !important;
   flex: 0 0 auto;
   white-space: nowrap;
+  /* the same 1px border whether it says "Copy" or shows the copied check */
+  border-width: 1px !important;
+  border-style: solid !important;
 }
 @media (max-width: 480px) {
-  /* phones only: a 360px phone has ~117px of footer; desktop keeps the 4px 12px pill */
-  html body .card .card-footer .copy-btn { padding: 3px 6px !important; }
+  /* phones only: a 360px phone has ~117px of footer; desktop keeps the 4px 12px pill.
+     font-size 11px = the resting size (an older phone rule says 10px, which only the
+     copied state — not matched by `:not(.copied)` — would have picked up). */
+  html body .card .card-footer .copy-btn { padding: 3px 6px !important; font-size: 11px !important; }
+}
+@media (min-width: 481px) {
+  /* The compact pill rules elsewhere are all `.copy-btn:not(.copied)`, so while it said "copied" the
+     button fell back to the big base button (about 11px wider and 11px taller) and nudged the
+     thumbs-up. Give BOTH states the resting size. */
+  html body .card .card-footer .copy-btn { padding: 4px 12px !important; font-size: 11px !important; }
 }
 html body .card .card-footer .card-act { flex: 0 0 auto; white-space: nowrap; }
 html body .card .card-footer .flag-corner { min-width: 4.2em; }
@@ -4809,6 +4820,10 @@ html body .card .card-footer { container-type: inline-size; font-size: 10px; }
     html body .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
   }
 }
+/* A phone's text-size setting can enlarge the glyphs WITHOUT changing the em the thresholds
+   above are measured in, so app.js (syncFooterFit) also measures the controls' real widths and
+   puts this class on the grid when they do not fit one row. Same result as the rules above. */
+html body .grid.footer-tight .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
 
 /* ---- Favorites: its own button in the header, mirroring the menu button ---- */
 .favs-btn {

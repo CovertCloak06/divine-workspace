@@ -61,7 +61,7 @@ export function resetBackend({ tabs, library = SEED } = {}) {
 }
 
 /* One browser context + page. unlocked → the editor is signed in from the first paint. */
-export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, likes = null, storage = null, serviceWorkers = 'block' } = {}) {
+export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, likes = null, storage = null, clipboard = false, serviceWorkers = 'block' } = {}) {
   const phone = width < 700;
   const ctx = await browser.newContext({
     viewport: { width, height },
@@ -69,6 +69,7 @@ export async function openApp(browser, server, { width = 360, height = 780, unlo
     isMobile: phone,
     hasTouch: phone,
     serviceWorkers,
+    permissions: clipboard ? ['clipboard-read', 'clipboard-write'] : [],
   });
   await ctx.addInitScript(({ pw, unlock, liked, extra }) => {
     try {

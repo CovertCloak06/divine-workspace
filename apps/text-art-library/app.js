@@ -436,21 +436,30 @@ const API = {
     } catch { /* offline / unreachable */ }
     return { offline: true };
   },
-  async _post(payload, password) {
-    const res = await fetch(await fnUrl('save-art'), {
-      method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + password, 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) return { ok: true };
-    const err = await res.json().catch(() => ({}));
-    if (res.status === 404) throw new Error('not deployed');
-    return { ok: false, error: err.error || `HTTP ${res.status}`, status: res.status };
+  async _post(payload, password, timeoutMs) {
+    // wos120: an optional timeout, so a request that hangs on a bad connection ends (as
+    // "could not reach the server") instead of waiting forever.
+    const ctl = timeoutMs ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(await fnUrl('save-art'), {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + password, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctl ? ctl.signal : undefined,
+      });
+      if (res.ok) return { ok: true };
+      const err = await res.json().catch(() => ({}));
+      if (res.status === 404) throw new Error('not deployed');
+      return { ok: false, error: err.error || `HTTP ${res.status}`, status: res.status };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   },
   // Per-piece writes: two devices saving different pieces never overwrite each
   // other (only the same piece edited at once is last-write-wins).
-  async savePiece(piece, password) {
-    try { return await this._post({ piece }, password); }
+  async savePiece(piece, password, opts) {
+    try { return await this._post({ piece }, password, opts && opts.timeoutMs); }
     catch { return { ok: true, local: true }; }
   },
   async deletePiece(id, password) {
@@ -1210,45 +1219,55 @@ async function saveTagsManager() {
   const saveBtn = document.getElementById('tags-save');
   saveBtn.disabled = true;
   saveBtn.textContent = 'Saving…';
-  const r = await API.saveTags(tags, state.password);
-  if (!r || !r.ok) {
-    saveBtn.disabled = false;
-    saveBtn.textContent = 'Save tabs';
-    err.textContent = 'Save failed: ' + ((r && r.error) || 'unknown');
-    return;
+  const done = () => { saveBtn.disabled = false; saveBtn.textContent = 'Save tabs'; };
+
+  // 1. Renames FIRST: move the art over to the new name, so the renamed tab keeps showing
+  //    it. Only the pieces that carry an old name are sent (never the whole library — that
+  //    would overwrite what other devices saved meanwhile), the answer is checked, and if
+  //    the art cannot be saved nothing else changes.
+  const moved = [];
+  for (const p of (Object.keys(renames).length ? state.library : [])) {
+    if (!p || !Array.isArray(p.tags)) continue;
+    let hit = false;
+    const next = p.tags.map((t) => {
+      const to = renames[normTag(t)];
+      if (to) { hit = true; return to; }
+      return t;
+    });
+    if (hit) moved.push({ ...p, tags: [...new Set(next)] });
+  }
+  if (moved.length) {
+    const r = await API.savePieces(moved, [], state.password);
+    if (!r || !r.ok || r.local) {
+      done();
+      err.textContent = `Could not rename the tab on your art (${(r && r.error) || 'the server could not be reached'}) — nothing was changed.`;
+      return;
+    }
+    const byId = new Map(moved.map((m) => [m.id, m]));
+    state.library = state.library.map((p) => (p && byId.has(p.id) ? byId.get(p.id) : p));
+    for (const m of moved) {
+      rememberEdit(m, { persist: false });   // survive a late get-art read (even across a reload)…
+      syncDraftTags(m.id, m.tags);           // …and an old autosaved editor draft
+    }
+    persistRecentEdits();                    // once for the whole batch
   }
 
-  // Renames migrate every library piece carrying the old tag, in one bulk
-  // admin save — so the renamed tab keeps showing its art.
-  if (Object.keys(renames).length) {
-    let touched = 0;
-    for (const p of state.library) {
-      if (!p || !Array.isArray(p.tags)) continue;
-      let hit = false;
-      const next = p.tags.map((t) => {
-        const to = renames[normTag(t)];
-        if (to) { hit = true; return to; }
-        return t;
-      });
-      if (hit) {
-        p.tags = [...new Set(next)];
-        touched++;
-        rememberEdit({ ...p }, false);   // survive a late get-art read (even across a reload)
-        syncDraftTags(p.id, p.tags);     // …and an old autosaved editor draft
-      }
-    }
-    if (touched) persistRecentEdits();   // once for the whole batch
-    if (touched) await API.savePieces(state.library, [...state.deletedIds], state.password);
-    if (renames[state.activeTag]) state.activeTag = renames[state.activeTag];
+  // 2. The tab list itself.
+  const r = await API.saveTags(tags, state.password);
+  if (!r || !r.ok) {
+    done();
+    err.textContent = 'Save failed: ' + ((r && r.error) || 'unknown');
+    if (moved.length) { cacheNow(); recomputeMerged(); render(); }   // the art already moved: show it as it is
+    return;
   }
+  if (renames[state.activeTag]) state.activeTag = renames[state.activeTag];
 
   // Remember what THIS device saved: a get-art read that trails the write by a
   // few seconds must not put the old list back (see adoptServerThemes).
   pendingThemes = { tags: tags.slice(), at: Date.now() };
   applyThemeTags(tags);   // also drops the active tab if it was deleted → All
   storeThemes();
-  saveBtn.disabled = false;
-  saveBtn.textContent = 'Save tabs';
+  done();
   closeTagsManager();
   cacheNow();
   recomputeMerged();
@@ -1284,7 +1303,7 @@ let catDirty = false;    // did anything change since it opened?
 // to have, taps made while a save is in flight are folded into the next save (so
 // quick taps can't land out of order), and if the server refuses, `base` goes back
 // — never a half-way copy — so the screen never claims what the server doesn't have.
-const editBursts = new Map();   // id -> { base, saving, again }
+const editBursts = new Map();   // id -> { base, baseOverlay, saving, again }
 function editPieceNow(id, mutate) {
   const idx = state.library.findIndex((x) => x && x.id === id);
   if (idx < 0) return;
@@ -1293,13 +1312,19 @@ function editPieceNow(id, mutate) {
   const lib = state.library.slice();
   lib[idx] = piece;
   state.library = lib;
-  rememberEdit(piece);
+  let burst = editBursts.get(id);
+  if (!burst) {
+    // What the server is known to have, and the "just saved" note for it — both are put
+    // back if a later save in this burst is refused.
+    const prev = recentEdits.get(id);
+    burst = { base: before, baseOverlay: prev && prev.ok ? prev : null, saving: false, again: false };
+    editBursts.set(id, burst);
+  }
+  rememberEdit(piece, { confirmed: false, persist: false });   // shown at once; written down once the server confirms
   syncDraftTags(id, piece.tags);
   recomputeMerged();
   cacheNow();
   catDirty = true;
-  let burst = editBursts.get(id);
-  if (!burst) { burst = { base: before, saving: false, again: false }; editBursts.set(id, burst); }
   if (burst.saving) { burst.again = true; return; }
   flushEdits(id, burst);
 }
@@ -1309,25 +1334,31 @@ async function flushEdits(id, burst) {
   try {
     do {
       burst.again = false;
-      const cur = state.library.find((x) => x && x.id === id);
+      const entry = recentEdits.get(id);
+      const cur = entry ? entry.rec : state.library.find((x) => x && x.id === id);
       if (!cur) break;                                    // deleted meanwhile — nothing to save
-      const r = await API.savePiece(cur, state.password);
-      if (!r.ok) { failed = r.error || 'try again'; break; }
+      const r = await API.savePiece(cur, state.password, { timeoutMs: 20000 });
+      // A tab tap is cheap to redo, so a server that cannot be reached counts as refused:
+      // "saved on this device only" would vanish again once the window passes.
+      if (!r.ok || r.local) { failed = r.local ? 'the server could not be reached' : (r.error || 'try again'); break; }
       burst.base = cur;
-      if (r.local) showToast('Saved on this device only — the server could not be reached');
+      burst.baseOverlay = { rec: cur, ts: Date.now(), ok: true };
+      if (entry && recentEdits.get(id) === entry) { entry.ok = true; entry.ts = Date.now(); persistRecentEdits(); }   // the server has this copy
     } while (burst.again);
   } catch { failed = 'try again'; }
   editBursts.delete(id);
-  if (failed) revertEdit(id, burst.base, failed);
+  if (failed) revertEdit(id, burst, failed);
 }
-function revertEdit(id, base, why) {
+function revertEdit(id, burst, why) {
   const i = state.library.findIndex((x) => x && x.id === id);
   if (i >= 0) {
     const back = state.library.slice();
-    back[i] = base;
+    back[i] = burst.base;
     state.library = back;
-    forgetEdit(id);
-    syncDraftTags(id, base.tags);
+    // earlier saves of this burst that the server DID accept stay protected from a lagging read
+    if (burst.baseOverlay) { recentEdits.set(id, burst.baseOverlay); persistRecentEdits(); }
+    else forgetEdit(id);
+    syncDraftTags(id, burst.base.tags);
     recomputeMerged();
     cacheNow();
     try { paintCatPicker(); render(); } catch { /* the message below still tells the truth */ }
@@ -1343,7 +1374,12 @@ function syncDraftTags(id, tags) {
     const d = all['edit:' + id];
     if (!d) return;
     d.tags = (Array.isArray(tags) ? tags : []).join(', ');
-    saveDrafts(all);
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(all)); }
+    catch {
+      // storage full: better to drop this one stale draft than to leave old tags behind
+      delete all['edit:' + id];
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(all));
+    }
   } catch { /* storage unavailable */ }
 }
 
@@ -1872,7 +1908,35 @@ function render() {
   }
   els.grid.innerHTML = '';
   for (const p of list) els.grid.appendChild(renderCard(p));
+  syncFooterFit();   // wos120
 }
+
+/* ============ wos120: card footer — one row, or the thumbs-up above ============
+ * Copy · thumbs-up · flag share ONE row when they fit. When they cannot (a narrow phone,
+ * a larger text-size setting) the thumbs-up takes its own row above, so Copy and the flag
+ * stay together on the bottom row, in the two bottom corners. style.css does this from the
+ * footer's width in em of its own text size — right when a text-size setting scales the
+ * computed sizes — but a phone can also enlarge the glyphs WITHOUT changing that em, and
+ * web fonts that load late change the widths too. So the decision is ALSO made from the
+ * REAL widths: every footer has the same room and the same three controls, so measuring
+ * one footer answers for the whole grid (a class on the grid). */
+const FOOTER_GAP_PX = 2;   // keep in step with the footer's column gap in style.css
+function syncFooterFit() {
+  const grid = els.grid;
+  const f = grid && grid.querySelector('.card-footer');
+  if (!f) return;
+  const w = (sel) => { const e = f.querySelector(sel); return e ? e.offsetWidth : 0; };
+  const need = w('.copy-btn') + w('.like-btn') + w('.flag-corner') + 2 * FOOTER_GAP_PX + 1;
+  grid.classList.toggle('footer-tight', need > f.clientWidth);
+}
+let _footerFitFrame = 0;
+function syncFooterFitSoon() {
+  if (_footerFitFrame) return;
+  _footerFitFrame = requestAnimationFrame(() => { _footerFitFrame = 0; syncFooterFit(); });
+}
+window.addEventListener('resize', syncFooterFitSoon);
+window.addEventListener('orientationchange', syncFooterFitSoon);
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncFooterFitSoon);
 
 function renderCard(p) {
   const card = document.createElement('article');
@@ -5057,7 +5121,7 @@ const recentDels = new Map();   // id -> ts
 // get-art read that trails the write returns the old copy; without this the
 // edit would blink back out of the gallery ("I put it in a tab and it isn't
 // there"). Overlaid in resolveLibrary for the same 90s window.
-const recentEdits = new Map();  // id -> { rec, ts }
+const recentEdits = new Map();  // id -> { rec, ts, ok }   ok = the server CONFIRMED this copy
 const RECENT_EDITS_KEY = 'frostline:recent-edits:v1';
 // Kept in localStorage as well as memory: a reload inside the window starts with an
 // empty map, while the store may still be serving the old copy of the piece.
@@ -5066,21 +5130,31 @@ const RECENT_EDITS_KEY = 'frostline:recent-edits:v1';
     const saved = JSON.parse(localStorage.getItem(RECENT_EDITS_KEY) || '{}');
     const now = Date.now();
     for (const [id, v] of Object.entries(saved || {})) {
-      if (v && v.rec && v.rec.id === id && now - v.ts < RECENT_WINDOW_MS) recentEdits.set(id, v);
+      if (v && v.rec && v.rec.id === id && now - v.ts < RECENT_WINDOW_MS) recentEdits.set(id, { rec: v.rec, ts: v.ts, ok: true });
     }
   } catch { /* storage unavailable or unreadable — start empty */ }
 })();
+// Only copies the server CONFIRMED are written down: after a reload the page must never
+// show a change the server may not have.
 function persistRecentEdits() {
   try {
-    if (!recentEdits.size) { localStorage.removeItem(RECENT_EDITS_KEY); return; }
-    const text = JSON.stringify(Object.fromEntries(recentEdits));
-    // a huge batch (e.g. renaming a tab used by hundreds of pieces) stays memory-only
-    if (text.length < 900000) localStorage.setItem(RECENT_EDITS_KEY, text);
-    else localStorage.removeItem(RECENT_EDITS_KEY);
-  } catch { /* storage full or blocked */ }
+    const confirmed = {};
+    for (const [id, v] of recentEdits) if (v.ok) confirmed[id] = { rec: v.rec, ts: v.ts };
+    const text = JSON.stringify(confirmed);
+    // nothing to remember, or a huge batch (a tab used by hundreds of pieces): memory only
+    if (text === '{}' || text.length >= 900000) localStorage.removeItem(RECENT_EDITS_KEY);
+    else localStorage.setItem(RECENT_EDITS_KEY, text);
+  } catch {
+    // storage full or blocked: never leave an OLDER snapshot behind (a reload would overlay a stale copy)
+    try { localStorage.removeItem(RECENT_EDITS_KEY); } catch { /* blocked */ }
+  }
 }
-// `persist: false` lets a batch (a tab rename touching many pieces) save to storage once at the end
-function rememberEdit(rec, persist = true) { recentEdits.set(rec.id, { rec, ts: Date.now() }); if (persist) persistRecentEdits(); }
+// confirmed:false = shown at once but not yet accepted by the server (kept in memory only);
+// persist:false lets a batch (a tab rename touching many pieces) write to storage once at the end.
+function rememberEdit(rec, { confirmed = true, persist = true } = {}) {
+  recentEdits.set(rec.id, { rec, ts: Date.now(), ok: confirmed });
+  if (persist) persistRecentEdits();
+}
 function forgetEdit(id) { if (recentEdits.delete(id)) persistRecentEdits(); }
 function pruneRecent() {
   const now = Date.now();
@@ -5215,12 +5289,14 @@ async function deletePiece(p) {
 
   state.library = state.library.filter((u) => u.id !== p.id);
   state.deletedIds.add(p.id); // tombstone so a redeploy can't bring it back
+  const prevEdit = recentEdits.get(p.id);
   forgetEdit(p.id);           // wos120: a deleted piece must not be re-added from the edit overlay
 
   const r = await API.deletePiece(p.id, state.password);
   if (!r.ok) {
     state.library = prevLib;
     state.deletedIds = prevDel;
+    if (prevEdit) { recentEdits.set(p.id, prevEdit); persistRecentEdits(); }   // the piece is back, with its protection
     alert('Delete failed: ' + (r.error || 'unknown'));
     return;
   }
