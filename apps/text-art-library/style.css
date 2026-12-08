@@ -4662,16 +4662,11 @@ html body .grid .card {
  * `html body .card …` out-specifies the older !important phone rules.
  * Presentation only — no behavior changes here.
  * ========================================================================== */
-html body .card .card-footer {
-  display: grid !important;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
-  column-gap: 4px !important;
-  min-height: 30px !important;
-}
-html body .card .card-footer .copy-btn { margin: 0 !important; justify-self: center; }
-html body .card .card-footer .like-btn { justify-self: start; }
-html body .card .card-footer .flag-corner { justify-self: end; }
+/* wos120: superseded by the cell layout in the wos120 block at the end of this
+   file (Copy = bottom-left corner, flag = bottom-right corner, thumbs-up
+   between). The old 3-column grid let the wider "flagged" caption spill out of
+   its cell onto Copy on narrow phones / larger text. */
+html body .card .card-footer .copy-btn { margin: 0 !important; }
 
 html body .card .card-footer .card-act {
   appearance: none;
@@ -4735,25 +4730,196 @@ html body .card.flagged .card-footer .flag-corner { color: #ff7d6e !important; }
 .card.flagged .flag-corner .o { display: none; }
 .card.flagged .flag-corner .f { display: inline; }
 
-@media (max-width: 480px) {
-  /* 117px of footer on a 360px phone: shave Copy's side padding so the
-     captions never crowd it. */
-  html body .card .card-footer .copy-btn { padding: 3px 8px !important; }
-}
 @media (min-width: 481px) {
-  html body .card .card-footer .card-act { font-size: 10px !important; min-width: 34px; }
+  html body .card .card-footer .card-act { font-size: 10px !important; }
   .card-act .ico { width: 17px; height: 17px; }
 }
-
-/* Favorites tab (theme strip, right after "All") */
-.theme-tab.favs-tab .ico {
-  width: 11px;
-  height: 11px;
-  fill: currentColor;
-  vertical-align: -1px;
-  margin-right: 4px;
-}
-.theme-tab.favs-tab .f { display: none; }
-.theme-tab.favs-tab.active .o { display: none; }
-.theme-tab.favs-tab.active .f { display: inline; }
 /* End wos119 */
+
+/* ============================================================================
+ * wos120 — card footer, Favorites button, tab picker
+ *
+ * (1) FOOTER = three cells in one row:  Copy = bottom-LEFT corner,
+ *     thumbs-up = middle, flag = bottom-RIGHT corner.
+ *     Measured controls (px): Copy 40, thumbs-up 26, "flagged" 35. A 360px
+ *     phone has only ~117px of footer, a 320px one ~97px — so the old grid
+ *     (three equal-ish columns) let the wider "flagged" caption spill out of its
+ *     cell and sit ON Copy. Now every cell is never narrower than its own
+ *     control (min-width: max-content), the cells share the row, and if the
+ *     three cannot fit (very narrow phone / big system text) the LAST cell
+ *     drops to a second row — flag still in the right corner — instead of
+ *     overlapping anything. Nothing is positioned absolutely, so the footer is
+ *     always inside the card's own content box (inside the ice frame).
+ *     The flag reserves the width of "flagged" so flagging a card never moves
+ *     its neighbours.
+ * (2) FAVORITES is its own header button (top-right), not a tab.
+ * (3) PUT-IN-TABS picker + chips (editor only).
+ * ========================================================================== */
+html body .card .card-footer {
+  display: flex !important;
+  flex-flow: row wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px 2px !important;   /* the cells flex apart on their own; the gap only matters at the tightest fit */
+  min-height: 30px !important;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+html body .card .card-footer .fcell {
+  flex: 1 1 0;
+  min-width: max-content;
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+}
+html body .card .card-footer .fcell-copy { justify-content: flex-start; }
+html body .card .card-footer .fcell-like { justify-content: center; }
+html body .card .card-footer .fcell-flag { justify-content: flex-end; }
+html body .card .card-footer .copy-btn {
+  margin: 0 !important;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 3px 6px !important;
+}
+html body .card .card-footer .card-act { flex: 0 0 auto; white-space: nowrap; }
+html body .card .card-footer .flag-corner { min-width: 4.2em; }
+html body .card .card-footer .act-label,
+html body .card .card-footer .flag-label { white-space: nowrap; }
+
+/* ---- Favorites: its own button in the header, mirroring the menu button ---- */
+.favs-btn {
+  position: absolute;
+  right: 10px;
+  top: 12px;
+  width: 48px;
+  height: 44px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  color: #ffffff;
+  font-family: "Fredoka", "Nunito", sans-serif;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+  text-shadow: 0 1px 1px rgba(0, 30, 70, 0.85), 0 0 2px rgba(31, 89, 147, 0.9);
+  -webkit-tap-highlight-color: transparent;
+  z-index: 5;
+  transition: transform 80ms ease;
+}
+.favs-btn:active { transform: scale(0.94); }
+.favs-btn:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.95); outline-offset: 1px; border-radius: 10px; }
+.favs-btn .ico {
+  width: 22px;
+  height: 22px;
+  display: block;
+  fill: currentColor;
+  filter: drop-shadow(0 0 1px #1f5993) drop-shadow(0 1px 1px rgba(0, 30, 70, 0.55));
+}
+.favs-btn .f { display: none; }
+.favs-btn.active .o { display: none; }
+.favs-btn.active .f { display: inline; }
+.favs-btn.active .ico { filter: drop-shadow(0 0 5px rgba(150, 230, 255, 0.95)) drop-shadow(0 0 1px #1f5993); }
+.favs-btn.active .favs-cap { color: #d6f4ff; }
+.favs-count {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #1f5993;
+  border: 1.5px solid #1f5993;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 14px;
+  text-align: center;
+  text-shadow: none;
+}
+@media (max-width: 340px) {
+  /* the narrowest phones: icon + badge only, so the brand lockup keeps clear air */
+  .favs-btn { width: 40px; }
+  .favs-btn .favs-cap { display: none; }
+}
+@media (min-width: 481px) {
+  .favs-btn { right: 18px; top: 14px; width: 54px; height: 48px; font-size: 10px; }
+  .favs-btn .ico { width: 24px; height: 24px; }
+}
+@media (prefers-reduced-motion: reduce) { .favs-btn { transition: none; } }
+
+/* ---- Tab picker + chips ---- */
+.cat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.cat-chip {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1.5px solid rgba(160, 225, 255, 0.55);
+  background: rgba(20, 50, 90, 0.55);
+  color: #d6f4ff;
+  font-family: "Fredoka", "Nunito", sans-serif;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 9px 14px;
+  min-height: 38px;
+  border-radius: 999px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  -webkit-tap-highlight-color: transparent;
+}
+.cat-chip:active { transform: scale(0.97); }
+.cat-chip.on {
+  background: #e9f9ff;
+  color: #14507f;
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(90, 190, 245, 0.55);
+}
+.cat-chip.on::before { content: "✓ "; }
+.cat-art-name { margin: 0 0 4px; font-weight: 800; font-size: 15px; overflow-wrap: anywhere; }
+.cat-foot { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-top: 14px; }
+.cat-foot .auth-unlock { width: auto; min-width: 110px; margin: 0; }
+.cat-draft { margin-top: 10px; }
+.cats-draft { margin: 6px 0 0; font-size: 12px; color: #ffcf6b; }
+.tagm-count {
+  flex: 0 0 auto;
+  min-width: 26px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 800;
+  color: #bfe9ff;
+  opacity: 0.9;
+}
+.tagm-empty { font-weight: 700; }
+/* the editor's "🏷 tabs" pill — first in the card's tag row, dashed so it reads as an action */
+.card .chips .chip-add {
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.14);
+  /* !important: the site's "card text color" tweak paints every .chip with an
+     !important color, which would turn this action gray like the tag labels. */
+  color: #ffffff !important;
+  border: 1px dashed rgba(190, 235, 255, 0.9);
+  -webkit-tap-highlight-color: transparent;
+}
+.card .chips .chip-add:active { transform: scale(0.96); }
+/* End wos120 */

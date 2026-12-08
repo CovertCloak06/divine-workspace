@@ -14,6 +14,24 @@ const CORS = {
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 
+// wos120: the theme-tab list is stored as { v: 2, tags } by save-tags. A bare
+// array is the OLD unversioned list from before wos120; the editor asked for
+// those tabs to be erased (start fresh with only "All"), so it reads as an empty
+// list instead of bringing them back. The old record stays in storage untouched
+// until the editor saves a new list. Missing / unreadable → null.
+// The response shape is unchanged (themeTags is an array or null), so an older
+// cached client keeps working.
+function readThemeTags(raw) {
+  if (!raw) return null;
+  let v;
+  try { v = JSON.parse(raw); } catch { return null; }
+  if (Array.isArray(v)) return [];
+  if (v && typeof v === 'object' && v.v === 2 && Array.isArray(v.tags)) {
+    return v.tags.filter((t) => typeof t === 'string');
+  }
+  return null;
+}
+
 export const handler = async (event) => {
   connectLambda(event);
   if (event.httpMethod === 'OPTIONS') {
@@ -28,8 +46,7 @@ export const handler = async (event) => {
       store.list({ prefix: 'deleted/' }),
       store.get('config/theme-tags'),
     ]);
-    let themeTags = null;
-    try { themeTags = tagsRaw ? JSON.parse(tagsRaw) : null; } catch { themeTags = null; }
+    const themeTags = readThemeTags(tagsRaw);
 
     const deletedIds = (delBlobs || []).map((b) => b.key.slice('deleted/'.length));
 

@@ -6,6 +6,11 @@
 //
 // Body: { tags: ['love', 'nature', ...] }   — order = tab order
 //
+// wos120: the list may be EMPTY (0 tabs = only the built-in "All" tab — the
+// editor starts fresh and builds their own tabs). It is stored as a versioned
+// record { v: 2, tags } so get-art can tell "the editor chose this list" from
+// the old unversioned list written before wos120 (which get-art reads as erased).
+//
 // Renames are a CLIENT concern (the client bulk-rewrites piece tags via
 // save-art); this function only persists the list itself.
 
@@ -30,13 +35,13 @@ export const handler = async (event) => {
   catch { return json(400, { error: 'Bad JSON' }); }
 
   const raw = body.tags;
-  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_TAGS) {
-    return json(400, { error: `tags must be an array of 1-${MAX_TAGS} strings` });
+  if (!Array.isArray(raw) || raw.length > MAX_TAGS) {
+    return json(400, { error: `tags must be an array of 0-${MAX_TAGS} strings` });
   }
   const tags = [];
   for (const t of raw) {
     if (typeof t !== 'string') return json(400, { error: 'tags must be strings' });
-    const v = t.trim().toLowerCase();
+    const v = t.trim().toLowerCase().replace(/\s+/g, ' ');   // LOCKSTEP: normTag in app.js
     if (v === 'all') return json(400, { error: "'all' is built in and cannot be managed" });
     if (!TAG_RE.test(v)) {
       return json(400, { error: `Invalid tag "${t}" — lowercase letters/numbers, spaces, & _ - (max 24 chars)` });
@@ -46,7 +51,7 @@ export const handler = async (event) => {
 
   try {
     const store = getStore('frostline');
-    await store.set('config/theme-tags', JSON.stringify(tags));
+    await store.set('config/theme-tags', JSON.stringify({ v: 2, tags }));
     return json(200, { ok: true, tags });
   } catch (err) {
     return json(500, { error: 'Blob write failed', detail: String(err) });

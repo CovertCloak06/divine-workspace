@@ -25,18 +25,78 @@
 
 /* ============ 01  Constants & DOM refs ============ */
 // wos108: the theme list is admin-managed (Blob config/theme-tags via
-// save-tags; delivered to every visitor on get-art). This built-in list is
-// the fallback until the server list loads / when none was ever saved.
-let TAGS = [
-  'all', 'love', 'nature', 'animals', 'banners', 'borders',
-  'decorative', 'celebration', 'symbols', 'aesthetic', 'kawaii',
-  'gothic', 'memes', 'sayings', 'minimalist', 'nsfw',
-];
+// save-tags; delivered to every visitor on get-art).
+// wos120: there is NO built-in list any more — the gallery starts with just the
+// "All" tab and the editor builds the rest. The last list this device saw is
+// remembered locally so the tabs paint right away (and work offline) instead of
+// flashing while get-art loads.
+const THEMES_KEY = 'frostline:themes:v2';
+const THEMES_PENDING_MS = 120000;   // Blobs reads can trail a write by up to ~60s
+let TAGS = ['all'];
+let pendingThemes = null;           // { tags, at } — a list THIS device just saved
+(() => {
+  try {
+    const c = JSON.parse(localStorage.getItem(THEMES_KEY) || 'null');
+    if (c && Array.isArray(c.tags)) {
+      TAGS = ['all', ...c.tags.filter((t) => typeof t === 'string' && t && t !== 'all')];
+      if (c.pendingAt && Date.now() - c.pendingAt < THEMES_PENDING_MS) {
+        pendingThemes = { tags: TAGS.slice(1), at: c.pendingAt };
+      }
+    }
+  } catch { /* private mode / bad JSON — just start with "All" */ }
+})();
+function storeThemes() {
+  try {
+    localStorage.setItem(THEMES_KEY, JSON.stringify({
+      tags: TAGS.slice(1),
+      pendingAt: pendingThemes ? pendingThemes.at : 0,
+    }));
+  } catch { /* ignore */ }
+}
+const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+const SPECIAL_TABS = ['all', '__flagged', '__favs', '__mine', '__drafts'];
 function applyThemeTags(list) {
-  TAGS = ['all', ...list.filter((t) => typeof t === 'string' && t && t !== 'all')];
+  const next = list.filter((t) => typeof t === 'string' && t && t !== 'all');
+  const changed = !sameList(next, TAGS.slice(1));
+  TAGS = ['all', ...next];
+  storeThemes();
+  // A tab that no longer exists can't stay selected (the grid would be empty
+  // with nothing highlighted).
+  if (!SPECIAL_TABS.includes(state.activeTag) && !TAGS.includes(state.activeTag)) {
+    state.activeTag = 'all';
+  }
   // The strips are built once at boot (before get-art resolves) — rebuild them
   // whenever the list changes so the tabs actually reflect it.
-  buildTagStrip();
+  if (changed) buildTagStrip();
+}
+// The list the SERVER holds. Blobs reads can lag a write, so for a couple of
+// minutes after THIS device saved a list a different server answer is the old
+// list arriving late — never let it undo what the editor just did.
+function adoptServerThemes(list) {
+  if (pendingThemes) {
+    const same = sameList(list.filter((t) => t !== 'all'), pendingThemes.tags);
+    if (same || Date.now() - pendingThemes.at >= THEMES_PENDING_MS) {
+      pendingThemes = null;
+    } else {
+      return;
+    }
+  }
+  applyThemeTags(list);
+}
+// Lowercase / trim / single spaces — the one place that decides whether a
+// piece's tag "is" a tab. Tabs are saved in this form, and so are piece tags.
+function normTag(t) {
+  return String(t == null ? '' : t).trim().toLowerCase().replace(/\s+/g, ' ');
+}
+const pieceHasTag = (p, tag) => Array.isArray(p.tags) && p.tags.some((t) => normTag(t) === tag);
+// "love, Symbols ,love" → ['love', 'symbols'] — what the Tags field saves.
+function parseTags(text) {
+  const out = [];
+  for (const part of String(text || '').split(',')) {
+    const t = normTag(part);
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
 }
 /* WoS chat rendering spec (v1.0):
  *  - WoS uses a PROPORTIONAL font, so raw char count is meaningless.
@@ -91,6 +151,7 @@ const els = {
   drawerScrim: $('drawer-scrim'),
   drawerClose: $('drawer-close'),
   themeTabs: $('theme-tabs'),
+  btnFavorites: $('btn-favorites'),   // wos120
   activeThemeRow: $('active-theme-row'),
   activeThemeChip: $('active-theme-chip'),
   activeThemeLabel: $('active-theme-label'),
@@ -586,7 +647,8 @@ function showToast(msg, ms = 2200) {
 
 /* ============ wos119: favorites (thumbs-up) ============
  * A visitor taps the thumbs-up on any card to save that art to their own
- * Favorites tab. Stored per DEVICE in localStorage (there are no accounts —
+ * Favorites (wos120: opened from its own header button — not a tab).
+ * Stored per DEVICE in localStorage (there are no accounts —
  * same model as "my art"), as an ordered id list, oldest → newest.
  *
  * NOT to be confused with 'frostline:favorites' further down: that key is the
@@ -638,7 +700,7 @@ function setLiked(id, on) {
 }
 
 /* Count of favorites that still exist in the live library (a deleted piece's
- * id stays stored but must not inflate the tab badge). Before the library has
+ * id stays stored but must not inflate the badge). Before the library has
  * loaded, show the stored count rather than flashing 0. */
 function liveLikedCount() {
   const lib = state.merged || [];
@@ -650,7 +712,8 @@ function liveLikedCount() {
   return n;
 }
 
-/* One wording for the tab AND the active-theme pill: bare at zero, counted after. */
+/* One wording for the header button AND the active-theme pill: bare at zero,
+ * counted after. */
 function favoritesLabel() {
   const n = liveLikedCount();
   return n ? `favorites (${n})` : 'favorites';
@@ -676,59 +739,54 @@ function onLikeClick(p, btn) {
     btn.classList.remove('pop');
     void btn.offsetWidth;              // restart the animation on rapid re-likes
     btn.classList.add('pop');
-    // One quiet pointer to the Favorites tab, the first time ever — then silence.
+    // One quiet pointer to the Favorites button, the first time ever — then silence.
     try {
       if (!localStorage.getItem(LIKED_HINT_KEY)) {
         localStorage.setItem(LIKED_HINT_KEY, '1');
-        showToast('Saved to your Favorites tab', 2600);
+        showToast('Saved — your Favorites button is at the top right', 2800);
       }
     } catch { /* storage blocked — the button state already shows it worked */ }
   }
   // In the Favorites view an un-like leaves the card where it is (so an
   // accidental tap can be undone) — it drops out the next time the view renders.
-  syncFavoritesTab();
+  syncFavoritesButton();
   syncActiveThemeChip();
 }
 
-/* The Favorites tab: always present (so the feature is discoverable), placed
- * right after "All" so it is visible without scrolling the strip. The strip is
- * rebuilt from scratch whenever the theme list refreshes, so this is called
- * from syncFlaggedTab() — the same hook the admin Flagged tab uses. */
-function syncFavoritesTab() {
-  if (!els.themeTabs) return;
-  let tab = els.themeTabs.querySelector('.theme-tab.favs-tab');
-  if (!tab) {
-    tab = document.createElement('button');
-    tab.type = 'button';
-    tab.className = 'theme-tab favs-tab';
-    tab.dataset.tag = '__favs';
-    tab.setAttribute('role', 'tab');
-    tab.addEventListener('click', () => {
-      setActiveTag(state.activeTag === '__favs' ? 'all' : '__favs');
-    });
-    const first = els.themeTabs.firstElementChild;
-    els.themeTabs.insertBefore(tab, first ? first.nextSibling : null);
-    setTimeout(updateStripArrows, 0);   // strip got wider — recompute the ice arrows
-  }
-  const text = favoritesLabel();
-  if (tab.dataset.label !== text) {
-    tab.dataset.label = text;
-    tab.innerHTML = LIKE_SVG;
-    const span = document.createElement('span');
-    span.textContent = text;
-    tab.appendChild(span);
-  }
+/* wos120: Favorites is its OWN BUTTON in the header (top-right, mirroring the
+ * menu button top-left) — not a tab in the theme strip. Always present so the
+ * feature is discoverable; a small count badge appears once something is saved.
+ * Tapping it opens the favorites section; tapping it again (or the ✕ on the
+ * active pill) goes back to All. Called from render() via syncFlaggedTab(),
+ * from setActiveTag(), and whenever a like changes. */
+function syncFavoritesButton() {
+  const btn = els.btnFavorites;
+  if (!btn) return;
+  const n = liveLikedCount();
   const on = state.activeTag === '__favs';
-  tab.classList.toggle('active', on);
-  if (on) tab.setAttribute('aria-selected', 'true');
-  else tab.removeAttribute('aria-selected');
+  btn.classList.toggle('active', on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  const badge = btn.querySelector('.favs-count');
+  if (badge) {
+    badge.textContent = n > 99 ? '99+' : String(n);
+    badge.hidden = n === 0;
+  }
+  const msg = on ? 'Favorites — tap to go back to all art'
+    : (n ? `Open your favorites (${n})` : 'Open your favorites');
+  btn.setAttribute('aria-label', msg);
+  btn.title = msg;
 }
+els.btnFavorites?.addEventListener('click', () => {
+  setActiveTag(state.activeTag === '__favs' ? 'all' : '__favs');
+  // The gallery sits right under the header; make sure it is what is on screen.
+  if (state.activeTag === '__favs') window.scrollTo({ top: 0, behavior: 'smooth' });
+});
 
 // Another open tab of the app changed the list — pick it up.
 window.addEventListener('storage', (e) => {
   if (e.key !== LIKED_KEY) return;
   likedCache = null;
-  syncFavoritesTab();
+  syncFavoritesButton();
   for (const b of document.querySelectorAll('.like-btn[data-id]')) {
     paintLike(b, isLiked(b.dataset.id));
   }
@@ -797,8 +855,12 @@ async function boot() {
   const [artData, flags] = await Promise.all([API.getArt(), API.getFlags()]);
   state.flags = flags || {};
   resolveLibrary(artData);
-  // wos108: admin-managed theme tabs ride along on get-art.
-  if (Array.isArray(artData.themeTags) && artData.themeTags.length) applyThemeTags(artData.themeTags);
+  // wos108: admin-managed theme tabs ride along on get-art. wos120: an empty
+  // or missing list is a real answer ("only All") — but an offline / 404
+  // response says nothing about tabs, so the remembered list stays.
+  if (artData && (Array.isArray(artData.library) || Array.isArray(artData.art))) {
+    adoptServerThemes(Array.isArray(artData.themeTags) ? artData.themeTags : []);
+  }
   state.booted = true;
   recomputeMerged();
   render();
@@ -924,6 +986,13 @@ function resolveLibrary(data) {
   for (const [id, v] of recentSubs) {
     if (!tomb.has(id) && !library.some((p) => p.id === id)) library.push({ ...v.rec });
   }
+  // wos120: …and keep this editor's own just-saved edits over a late server copy.
+  for (const [id, v] of recentEdits) {
+    if (tomb.has(id)) continue;
+    const i = library.findIndex((p) => p.id === id);
+    if (i >= 0) library[i] = { ...v.rec };
+    else library.push({ ...v.rec });
+  }
 
   state.library = library;
   writeCache(state.library, [...state.deletedIds]);
@@ -974,7 +1043,7 @@ async function refresh() {
     const data = await API.getArt();
     if (data && (Array.isArray(data.library) || Array.isArray(data.art))) {
       resolveLibrary(data);
-      if (Array.isArray(data.themeTags) && data.themeTags.length) applyThemeTags(data.themeTags); // wos108
+      adoptServerThemes(Array.isArray(data.themeTags) ? data.themeTags : []); // wos108 / wos120
       recomputeMerged();
       render();
     }
@@ -1040,6 +1109,13 @@ function buildThemeTabs() {
  * never touches art — pieces simply keep a tag with no tab. */
 const TAG_INPUT_RE = /^[a-z0-9][a-z0-9 &_-]{0,23}$/; // LOCKSTEP: save-tags.js
 
+// How many PUBLISHED pieces a tab holds right now (what a visitor would see).
+function tabCount(tag) {
+  let n = 0;
+  for (const p of state.library) if (p && !p.draft && pieceHasTag(p, tag)) n++;
+  return n;
+}
+
 function tagmRow(tag, isNew) {
   const row = document.createElement('div');
   row.className = 'tagm-row';
@@ -1049,15 +1125,29 @@ function tagmRow(tag, isNew) {
   input.maxLength = 24;
   input.value = tag;
   input.dataset.orig = isNew ? '' : tag;
+  input.setAttribute('aria-label', 'Tab name');
+  const count = document.createElement('span');
+  count.className = 'tagm-count';
+  const n = tabCount(tag);
+  count.textContent = String(n);
+  count.title = n === 1 ? '1 piece is in this tab' : `${n} pieces are in this tab`;
   const del = document.createElement('button');
   del.type = 'button';
   del.className = 'tagm-del';
   del.textContent = '×';
-  del.title = 'Remove this theme tab (art keeps its tags)';
-  del.addEventListener('click', () => row.remove());
+  del.title = 'Remove this tab (the art keeps its labels)';
+  del.addEventListener('click', () => { row.remove(); syncTagmEmpty(); });
   row.appendChild(input);
+  row.appendChild(count);
   row.appendChild(del);
   return row;
+}
+
+// wos120: with no tabs at all the list is empty — say so instead of showing a hole.
+function syncTagmEmpty() {
+  const list = document.getElementById('tagm-list');
+  const note = document.getElementById('tagm-empty');
+  if (list && note) note.hidden = list.querySelector('.tagm-row') !== null;
 }
 
 function openTagsManager() {
@@ -1066,6 +1156,7 @@ function openTagsManager() {
   if (!list) return;
   list.innerHTML = '';
   for (const t of TAGS) { if (t !== 'all') list.appendChild(tagmRow(t, false)); }
+  syncTagmEmpty();
   const err = document.getElementById('tags-error');
   if (err) err.textContent = '';
   const inp = document.getElementById('tagm-new');
@@ -1076,38 +1167,45 @@ function closeTagsManager() {
   document.getElementById('tags-modal')?.classList.remove('open');
 }
 
+// Adds whatever is typed in the "new tab" box as a row. Returns false only when
+// the typed name is not usable (the reason is shown); an empty box is fine.
 function tagmAdd() {
   const inp = document.getElementById('tagm-new');
   const err = document.getElementById('tags-error');
-  const v = (inp.value || '').trim().toLowerCase();
-  if (!v) return;
-  if (v === 'all') { err.textContent = '“all” is built in.'; return; }
-  if (!TAG_INPUT_RE.test(v)) { err.textContent = 'Lowercase letters/numbers, spaces, & _ - (max 24).'; return; }
+  const v = normTag(inp.value);
+  if (!v) return true;
+  if (v === 'all') { err.textContent = '“all” is built in.'; return false; }
+  if (!TAG_INPUT_RE.test(v)) { err.textContent = 'Lowercase letters/numbers, spaces, & _ - (max 24).'; return false; }
   const existing = [...document.querySelectorAll('#tagm-list .tagm-row input')]
-    .map((i) => i.value.trim().toLowerCase());
-  if (existing.includes(v)) { err.textContent = `“${v}” is already a theme.`; return; }
+    .map((i) => normTag(i.value));
+  if (existing.includes(v)) { err.textContent = `“${v}” is already a tab.`; return false; }
   document.getElementById('tagm-list').appendChild(tagmRow(v, true));
+  syncTagmEmpty();
   err.textContent = '';
   inp.value = '';
   inp.focus();
+  return true;
 }
 
 async function saveTagsManager() {
   const err = document.getElementById('tags-error');
+  // A name typed in the "new tab" box but never added with "+ Add" still counts —
+  // dropping it silently looked like "the tab didn't save".
+  if (!tagmAdd()) return;
   const rows = [...document.querySelectorAll('#tagm-list .tagm-row input')];
   const tags = [];
   const renames = {};
   for (const input of rows) {
-    const v = (input.value || '').trim().toLowerCase();
+    const v = normTag(input.value);
     if (!v) continue; // emptied row = delete
     if (v === 'all') { err.textContent = '“all” is built in.'; return; }
-    if (!TAG_INPUT_RE.test(v)) { err.textContent = `Invalid theme “${v}” — lowercase letters/numbers, spaces, & _ - (max 24).`; return; }
-    if (tags.includes(v)) { err.textContent = `Duplicate theme “${v}”.`; return; }
+    if (!TAG_INPUT_RE.test(v)) { err.textContent = `Invalid tab name “${v}” — lowercase letters/numbers, spaces, & _ - (max 24).`; return; }
+    if (tags.includes(v)) { err.textContent = `Duplicate tab “${v}”.`; return; }
     tags.push(v);
     const orig = input.dataset.orig;
     if (orig && orig !== v) renames[orig] = v;
   }
-  if (!tags.length) { err.textContent = 'Keep at least one theme.'; return; }
+  // wos120: zero tabs is allowed — the gallery then shows only "All".
 
   const saveBtn = document.getElementById('tags-save');
   saveBtn.disabled = true;
@@ -1115,7 +1213,7 @@ async function saveTagsManager() {
   const r = await API.saveTags(tags, state.password);
   if (!r || !r.ok) {
     saveBtn.disabled = false;
-    saveBtn.textContent = 'Save themes';
+    saveBtn.textContent = 'Save tabs';
     err.textContent = 'Save failed: ' + ((r && r.error) || 'unknown');
     return;
   }
@@ -1127,26 +1225,33 @@ async function saveTagsManager() {
     for (const p of state.library) {
       if (!p || !Array.isArray(p.tags)) continue;
       let hit = false;
-      const next = p.tags.map((t) => { if (renames[t]) { hit = true; return renames[t]; } return t; });
-      if (hit) { p.tags = [...new Set(next)]; touched++; }
+      const next = p.tags.map((t) => {
+        const to = renames[normTag(t)];
+        if (to) { hit = true; return to; }
+        return t;
+      });
+      if (hit) {
+        p.tags = [...new Set(next)];
+        touched++;
+        recentEdits.set(p.id, { rec: { ...p }, ts: Date.now() });   // survive a late get-art read
+      }
     }
     if (touched) await API.savePieces(state.library, [...state.deletedIds], state.password);
     if (renames[state.activeTag]) state.activeTag = renames[state.activeTag];
   }
-  // If the active tab was deleted, fall back to All (special tabs excepted).
-  if (state.activeTag !== 'all' && state.activeTag !== '__mine' && state.activeTag !== 'flagged'
-      && state.activeTag !== '__favs' && !tags.includes(state.activeTag)) {
-    state.activeTag = 'all';
-  }
 
-  applyThemeTags(tags);
+  // Remember what THIS device saved: a get-art read that trails the write by a
+  // few seconds must not put the old list back (see adoptServerThemes).
+  pendingThemes = { tags: tags.slice(), at: Date.now() };
+  applyThemeTags(tags);   // also drops the active tab if it was deleted → All
+  storeThemes();
   saveBtn.disabled = false;
-  saveBtn.textContent = 'Save themes';
+  saveBtn.textContent = 'Save tabs';
   closeTagsManager();
   cacheNow();
   recomputeMerged();
   render();
-  showToast('Themes updated');
+  showToast(tags.length ? 'Tabs saved' : 'Tabs cleared — only “All” is left');
 }
 
 (() => {
@@ -1160,6 +1265,149 @@ async function saveTagsManager() {
   });
   document.getElementById('tags-save')?.addEventListener('click', saveTagsManager);
 })();
+
+/* ============ wos120: put art in tabs ============
+ * A tab shows every published piece whose tags include the tab's name. There
+ * are two ways to set that, and both write the SAME piece.tags:
+ *   • the tab chips in the save sheet (while editing / adding a piece)
+ *   • the 🏷 button on every card (editor only) — a quick picker that saves
+ *     instantly, so a whole library can be sorted without opening the editor.
+ * Drafts never show in tabs (they live in the Drafts view until published), so
+ * both places say so and offer a way to publish. */
+let catId = null;        // piece open in the card picker
+let catDirty = false;    // did anything change since it opened?
+let catChain = Promise.resolve();   // saves go one after another, never out of order
+
+// Apply `mutate` to the library copy of piece `id`, show it at once, and save.
+// A failed save puts the old copy back so the screen never claims what the server
+// doesn't have.
+function editPieceNow(id, mutate) {
+  const idx = state.library.findIndex((x) => x && x.id === id);
+  if (idx < 0) return;
+  const before = state.library[idx];
+  const piece = mutate({ ...before });
+  const lib = state.library.slice();
+  lib[idx] = piece;
+  state.library = lib;
+  recentEdits.set(id, { rec: piece, ts: Date.now() });
+  recomputeMerged();
+  cacheNow();
+  catDirty = true;
+  catChain = catChain.then(async () => {
+    const r = await API.savePiece(piece, state.password);
+    if (r.ok && !r.local) return;
+    if (r.ok && r.local) { showToast('Saved on this device only — the server could not be reached'); return; }
+    const i = state.library.findIndex((x) => x && x.id === id);
+    if (i >= 0 && state.library[i] === piece) {   // nothing newer happened since
+      const back = state.library.slice();
+      back[i] = before;
+      state.library = back;
+      recentEdits.delete(id);
+      recomputeMerged();
+      cacheNow();
+      paintCatPicker();
+      render();
+    }
+    showToast('Couldn’t save that — ' + (r.error || 'try again'));
+  });
+}
+
+function paintCatPicker() {
+  const box = document.getElementById('cat-chips');
+  const p = state.library.find((x) => x && x.id === catId);
+  if (!box || !p) return;
+  const title = document.getElementById('cat-title');
+  if (title) title.textContent = p.title || 'Untitled';
+  const none = document.getElementById('cat-none');
+  if (none) none.hidden = TAGS.length > 1;
+  const draftNote = document.getElementById('cat-draft');
+  if (draftNote) draftNote.hidden = !p.draft;
+  box.innerHTML = '';
+  for (const t of TAGS.slice(1)) {
+    const on = pieceHasTag(p, t);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cat-chip' + (on ? ' on' : '');
+    b.dataset.tab = t;
+    b.textContent = t;
+    b.setAttribute('aria-pressed', String(on));
+    b.addEventListener('click', () => {
+      editPieceNow(catId, (q) => {
+        const cur = Array.isArray(q.tags) ? q.tags : [];
+        q.tags = pieceHasTag(q, t) ? cur.filter((x) => normTag(x) !== t) : [...cur, t];
+        return q;
+      });
+      paintCatPicker();
+    });
+    box.appendChild(b);
+  }
+}
+
+function openCatPicker(p) {
+  if (!state.editor) return;
+  catId = p.id;
+  catDirty = false;
+  paintCatPicker();
+  document.getElementById('cat-modal')?.classList.add('open');
+}
+function closeCatPicker() {
+  document.getElementById('cat-modal')?.classList.remove('open');
+  const changed = catDirty;
+  catId = null;
+  catDirty = false;
+  if (changed) render();   // a piece taken out of the open tab leaves it now
+}
+
+(() => {
+  const overlay = document.getElementById('cat-modal');
+  if (!overlay) return;
+  document.getElementById('cat-close')?.addEventListener('click', closeCatPicker);
+  document.getElementById('cat-done')?.addEventListener('click', closeCatPicker);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeCatPicker(); });
+  document.getElementById('cat-edit-tabs')?.addEventListener('click', () => {
+    closeCatPicker();
+    openTagsManager();
+  });
+  document.getElementById('cat-publish')?.addEventListener('click', () => {
+    editPieceNow(catId, (q) => { q.draft = false; return q; });
+    paintCatPicker();
+    showToast('Published — it now shows in its tabs');
+  });
+})();
+
+// ---- the tab chips in the save sheet ----
+// They are a view over the Tags text box (still the single source of truth, so
+// draft autosave / restore keep working): a chip is lit when its tab's name is
+// in the box, and tapping one adds or removes that name.
+function syncSheetCats() {
+  const field = document.getElementById('edit-cats-field');
+  const box = document.getElementById('edit-cats');
+  if (!field || !box) return;
+  const tabs = TAGS.slice(1);
+  field.hidden = !state.editor || tabs.length === 0;
+  if (field.hidden) return;
+  const cur = parseTags(els.editTagsInput.value);
+  box.innerHTML = '';
+  for (const t of tabs) {
+    const on = cur.includes(t);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cat-chip' + (on ? ' on' : '');
+    b.dataset.tab = t;
+    b.textContent = t;
+    b.setAttribute('aria-pressed', String(on));
+    b.addEventListener('click', () => {
+      const now = parseTags(els.editTagsInput.value);
+      const next = now.includes(t) ? now.filter((x) => x !== t) : [...now, t];
+      els.editTagsInput.value = next.join(', ');
+      els.editTagsInput.dispatchEvent(new Event('input', { bubbles: true }));   // autosave + resync
+    });
+    box.appendChild(b);
+  }
+  const note = document.getElementById('edit-cats-draft');
+  if (note) note.hidden = !(els.editDraftInput && els.editDraftInput.checked);
+}
+els.editTagsInput?.addEventListener('input', syncSheetCats);
 
 /* wos51: scroll a horizontal strip via click-drag, arrow buttons, mouse
    wheel, or touch swipe — no visible scrollbar (per user). Injects a wrapper
@@ -1371,7 +1619,7 @@ function syncFlaggedTab() {
       tabFlagged.remove();
     }
   }
-  syncFavoritesTab();   // wos119
+  syncFavoritesButton();   // wos119 / wos120
   syncActiveThemeChip();
 }
 
@@ -1435,6 +1683,7 @@ function setActiveTag(tag) {
     }
   }
   syncActiveThemeChip();
+  syncFavoritesButton();   // wos120: the header button lights up while Favorites is open
   render();
   saveSession();
   setTimeout(updateStripArrows, 0);
@@ -1467,7 +1716,9 @@ function filtered() {
       const rank = new Map(likedIds().map((id, i) => [id, i]));
       list = list.filter((p) => rank.has(p.id)).sort((a, b) => rank.get(b.id) - rank.get(a.id));
     } else if (state.activeTag !== 'all') {
-      list = list.filter((p) => Array.isArray(p.tags) && p.tags.includes(state.activeTag));
+      // wos120: a tab holds every published piece tagged with its name (compared
+      // lowercase / trimmed, the same way tabs and piece tags are saved).
+      list = list.filter((p) => pieceHasTag(p, state.activeTag));
     }
   }
   const q = state.query.trim().toLowerCase();
@@ -1577,9 +1828,11 @@ function render() {
       ? '❄ Gathering the gallery — one snowflake at a time…'
       : (state.activeTag === '__favs' && !state.query.trim()
         ? 'No favorites yet — tap the thumbs-up on any art to save it here. ❄'
-        : (state.query || state.activeTag !== 'all'
-          ? 'No art matches.'
-          : 'Fresh snow! Be the first to submit some art. ❄')));
+        : (!state.query.trim() && state.editor && TAGS.includes(state.activeTag) && state.activeTag !== 'all'
+          ? `Nothing in “${state.activeTag}” yet — tap the 🏷 on any art to put it here. ❄`
+          : (state.query || state.activeTag !== 'all'
+            ? 'No art matches.'
+            : 'Fresh snow! Be the first to submit some art. ❄'))));
     return;
   }
   els.grid.innerHTML = '';
@@ -1671,10 +1924,24 @@ function renderCard(p) {
   fitFrozen(frozen);
 
   // chips
-  if (p.tags && p.tags.length) {
+  // wos120: the editor gets a "🏷 tabs" pill FIRST in the row (the row clips on
+  // the right, so the pill is always visible) — tap it to put this art in tabs.
+  // It lives here rather than beside edit/delete so the title keeps its room.
+  const hasTags = Array.isArray(p.tags) && p.tags.length > 0;
+  if (hasTags || state.editor) {
     const chips = document.createElement('div');
     chips.className = 'chips';
-    for (const t of p.tags) {
+    if (state.editor) {
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.className = 'chip chip-add';
+      add.textContent = '🏷 tabs';
+      add.title = 'Put this art in tabs';
+      add.setAttribute('aria-label', 'Put this art in tabs');
+      add.addEventListener('click', (e) => { e.stopPropagation(); openCatPicker(p); });
+      chips.appendChild(add);
+    }
+    for (const t of (hasTags ? p.tags : [])) {
       const c = document.createElement('span');
       c.className = 'chip';
       c.textContent = t;
@@ -1716,7 +1983,30 @@ function renderCard(p) {
   // compatibility. (wos107: no card risk badge either — the verdict lives in
   // the lightbox game view and the copy toast.)
 
-  // wos119: thumbs-up (left) — saves this art to the visitor's Favorites tab.
+  // wos120: footer order is Copy (bottom-LEFT corner) · thumbs-up (middle) ·
+  // flag (bottom-RIGHT corner). DOM order == visual order so keyboard Tab goes
+  // the way the eye does. Each control sits in its own cell: the cells share the
+  // row, each one never narrower than its control, and the last cell drops to a
+  // second row (still in its corner) instead of overlapping when text is scaled
+  // up or the phone is narrow.
+  const fcell = (kind, el) => {
+    const c = document.createElement('div');
+    c.className = 'fcell fcell-' + kind;
+    c.appendChild(el);
+    footer.appendChild(c);
+  };
+
+  // copy (left corner). Text-only so the glyph can't change the footer height.
+  const copy = document.createElement('button');
+  copy.className = 'copy-btn';
+  copy.textContent = 'Copy';
+  copy.addEventListener('click', (e) => {
+    e.stopPropagation();
+    copyArt(p.art, copy, false, p.id);
+  });
+  fcell('copy', copy);
+
+  // wos119: thumbs-up — saves this art to the visitor's Favorites.
   const like = document.createElement('button');
   like.type = 'button';
   like.className = 'like-btn card-act';
@@ -1727,17 +2017,7 @@ function renderCard(p) {
     e.stopPropagation();           // don't open the lightbox
     onLikeClick(p, like);
   });
-  footer.appendChild(like);
-
-  // copy (center). Text-only so the glyph can't change the footer height.
-  const copy = document.createElement('button');
-  copy.className = 'copy-btn';
-  copy.textContent = 'Copy';
-  copy.addEventListener('click', (e) => {
-    e.stopPropagation();
-    copyArt(p.art, copy, false, p.id);
-  });
-  footer.appendChild(copy);
+  fcell('like', like);
 
   // flag corner (right)
   const flag = document.createElement('span');
@@ -1776,7 +2056,7 @@ function renderCard(p) {
     if (p.id in state.flags) { showToast('Already reported — thank you'); return; }
     quickReportArt(p);   // wos113: one tap = instant flag + auto bug report
   });
-  footer.appendChild(flag);
+  fcell('flag', flag);
 
   card.appendChild(footer);
 
@@ -2427,7 +2707,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos119';
+const APP_VERSION = 'wos120';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -2879,6 +3159,7 @@ function syncStatusToggle() {
     o.classList.toggle('active', on);
     o.setAttribute('aria-pressed', String(on));
   }
+  syncSheetCats();   // wos120: the "drafts don't show in tabs" note follows the status
 }
 for (const opt of document.querySelectorAll('.status-opt')) {
   opt.addEventListener('click', () => {
@@ -4648,8 +4929,7 @@ function isMine(id) {
 
 async function commitSubmit() {
   const title = els.editTitleInput.value.trim();
-  const tags = els.editTagsInput.value
-    .split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const tags = parseTags(els.editTagsInput.value);
   let art = els.editArtInput.value;
   if (!title) { alert('Title is required'); els.editTitleInput.focus(); return; }
   if (!art.trim()) { alert('Art is required'); closeSaveSheet(); return; }
@@ -4723,10 +5003,16 @@ async function deleteSubmission(p) {
 const RECENT_WINDOW_MS = 90000;
 const recentSubs = new Map();   // id -> { rec, ts }
 const recentDels = new Map();   // id -> ts
+// wos120: pieces the EDITOR just saved from this device (tabs, title, art). A
+// get-art read that trails the write returns the old copy; without this the
+// edit would blink back out of the gallery ("I put it in a tab and it isn't
+// there"). Overlaid in resolveLibrary for the same 90s window.
+const recentEdits = new Map();  // id -> { rec, ts }
 function pruneRecent() {
   const now = Date.now();
   for (const [id, v] of recentSubs) if (now - v.ts > RECENT_WINDOW_MS) recentSubs.delete(id);
   for (const [id, ts] of recentDels) if (now - ts > RECENT_WINDOW_MS) recentDels.delete(id);
+  for (const [id, v] of recentEdits) if (now - v.ts > RECENT_WINDOW_MS) recentEdits.delete(id);
 }
 async function refreshMyArt() {
   const t = ownerToken(false);
@@ -4764,6 +5050,7 @@ function openSaveSheet() {
   const sheet = document.getElementById('save-sheet');
   if (sheet) sheet.classList.add('open');
   syncSheetUnlockHint();   // wos111
+  syncSheetCats();         // wos120
   setTimeout(() => { if (els.editTitleInput) els.editTitleInput.focus(); }, 60);
 }
 function closeSaveSheet() {
@@ -4774,8 +5061,7 @@ async function commitSave() {
   if (submitMode) return commitSubmit();   // wos93: public submission path
   if (!state.editor) return;
   const title = els.editTitleInput.value.trim();
-  const tags = els.editTagsInput.value
-    .split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const tags = parseTags(els.editTagsInput.value);
   let art = els.editArtInput.value;
   if (!title) { alert('Title is required'); els.editTitleInput.focus(); return; }
   if (!art.trim()) { alert('Art is required'); closeSaveSheet(); return; }
@@ -4828,6 +5114,7 @@ async function commitSave() {
     alert('Save failed: ' + (r.error || 'unknown'));
     return;
   }
+  recentEdits.set(piece.id, { rec: piece, ts: Date.now() });   // wos120
   cacheNow();
   recomputeMerged();
   clearDraft(); // successful save → autosaved draft is now obsolete
@@ -4852,6 +5139,7 @@ async function deletePiece(p) {
 
   state.library = state.library.filter((u) => u.id !== p.id);
   state.deletedIds.add(p.id); // tombstone so a redeploy can't bring it back
+  recentEdits.delete(p.id);   // wos120: a deleted piece must not be re-added from the edit overlay
 
   const r = await API.deletePiece(p.id, state.password);
   if (!r.ok) {
