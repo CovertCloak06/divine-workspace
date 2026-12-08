@@ -233,6 +233,24 @@ siteSuite('categorising: art put in a tab appears in it', (env) => {
     assert.deepEqual(await ids(page), [], 'it leaves the tab as soon as the picker closes');
   });
 
+  test('Escape, the ✕ and tapping outside all close the picker — and the change is kept', async () => {
+    env.reset({ tabs: { v: 2, tags: ['sign cat'] } });
+    const { page } = await env.app();
+    await openPicker(page, 'plain-1');
+    await toggleInPicker(page, 'sign cat');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#cat-modal', { state: 'hidden' });
+    await waitFor(() => serverPiece('plain-1').tags.includes('sign cat'), 'saved');
+    await openPicker(page, 'plain-1');
+    await page.click('#cat-close');
+    await page.waitForSelector('#cat-modal', { state: 'hidden' });
+    await openPicker(page, 'plain-1');
+    await page.mouse.click(4, 4);   // the dimmed area outside the dialog
+    await page.waitForSelector('#cat-modal', { state: 'hidden' });
+    await selectTab(page, 'sign cat');
+    assert.deepEqual(await ids(page), ['cat-2', 'plain-1']);
+  });
+
   test('one piece can be in several tabs; each tab shows it', async () => {
     env.reset({ tabs: { v: 2, tags: ['one', 'two'] } });
     const { page } = await env.app();

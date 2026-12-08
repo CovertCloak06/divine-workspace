@@ -2931,6 +2931,7 @@ els.lightbox.addEventListener('click', (e) => { if (e.target === els.lightbox) c
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (els.lightbox.classList.contains('open')) closeLightbox();
+    else if (document.getElementById('cat-modal')?.classList.contains('open')) closeCatPicker();    // wos120
     else if (document.getElementById('tags-modal')?.classList.contains('open')) closeTagsManager();  // wos108
     else if (els.edit.classList.contains('open')) closeEdit();
     // auth modal is intentionally NOT closeable via Esc — only via X or correct password
