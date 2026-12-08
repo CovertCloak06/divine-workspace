@@ -1233,10 +1233,11 @@ async function saveTagsManager() {
       if (hit) {
         p.tags = [...new Set(next)];
         touched++;
-        rememberEdit({ ...p });          // survive a late get-art read (even across a reload)
+        rememberEdit({ ...p }, false);   // survive a late get-art read (even across a reload)
         syncDraftTags(p.id, p.tags);     // …and an old autosaved editor draft
       }
     }
+    if (touched) persistRecentEdits();   // once for the whole batch
     if (touched) await API.savePieces(state.library, [...state.deletedIds], state.password);
     if (renames[state.activeTag]) state.activeTag = renames[state.activeTag];
   }
@@ -5078,7 +5079,8 @@ function persistRecentEdits() {
     else localStorage.removeItem(RECENT_EDITS_KEY);
   } catch { /* storage full or blocked */ }
 }
-function rememberEdit(rec) { recentEdits.set(rec.id, { rec, ts: Date.now() }); persistRecentEdits(); }
+// `persist: false` lets a batch (a tab rename touching many pieces) save to storage once at the end
+function rememberEdit(rec, persist = true) { recentEdits.set(rec.id, { rec, ts: Date.now() }); if (persist) persistRecentEdits(); }
 function forgetEdit(id) { if (recentEdits.delete(id)) persistRecentEdits(); }
 function pruneRecent() {
   const now = Date.now();
