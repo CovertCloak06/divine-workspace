@@ -4810,7 +4810,9 @@ html body .card .card-footer .flag-label { white-space: nowrap; }
    em of its own text size: the controls scale with the text, so a larger system font
    needs proportionally more room. The wrapping above stays as the last-resort
    fallback (browsers without container queries, or a screen so narrow that even
-   Copy + flag cannot share a row). */
+   Copy + flag cannot share a row).
+   Known and accepted: when the thumbs-up moves up it is first to the eye but stays second
+   for the Tab key (Copy, thumbs-up, flag — the order of the usual one-row footer). */
 html body .card .card-footer { container-type: inline-size; font-size: 10px; }
 @container (max-width: 11.2em) {
   html body .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
