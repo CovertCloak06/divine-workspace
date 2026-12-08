@@ -113,7 +113,7 @@ siteSuite('favorites: a button of its own', (env) => {
     env.reset();
     const { page } = await env.app({ unlocked: false });
     await like(page, 'cat-1');
-    await page.waitForFunction(() => /Favorites button/.test(document.querySelector('.session-toast')?.textContent || ''));
+    await page.waitForFunction(() => /Saved to Favorites/.test(document.querySelector('.session-toast')?.textContent || ''));
     await page.waitForTimeout(100);
     await page.evaluate(() => document.querySelector('.session-toast')?.classList.remove('show'));
     await like(page, 'wolf-1');

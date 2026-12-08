@@ -743,7 +743,7 @@ function onLikeClick(p, btn) {
     try {
       if (!localStorage.getItem(LIKED_HINT_KEY)) {
         localStorage.setItem(LIKED_HINT_KEY, '1');
-        showToast('Saved — your Favorites button is at the top right', 2800);
+        showToast('Saved to Favorites — top right ↗', 2800);
       }
     } catch { /* storage blocked — the button state already shows it worked */ }
   }
