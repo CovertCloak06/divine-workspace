@@ -739,7 +739,9 @@ function paintLike(btn, on) {
   btn.setAttribute('aria-label', msg);
   btn.title = msg;
   const label = btn.querySelector('.act-label');
-  if (label) label.textContent = on ? 'liked' : 'like';
+  // wos122: the caption names the feature it feeds — Favorites (the filled, glowing
+  // thumbs-up and the button's spoken name tell whether this one is saved).
+  if (label) label.textContent = 'favorite';
 }
 
 function onLikeClick(p, btn) {

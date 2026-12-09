@@ -35,7 +35,11 @@ const settle = (page) => page.evaluate(() => new Promise((r) => requestAnimation
 /* Runs in the page: the problems found on EVERY card in the grid (an empty list = all clear).
  * The arrangement (wos122): the Copy PILL on top, centred; below it the thumbs-up in the bottom-LEFT
  * corner and the flag in the bottom-RIGHT corner. */
-function problems() {
+function problems({ width = 1100, scale = 1 } = {}) {
+  // On the very narrowest phones (<=340px) at the very largest text (150%) the two captioned
+  // controls cannot sit side by side; the flag then drops just below the thumbs-up (still in the
+  // right corner, still overlapping nothing). Everywhere else they share the bottom row.
+  const mustShareRow = !(width <= 340 && scale >= 1.5);
   const R = (e) => { const b = e.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom }; };
   const hit = (a, b) => a.l < b.r - 0.5 && b.l < a.r - 0.5 && a.t < b.b - 0.5 && b.t < a.b - 0.5;
   const sameRow = (a, b) => Math.abs((a.t + a.b) / 2 - (b.t + b.b) / 2) < 6;
@@ -63,7 +67,7 @@ function problems() {
     // the arrangement itself
     if (copy.b > Math.min(like.t, flag.t) + 0.5) why.push('Copy is not ABOVE the thumbs-up and the flag');
     if (Math.abs((copy.l + copy.r) / 2 - (fr.l + fr.r) / 2) > 1.5) why.push('Copy is not centred');
-    if (!sameRow(like, flag)) why.push('the thumbs-up and the flag are not on the same (bottom) row');
+    if (mustShareRow && !sameRow(like, flag)) why.push('the thumbs-up and the flag are not on the same (bottom) row');
     if (Math.abs(like.l - fr.l) > 1.2) why.push('the thumbs-up is not in the bottom-left corner');
     if (Math.abs(fr.r - flag.r) > 1.2) why.push('the flag is not in the bottom-right corner');
     if (Math.abs(fr.b - Math.max(like.b, flag.b)) > 1.2) why.push('the thumbs-up / flag row is not at the bottom');
@@ -94,7 +98,7 @@ siteSuite('card footer', (env) => {
           for (const scale of SCALES) {
             await page.evaluate(setTextScale, { scale, mode });
             await settle(page);
-            const r = await page.evaluate(problems);
+            const r = await page.evaluate(problems, { width, scale });
             assert.ok(r.cards >= 7, 'the whole test library is on screen');
             assert.equal(r.flagged, FLAGGED.length, 'the flagged cards are shown flagged');
             assert.deepEqual(r.problems, [], `at ${scale}x text (${mode}): ${JSON.stringify(r.problems.slice(0, 2))}`);

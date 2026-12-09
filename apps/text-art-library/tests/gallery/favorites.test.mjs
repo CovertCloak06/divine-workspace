@@ -30,6 +30,20 @@ siteSuite('favorites: a button of its own', (env) => {
     assert.deepEqual(errors, []);
   });
 
+  test('the thumbs-up on each card is labelled "favorite" (never "like"), saved or not', async () => {
+    env.reset();
+    const { page } = await env.app({ unlocked: false });
+    const caption = () => page.$eval('.card[data-id="cat-1"] .like-btn .act-label', (e) => e.textContent.trim());
+    assert.equal(await caption(), 'favorite');
+    assert.equal(await page.getAttribute('.card[data-id="cat-1"] .like-btn', 'aria-label'), 'Add to favorites');
+    await page.click('.card[data-id="cat-1"] .like-btn');
+    assert.equal(await caption(), 'favorite');
+    assert.equal(await page.getAttribute('.card[data-id="cat-1"] .like-btn', 'aria-pressed'), 'true');
+    assert.equal(await page.getAttribute('.card[data-id="cat-1"] .like-btn', 'aria-label'), 'Remove from favorites');
+    const anyLike = await page.$$eval('.card .act-label', (ls) => ls.some((l) => /\blik(e|ed)\b/i.test(l.textContent)));
+    assert.equal(anyLike, false, 'no card says "like"');
+  });
+
   test('it is there even when there are no tabs at all (only "All")', async () => {
     env.reset({ tabs: { v: 2, tags: [] } });
     const { page } = await env.app({ unlocked: false });
