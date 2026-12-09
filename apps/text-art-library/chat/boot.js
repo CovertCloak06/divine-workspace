@@ -1,0 +1,44 @@
+// Frostline chat — the tiny part that loads with the gallery. It wires the chat button
+// in the header (and "Send to a friend" in the picture view). The chat itself and the
+// Supabase library load only when someone opens chat — or quietly in the background
+// for a member already signed in on this device, so the unread badge can show.
+import { hasSavedSession } from './chat-api.js';
+
+const btn = document.getElementById('btn-chat');
+let uiPromise = null;
+
+function loadUi() {
+  if (!uiPromise) {
+    uiPromise = import('./chat-ui.js')
+      .then((m) => m.ensureChat())
+      .catch((e) => { uiPromise = null; throw e; });
+  }
+  return uiPromise;
+}
+
+async function open(opts) {
+  if (btn) btn.classList.add('is-loading');
+  try {
+    const chat = await loadUi();
+    await chat.open(opts);
+  } catch {
+    const toast = window.FrostlineHost?.toast;
+    if (toast) toast('Chat could not load — check your connection');
+  } finally {
+    if (btn) btn.classList.remove('is-loading');
+  }
+}
+
+window.FrostlineChat = {
+  open: () => open({}),
+  /** art: { id, title, art } — opens chat on "Send to…" for that piece. */
+  shareArt: (art) => open({ share: art }),
+};
+
+if (btn) btn.addEventListener('click', () => open({}));
+
+if (hasSavedSession()) {
+  const start = () => loadUi().then((chat) => chat.startBackground()).catch(() => {});
+  if ('requestIdleCallback' in window) window.requestIdleCallback(start, { timeout: 5000 });
+  else setTimeout(start, 2500);
+}

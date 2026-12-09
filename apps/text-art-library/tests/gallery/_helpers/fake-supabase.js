@@ -1,0 +1,446 @@
+/* A stand-in for Supabase inside the test browser (added with addInitScript, so it is
+ * in place before the chat code asks for the library). It mirrors the parts of the
+ * real project the chat uses — sign-in, the database functions in
+ * supabase/migrations/*_chat.sql (same rules, simplified), live updates, and the
+ * chat-account Edge Function — with everything kept in memory. Test-only.
+ *
+ * Seed it by setting window.__FAKE_CHAT_SEED__ in an EARLIER init script:
+ *   { users: [{ id, username, password, display_name, is_admin }], invites: ['CODE...'],
+ *     friends: [['alice', 'bob']], live: true }
+ * Then drive "the other people" from the test with window.__fakeChat.as('bob').rpc(...). */
+(() => {
+  const seed = window.__FAKE_CHAT_SEED__ || {};
+  const DOMAIN = '@frostline.invalid';
+  // strictly increasing timestamps (the real database's are microseconds apart; two
+  // fake writes in the same millisecond must still be ordered)
+  let lastT = 0;
+  const iso = () => { let t = Date.now(); if (t <= lastT) t = lastT + 1; lastT = t; return new Date(t).toISOString(); };
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+  const fail = (message, code = 'P0001') => Object.assign(new Error(message), { code, details: null, hint: null });
+
+  const db = {
+    users: new Map(), profiles: new Map(), invites: new Map(),
+    friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
+    nextId: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
+    revoked: new Set(), failNext: new Map(),
+  };
+  window.__fakeChat = db;
+
+  /* ---------- helpers mirroring the SQL helpers ---------- */
+  const profileByName = (u) => [...db.profiles.values()].find((p) => p.username === u) || null;
+  const pair = (a, b) => (a < b ? [a, b] : [b, a]);
+  const friendship = (a, b) => { const [x, y] = pair(a, b); return db.friendships.find((f) => f.a === x && f.b === y) || null; };
+  const areFriends = (a, b) => friendship(a, b)?.status === 'accepted';
+  const blockedBetween = (a, b) => db.blocks.some((k) => (k.blocker === a && k.blocked === b) || (k.blocker === b && k.blocked === a));
+  const isMember = (cid, uid) => db.members.some((m) => m.conversation_id === cid && m.user_id === uid);
+  const membersOf = (cid) => db.members.filter((m) => m.conversation_id === cid);
+  const isAdmin = (uid) => !!db.profiles.get(uid)?.is_admin;
+  const canSee = (me, id) => id === me || isAdmin(me) || !!friendship(me, id)
+    || db.members.some((a) => a.user_id === me && isMember(a.conversation_id, id));
+  const requireMember = (uid) => { if (!uid || !db.profiles.has(uid)) throw fail('Sign in first', '28000'); return uid; };
+  const requireAdmin = (uid) => { requireMember(uid); if (!isAdmin(uid)) throw fail('Admins only', '42501'); return uid; };
+  const dmPartner = (key, me) => { const [x, y] = key.split(':'); return x === me ? y : x; };
+
+  function emit(table, type, row) { for (const ch of db.channels) ch._deliver(table, type, row); }
+  function notify(uid, kind) {
+    const ev = { id: db.events.length + 1, user_id: uid, kind, created_at: iso() };
+    db.events.push(ev);
+    emit('events', 'INSERT', ev);
+  }
+
+  function removeMembership(cid, uid) {
+    const before = db.members.length;
+    const row = db.members.find((m) => m.conversation_id === cid && m.user_id === uid);
+    db.members = db.members.filter((m) => !(m.conversation_id === cid && m.user_id === uid));
+    if (db.members.length === before) return false;
+    const left = membersOf(cid);
+    if (!left.length) {
+      db.convos.delete(cid);
+      db.messages = db.messages.filter((m) => m.conversation_id !== cid);
+    } else if (row.role === 'owner' && !left.some((m) => m.role === 'owner')) {
+      left.sort((a, b) => a.joined_at.localeCompare(b.joined_at) || a.user_id.localeCompare(b.user_id))[0].role = 'owner';
+    }
+    return true;
+  }
+
+  function addUser({ id = uuid(), username, password = 'password123', display_name = null, is_admin = null }) {
+    const first = db.profiles.size === 0;
+    db.users.set(id, { id, email: username + DOMAIN, password });
+    db.profiles.set(id, { id, username, display_name, is_admin: is_admin === null ? first : !!is_admin, created_at: iso() });
+    return id;
+  }
+
+  /* ---------- the database functions ---------- */
+  const RPC = {
+    set_display_name(me, { p_name }) { requireMember(me); db.profiles.get(me).display_name = String(p_name ?? '').trim().slice(0, 40) || null; },
+    my_friends(me) {
+      return db.friendships.filter((f) => f.a === me || f.b === me).map((f) => {
+        const o = db.profiles.get(f.a === me ? f.b : f.a);
+        return { user_id: o.id, username: o.username, display_name: o.display_name, status: f.status, incoming: f.requested_by !== me, since: f.responded_at || f.created_at };
+      });
+    },
+    my_blocked(me) {
+      return db.blocks.filter((b) => b.blocker === me).map((b) => { const p = db.profiles.get(b.blocked); return { user_id: p.id, username: p.username, display_name: p.display_name }; });
+    },
+    send_friend_request(me, { p_username }) {
+      requireMember(me);
+      const them = profileByName(String(p_username ?? '').trim().toLowerCase());
+      if (!them) throw fail('No member with that username', 'P0002');
+      if (them.id === me) throw fail('That is you', '22023');
+      if (blockedBetween(me, them.id)) throw fail('You can\'t add this member', '42501');
+      const f = friendship(me, them.id);
+      if (f) {
+        if (f.status === 'accepted') return 'already_friends';
+        if (f.requested_by === them.id) { f.status = 'accepted'; f.responded_at = iso(); notify(them.id, 'friends'); return 'accepted'; }
+        return 'already_requested';
+      }
+      const [a, b] = pair(me, them.id);
+      db.friendships.push({ a, b, requested_by: me, status: 'pending', created_at: iso(), responded_at: null });
+      notify(them.id, 'friends');
+      return 'requested';
+    },
+    respond_friend_request(me, { p_user, p_accept }) {
+      requireMember(me);
+      const f = friendship(me, p_user);
+      if (!f || f.status !== 'pending' || f.requested_by !== p_user) { if (p_accept) throw fail('No request to accept', 'P0002'); return; }
+      if (p_accept) { f.status = 'accepted'; f.responded_at = iso(); } else db.friendships.splice(db.friendships.indexOf(f), 1);
+      notify(p_user, 'friends');
+    },
+    remove_friend(me, { p_user }) {
+      requireMember(me);
+      const f = friendship(me, p_user);
+      if (f) { db.friendships.splice(db.friendships.indexOf(f), 1); notify(p_user, 'friends'); }
+    },
+    block_user(me, { p_user }) {
+      requireMember(me);
+      if (p_user === me) throw fail('That is you', '22023');
+      if (!db.profiles.has(p_user)) throw fail('No such member', 'P0002');
+      if (!db.blocks.some((b) => b.blocker === me && b.blocked === p_user)) db.blocks.push({ blocker: me, blocked: p_user });
+      const f = friendship(me, p_user);
+      if (f) { db.friendships.splice(db.friendships.indexOf(f), 1); notify(p_user, 'friends'); }
+    },
+    unblock_user(me, { p_user }) { requireMember(me); db.blocks = db.blocks.filter((b) => !(b.blocker === me && b.blocked === p_user)); },
+    start_dm(me, { p_user }) {
+      requireMember(me);
+      if (!p_user || p_user === me) throw fail('Pick a friend', '22023');
+      if (!areFriends(me, p_user)) throw fail('You can only message friends', '42501');
+      if (blockedBetween(me, p_user)) throw fail('You can\'t message this member', '42501');
+      const key = pair(me, p_user).join(':');
+      let c = [...db.convos.values()].find((x) => x.dm_key === key);
+      if (!c) {
+        c = { id: uuid(), is_group: false, name: null, dm_key: key, created_by: me, created_at: iso(), last_message_at: null };
+        db.convos.set(c.id, c);
+        db.members.push({ conversation_id: c.id, user_id: p_user, role: 'member', joined_at: iso(), last_read_at: iso() });
+        notify(p_user, 'conversations');
+      }
+      if (!isMember(c.id, me)) db.members.push({ conversation_id: c.id, user_id: me, role: 'member', joined_at: iso(), last_read_at: iso() });
+      return c.id;
+    },
+    create_group(me, { p_name, p_members }) {
+      requireMember(me);
+      const name = String(p_name ?? '').trim();
+      if (!name || name.length > 40) throw fail('Give the group a name (up to 40 characters)', '22023');
+      const people = [...new Set((p_members || []).filter((x) => x && x !== me))];
+      if (!people.length) throw fail('Add at least one friend', '22023');
+      for (const u of people) if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
+      const c = { id: uuid(), is_group: true, name, dm_key: null, created_by: me, created_at: iso(), last_message_at: null };
+      db.convos.set(c.id, c);
+      db.members.push({ conversation_id: c.id, user_id: me, role: 'owner', joined_at: iso(), last_read_at: iso() });
+      for (const u of people) { db.members.push({ conversation_id: c.id, user_id: u, role: 'member', joined_at: iso(), last_read_at: iso() }); notify(u, 'conversations'); }
+      return c.id;
+    },
+    add_group_members(me, { p_conversation, p_members }) {
+      const owner = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me && m.role === 'owner');
+      if (!owner || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      for (const u of p_members || []) {
+        if (!u || u === me || isMember(p_conversation, u)) continue;
+        if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
+        db.members.push({ conversation_id: p_conversation, user_id: u, role: 'member', joined_at: iso(), last_read_at: iso() });
+        notify(u, 'conversations');
+      }
+    },
+    remove_group_member(me, { p_conversation, p_user }) {
+      const owner = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me && m.role === 'owner');
+      if (!owner || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      if (p_user === me) throw fail('Use Leave instead', '22023');
+      if (removeMembership(p_conversation, p_user)) notify(p_user, 'conversations');
+    },
+    rename_group(me, { p_conversation, p_name }) {
+      const owner = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me && m.role === 'owner');
+      if (!owner || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      const name = String(p_name ?? '').trim();
+      if (!name || name.length > 40) throw fail('Give the group a name (up to 40 characters)', '22023');
+      db.convos.get(p_conversation).name = name;
+      for (const m of membersOf(p_conversation)) if (m.user_id !== me) notify(m.user_id, 'conversations');
+    },
+    leave_conversation(me, { p_conversation }) {
+      requireMember(me);
+      const c = db.convos.get(p_conversation);
+      if (removeMembership(p_conversation, me) && c?.is_group) for (const m of membersOf(p_conversation)) notify(m.user_id, 'conversations');
+    },
+    conversation_people(me, { p_conversation }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return membersOf(p_conversation).map((m) => { const p = db.profiles.get(m.user_id); return { user_id: p.id, username: p.username, display_name: p.display_name, role: m.role, joined_at: m.joined_at }; })
+        .sort((a, b) => (b.role === 'owner') - (a.role === 'owner') || a.joined_at.localeCompare(b.joined_at));
+    },
+    my_conversations(me) {
+      return db.members.filter((m) => m.user_id === me).map((mine) => {
+        const c = db.convos.get(mine.conversation_id);
+        const other = c.is_group ? null : db.profiles.get(dmPartner(c.dm_key, me)) || null;
+        const msgs = db.messages.filter((x) => x.conversation_id === c.id);
+        const last = msgs[msgs.length - 1];
+        return {
+          id: c.id, is_group: c.is_group, name: c.name,
+          other_user: other ? other.id : null, other_username: other ? other.username : null, other_display_name: other ? other.display_name : null,
+          member_count: membersOf(c.id).length, last_message_at: c.last_message_at,
+          last_preview: last ? (last.deleted_at ? 'Message deleted' : last.body === null ? `Shared art: ${last.art_title || 'untitled'}` : last.body.slice(0, 120)) : null,
+          last_sender: last ? last.sender_id : null,
+          unread: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at).length,
+          my_role: mine.role, created_at: c.created_at,
+        };
+      }).sort((a, b) => (b.last_message_at || b.created_at).localeCompare(a.last_message_at || a.created_at));
+    },
+    send_message(me, { p_conversation, p_body, p_art_id = null, p_art_title = null, p_art_text = null }) {
+      requireMember(me);
+      const c = db.convos.get(p_conversation);
+      if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      let other = null;
+      if (!c.is_group) {
+        other = dmPartner(c.dm_key, me);
+        if (!db.profiles.has(other) || blockedBetween(me, other) || !areFriends(me, other)) throw fail('You can\'t message this member', '42501');
+      }
+      const body = String(p_body ?? '').trim() || null;
+      const art = p_art_text || null;
+      if (!body && !art) throw fail('Write something first', '22023');
+      if (body && body.length > 2000) throw fail('Messages can be up to 2000 characters', '22001');
+      const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body, art_id: art ? p_art_id : null, art_title: art ? (p_art_title || null) : null, art_text: art, created_at: iso(), deleted_at: null };
+      db.messages.push(row);
+      c.last_message_at = row.created_at;
+      const mine = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me);
+      mine.last_read_at = row.created_at;
+      if (other && !isMember(p_conversation, other)) {
+        db.members.push({ conversation_id: p_conversation, user_id: other, role: 'member', joined_at: iso(), last_read_at: new Date(Date.parse(row.created_at) - 1).toISOString() });
+        notify(other, 'conversations');
+      }
+      emit('messages', 'INSERT', { ...row });
+      return row.id;
+    },
+    get_messages(me, { p_conversation, p_before = null, p_limit = 50 }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return db.messages.filter((m) => m.conversation_id === p_conversation && (p_before === null || m.id < p_before))
+        .sort((a, b) => b.id - a.id).slice(0, Math.max(1, Math.min(p_limit || 50, 100)))
+        .map((m) => { const p = db.profiles.get(m.sender_id); return { ...m, sender_username: p ? p.username : null, sender_display_name: p ? p.display_name : null }; });
+    },
+    delete_message(me, { p_message }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message && x.sender_id === me && !x.deleted_at);
+      if (!m) throw fail('You can only delete your own messages', '42501');
+      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null });
+      emit('messages', 'UPDATE', { ...m });
+    },
+    mark_read(me, { p_conversation }) {
+      requireMember(me);
+      const m = db.members.find((x) => x.conversation_id === p_conversation && x.user_id === me);
+      if (m) m.last_read_at = iso();
+    },
+    report(me, { p_message = null, p_user = null, p_reason = null }) {
+      requireMember(me);
+      if (p_message === null && p_user === null) throw fail('Nothing to report', '22023');
+      const msg = p_message !== null ? db.messages.find((m) => m.id === p_message) : null;
+      if (p_message !== null && (!msg || !isMember(msg.conversation_id, me))) throw fail('You can only report messages in your chats', '42501');
+      db.reports.push({ id: db.reports.length + 1, reporter: me, message_id: p_message, reported_user: p_user || (msg?.sender_id), reason: String(p_reason ?? '').trim() || null, created_at: iso(), resolved_at: null });
+    },
+    admin_create_invite(me, { p_note = null, p_days = 14 }) {
+      requireAdmin(me);
+      const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code;
+      do { code = Array.from({ length: 8 }, () => abc[Math.floor(Math.random() * abc.length)]).join(''); } while (db.invites.has(code));
+      db.invites.set(code, { code, note: p_note || null, created_by: me, created_at: iso(), expires_at: p_days > 0 ? new Date(Date.now() + p_days * 86400000).toISOString() : null, used_by: null, used_at: null, revoked_at: null });
+      return code;
+    },
+    admin_revoke_invite(me, { p_code }) { requireAdmin(me); const i = db.invites.get(String(p_code).toUpperCase()); if (i && !i.used_at && !i.revoked_at) i.revoked_at = iso(); },
+    admin_list_invites(me) {
+      requireAdmin(me);
+      return [...db.invites.values()].reverse().map((i) => ({ code: i.code, note: i.note, created_at: i.created_at, expires_at: i.expires_at, used_at: i.used_at, used_by_username: i.used_by ? db.profiles.get(i.used_by)?.username ?? null : null, revoked_at: i.revoked_at }));
+    },
+    admin_list_members(me) { requireAdmin(me); return [...db.profiles.values()].map((p) => ({ ...p })); },
+    admin_set_admin(me, { p_user, p_on }) {
+      requireAdmin(me);
+      if (!p_on && p_user === me && [...db.profiles.values()].filter((p) => p.is_admin).length <= 1) throw fail('You are the only admin', '22023');
+      const p = db.profiles.get(p_user);
+      if (!p) throw fail('No such member', 'P0002');
+      p.is_admin = !!p_on;
+    },
+    admin_list_reports(me) {
+      requireAdmin(me);
+      return db.reports.slice().reverse().map((r) => {
+        const m = r.message_id !== null ? db.messages.find((x) => x.id === r.message_id) : null;
+        return { id: r.id, created_at: r.created_at, reason: r.reason, reporter_username: db.profiles.get(r.reporter)?.username ?? null, reported_user: r.reported_user, reported_username: db.profiles.get(r.reported_user)?.username ?? null, message_id: r.message_id, message_body: m ? m.body : null, message_art_title: m ? m.art_title : null, message_deleted: !!(m?.deleted_at), resolved_at: r.resolved_at };
+      });
+    },
+    admin_resolve_report(me, { p_report }) { requireAdmin(me); const r = db.reports.find((x) => x.id === p_report); if (r && !r.resolved_at) r.resolved_at = iso(); },
+    admin_delete_message(me, { p_message }) {
+      requireAdmin(me);
+      const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
+      if (m) { Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null }); emit('messages', 'UPDATE', { ...m }); }
+    },
+  };
+
+  function runRpc(uid, name, args) {
+    db.calls.push({ uid, name, args });
+    const injected = db.failNext.get(name);
+    if (injected) { db.failNext.delete(name); throw fail(injected.message, injected.code || 'P0001'); }
+    const fn = RPC[name];
+    if (!fn) throw fail(`Could not find the function public.${name}`, 'PGRST202');
+    if (!uid) throw fail(`permission denied for function ${name}`, '42501');
+    return fn(uid, args || {});
+  }
+
+  /** Act as another member (the test's "other people"). */
+  db.as = (username) => {
+    const p = profileByName(username);
+    if (!p) throw new Error(`no fake user ${username}`);
+    return { id: p.id, rpc: (name, args) => runRpc(p.id, name, args) };
+  };
+  db.addUser = addUser;
+  db.addInvite = (code, extra = {}) => db.invites.set(code, { code, note: null, created_by: null, created_at: iso(), expires_at: null, used_by: null, used_at: null, revoked_at: null, ...extra });
+  db.befriend = (u1, u2) => { const a = db.as(u1); const b = db.as(u2); a.rpc('send_friend_request', { p_username: u2 }); b.rpc('respond_friend_request', { p_user: a.id, p_accept: true }); };
+  db.setLive = (on) => { db.live = !!on; for (const ch of db.channels) ch._status(); };
+  db.idOf = (username) => profileByName(username)?.id ?? null;
+
+  /* ---------- the client (the parts of supabase-js the chat uses) ---------- */
+  function createClient(_url, _key, opts = {}) {
+    const storageKey = opts.auth?.storageKey || 'sb-fake-auth-token';
+    const listeners = new Set();
+    const readSession = () => { try { return JSON.parse(localStorage.getItem(storageKey) || 'null'); } catch { return null; } };
+    const fire = (event, session) => { for (const cb of listeners) { try { cb(event, session); } catch (e) { console.error(e); } } };
+    const currentUid = () => {
+      const s = readSession();
+      if (!s || db.revoked.has(s.access_token) || !db.users.has(s.user.id)) return null;
+      return s.user.id;
+    };
+    const ok = (data) => Promise.resolve({ data, error: null });
+    const bad = (error) => Promise.resolve({ data: null, error: { message: error.message, code: error.code, details: null, hint: null, status: error.status } });
+    const client = {
+      auth: {
+        getSession: () => { const s = readSession(); return ok({ session: s && db.users.has(s.user.id) ? s : null }); },
+        onAuthStateChange: (cb) => { listeners.add(cb); return { data: { subscription: { unsubscribe: () => listeners.delete(cb) } } }; },
+        signInWithPassword: async ({ email, password }) => {
+          db.calls.push({ name: 'auth.signIn', email });
+          const u = [...db.users.values()].find((x) => x.email === email && x.password === password);
+          if (!u) return { data: { user: null, session: null }, error: { message: 'Invalid login credentials', status: 400, code: 'invalid_credentials' } };
+          const session = { access_token: `tok-${uuid()}`, refresh_token: `ref-${uuid()}`, user: { id: u.id, email: u.email } };
+          localStorage.setItem(storageKey, JSON.stringify(session));
+          fire('SIGNED_IN', session);
+          return { data: { user: session.user, session }, error: null };
+        },
+        signOut: async () => { localStorage.removeItem(storageKey); fire('SIGNED_OUT', null); return { error: null }; },
+        updateUser: async ({ password }) => {
+          const uid = currentUid();
+          if (!uid) return { data: null, error: { message: 'Auth session missing!', status: 401 } };
+          if (password.length < 6) return { data: null, error: { message: 'Password should be at least 6 characters.', status: 422, code: 'weak_password' } };
+          db.users.get(uid).password = password;
+          return { data: { user: { id: uid } }, error: null };
+        },
+        refreshSession: async () => (currentUid() ? { data: { session: readSession() }, error: null } : { data: null, error: { message: 'Invalid Refresh Token', status: 400 } }),
+      },
+      rpc: (name, args) => {
+        try { return ok(runRpc(currentUid(), name, args)); } catch (e) { return bad(e); }
+      },
+      from: (table) => {
+        const q = { filters: [] };
+        const chain = {
+          select: () => chain,
+          eq: (col, val) => { q.filters.push([col, val]); return chain; },
+          maybeSingle: () => {
+            const uid = currentUid();
+            if (table !== 'profiles') return bad(fail(`fake: table ${table} not supported`));
+            if (!uid) return bad(fail('permission denied for table profiles', '42501'));
+            const rows = [...db.profiles.values()].filter((p) => canSee(uid, p.id) && q.filters.every(([c, v]) => p[c] === v));
+            return ok(rows[0] ? { ...rows[0] } : null);
+          },
+        };
+        return chain;
+      },
+      channel: (name) => {
+        const handlers = [];
+        let statusCb = null;
+        let subscribed = false;
+        const ch = {
+          name,
+          on: (_kind, filter, cb) => { handlers.push({ filter, cb }); return ch; },
+          subscribe: (cb) => { statusCb = cb; subscribed = true; db.channels.add(ch); ch._status(); return ch; },
+          _status: () => { if (subscribed && statusCb) setTimeout(() => statusCb(db.live ? 'SUBSCRIBED' : 'CHANNEL_ERROR'), 0); },
+          _deliver: (table, type, row) => {
+            const uid = currentUid();
+            if (!subscribed || !db.live || !uid) return;
+            if (table === 'messages' && !isMember(row.conversation_id, uid)) return;   // the read rules
+            if (table === 'events' && row.user_id !== uid) return;
+            for (const h of handlers) {
+              if (h.filter.table !== table || (h.filter.event !== '*' && h.filter.event !== type)) continue;
+              setTimeout(() => h.cb({ eventType: type, new: { ...row }, old: {} }), 0);
+            }
+          },
+          _close: () => { subscribed = false; db.channels.delete(ch); },
+        };
+        return ch;
+      },
+      removeChannel: (ch) => { ch._close(); return Promise.resolve('ok'); },
+    };
+    db.clients.add(client);
+    return client;
+  }
+  window.supabase = { createClient, __fake: true };
+
+  /* ---------- the chat-account Edge Function ---------- */
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (!/\/functions\/v1\/chat-account$/.test(url)) return realFetch(input, init);
+    const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    const body = JSON.parse(init.body || '{}');
+    db.calls.push({ name: `fn.${body.action}`, body: { ...body, password: body.password ? '***' : undefined } });
+    if (db.failNext.has('fn')) { const f = db.failNext.get('fn'); db.failNext.delete('fn'); return reply(f.status || 500, { error: f.message }); }
+    if (body.action === 'signup') {
+      const invite = String(body.invite || '').toUpperCase().replace(/[\s-]/g, '');
+      const username = String(body.username || '').trim().toLowerCase();
+      if (!/^[A-Z0-9]{8}$/.test(invite)) return reply(400, { error: 'Invite codes are 8 letters and numbers', field: 'invite' });
+      if (!/^[a-z0-9_]{3,20}$/.test(username)) return reply(400, { error: 'Usernames are 3–20 characters: lowercase letters, numbers or _', field: 'username' });
+      if (String(body.password || '').length < 8) return reply(400, { error: 'Passwords need at least 8 characters', field: 'password' });
+      const inv = db.invites.get(invite);
+      if (!inv || inv.used_at || inv.revoked_at || (inv.expires_at && Date.parse(inv.expires_at) < Date.now())) return reply(400, { error: 'That invite code is not valid — it may be used, expired or cancelled', field: 'invite' });
+      if (profileByName(username)) return reply(409, { error: 'That username is taken', field: 'username' });
+      const id = addUser({ username, password: body.password, display_name: String(body.displayName || '').trim() || null });
+      Object.assign(inv, { used_by: id, used_at: iso() });
+      return reply(200, { ok: true, username });
+    }
+    const token = String(init.headers?.Authorization || '').replace('Bearer ', '');
+    let session = null;
+    try { session = JSON.parse(localStorage.getItem('sb-rqfmlniwobkvlenrqfjr-auth-token') || 'null'); } catch { /* none */ }
+    if (!session || session.access_token !== token || !db.users.has(session.user.id)) return reply(401, { error: 'Sign in first' });
+    if (!isAdmin(session.user.id)) return reply(403, { error: 'Admins only' });
+    const target = String(body.userId || '');
+    if (target === session.user.id) return reply(400, { error: 'Not on yourself' });
+    if (!db.profiles.has(target)) return reply(404, { error: 'No such member' });
+    if (body.action === 'reset_password') {
+      if (String(body.password || '').length < 8) return reply(400, { error: 'Passwords need at least 8 characters', field: 'password' });
+      db.users.get(target).password = body.password;
+      return reply(200, { ok: true });
+    }
+    if (body.action === 'remove_member') {
+      for (const m of db.members.filter((x) => x.user_id === target)) removeMembership(m.conversation_id, target);
+      db.friendships = db.friendships.filter((f) => f.a !== target && f.b !== target);
+      db.blocks = db.blocks.filter((b) => b.blocker !== target && b.blocked !== target);
+      for (const m of db.messages) if (m.sender_id === target) m.sender_id = null;
+      db.profiles.delete(target);
+      db.users.delete(target);
+      return reply(200, { ok: true });
+    }
+    return reply(400, { error: 'Unknown action' });
+  };
+
+  /* ---------- seed ---------- */
+  for (const u of seed.users || []) addUser(u);
+  for (const code of seed.invites || []) db.addInvite(code);
+  for (const [a, b] of seed.friends || []) db.befriend(a, b);
+})();

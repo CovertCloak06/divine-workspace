@@ -1,0 +1,265 @@
+// Frostline chat — data layer. Talks to the Supabase project (database functions,
+// sign-in, live updates) and to the `chat-account` Edge Function (sign-up with an
+// invite, admin password reset / remove member). No screen code here.
+//
+// The key below is the PUBLISHABLE key: it is meant to be in the browser. It can only
+// do what the database's own rules allow a signed-out visitor to do — which is nothing
+// (every table and function is closed to them). Members act with their own login.
+
+export const SUPABASE_URL = 'https://rqfmlniwobkvlenrqfjr.supabase.co';
+export const SUPABASE_KEY = 'sb_publishable_Ncfyn2GkHxm8nnQZrA6hhA_Zgq2-ktn';
+export const ACCOUNT_FN = `${SUPABASE_URL}/functions/v1/chat-account`;
+export const EMAIL_DOMAIN = 'frostline.invalid';
+export const STORAGE_KEY = 'sb-rqfmlniwobkvlenrqfjr-auth-token';
+const LIB_URL = new URL('../vendor/supabase-js-2.119.2.min.js', import.meta.url).href;
+
+export const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
+export const INVITE_RE = /^[A-Z0-9]{8}$/;
+
+/** True when this device has a saved chat login (checked without loading anything). */
+export function hasSavedSession() {
+  try { return !!localStorage.getItem(STORAGE_KEY); } catch { return false; }
+}
+
+let libPromise = null;
+/** The Supabase browser library, loaded on first use (≈ 220 KB, so never up front). */
+export function loadLibrary() {
+  if (window.supabase && typeof window.supabase.createClient === 'function') return Promise.resolve(window.supabase);
+  if (!libPromise) {
+    libPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = LIB_URL;
+      s.async = true;
+      s.onload = () => (window.supabase?.createClient
+        ? resolve(window.supabase)
+        : reject(new Error('Chat could not load — try again')));
+      s.onerror = () => { libPromise = null; s.remove(); reject(new Error('Chat could not load — check your connection')); };
+      document.head.appendChild(s);
+    });
+  }
+  return libPromise;
+}
+
+export const normUsername = (u) => String(u ?? '').trim().replace(/^@/, '').toLowerCase();
+export const normInvite = (c) => String(c ?? '').toUpperCase().replace(/[\s-]/g, '');
+
+/** Turn any error into one short, plain sentence for the screen. */
+export function friendlyError(err) {
+  if (!err) return 'Something went wrong — try again';
+  const msg = String(err.message ?? err.error_description ?? err.msg ?? err.error ?? err);
+  if (/failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(msg)) {
+    return 'Can’t reach chat — check your connection';
+  }
+  if (/invalid login credentials/i.test(msg)) return 'Wrong username or password';
+  if (/permission denied|jwt|not authenticated|sign in first|refresh token/i.test(msg)) return 'Please sign in again';
+  if (/rate limit|too many requests/i.test(msg)) return 'Too many tries — wait a minute and try again';
+  if (/same_password|should be different/i.test(msg)) return 'That is already your password';
+  if (msg.length > 160 || /^[A-Z0-9]{5}$/.test(msg)) return 'Something went wrong — try again';
+  return msg;
+}
+
+/** True when the error means "your login is no longer valid". */
+export function isAuthError(err) {
+  const msg = String(err?.message ?? err ?? '');
+  return err?.code === '28000' || /permission denied|jwt|not authenticated|sign in first|refresh token/i.test(msg);
+}
+
+export class ChatApi extends EventTarget {
+  /**
+   * @param {{ lib: { createClient: Function }, fetchImpl?: typeof fetch }} opts
+   */
+  constructor({ lib, fetchImpl } = {}) {
+    super();
+    this.fetch = fetchImpl || ((...a) => window.fetch(...a));
+    this.sb = lib.createClient(SUPABASE_URL, SUPABASE_KEY, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: STORAGE_KEY },
+    });
+    this.user = null;        // { id }
+    this.profile = null;     // { id, username, display_name, is_admin }
+    this.live = false;       // live updates connected?
+    this.channel = null;
+    this.sb.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT' || !session) {
+        const was = !!this.user;
+        this.user = null;
+        this.profile = null;
+        this.stopLive();
+        if (was) this.emit('signed-out');
+      } else if (session.user && (!this.user || this.user.id !== session.user.id)) {
+        this.user = { id: session.user.id };
+      }
+    });
+  }
+
+  emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
+
+  /** Restore a saved login (if any). Resolves to the profile, or null when signed out. */
+  async init() {
+    const { data } = await this.sb.auth.getSession();
+    if (!data || !data.session) return null;
+    this.user = { id: data.session.user.id };
+    try {
+      return await this.loadProfile();
+    } catch (e) {
+      if (isAuthError(e)) { await this.signOut(true); return null; }
+      throw e;
+    }
+  }
+
+  async loadProfile() {
+    const { data, error } = await this.sb.from('profiles')
+      .select('id, username, display_name, is_admin')
+      .eq('id', this.user.id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) {                       // the login exists but the member was removed
+      await this.signOut(true);
+      throw new Error('This account was removed from Frostline chat');
+    }
+    this.profile = data;
+    this.emit('profile', data);
+    return data;
+  }
+
+  async signIn(username, password) {
+    const u = normUsername(username);
+    if (!USERNAME_RE.test(u)) throw new Error('Usernames are 3–20 characters: letters, numbers or _');
+    if (!password) throw new Error('Enter your password');
+    const { data, error } = await this.sb.auth.signInWithPassword({ email: `${u}@${EMAIL_DOMAIN}`, password });
+    if (error) throw error;
+    this.user = { id: data.user.id };
+    return this.loadProfile();
+  }
+
+  /** Join with an invite code, then sign straight in. */
+  async signUp({ invite, username, password, displayName }) {
+    const res = await this.fetch(ACCOUNT_FN, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY },
+      body: JSON.stringify({
+        action: 'signup', invite: normInvite(invite), username: normUsername(username),
+        password, displayName: String(displayName ?? '').trim(),
+      }),
+    });
+    let body = null;
+    try { body = await res.json(); } catch { /* not JSON */ }
+    if (!res.ok) {
+      const err = new Error(body?.error || 'The account could not be made — try again');
+      err.field = body?.field;
+      throw err;
+    }
+    return this.signIn(username, password);
+  }
+
+  async signOut(local = false) {
+    this.stopLive();
+    try { await this.sb.auth.signOut(local ? { scope: 'local' } : undefined); } catch { /* already gone */ }
+    this.user = null;
+    this.profile = null;
+  }
+
+  async changePassword(password) {
+    const { error } = await this.sb.auth.updateUser({ password });
+    if (error) throw error;
+  }
+
+  async rpc(name, args) {
+    const { data, error } = await this.sb.rpc(name, args);
+    if (error) {
+      if (isAuthError(error) && this.user) this.emit('auth-problem', error);
+      throw error;
+    }
+    return data;
+  }
+
+  // ---- reads ----
+  conversations() { return this.rpc('my_conversations').then((r) => r || []); }
+  friends() { return this.rpc('my_friends').then((r) => r || []); }
+  blocked() { return this.rpc('my_blocked').then((r) => r || []); }
+  people(conversationId) { return this.rpc('conversation_people', { p_conversation: conversationId }).then((r) => r || []); }
+  messages(conversationId, { before = null, limit = 50 } = {}) {
+    return this.rpc('get_messages', { p_conversation: conversationId, p_before: before, p_limit: limit }).then((r) => r || []);
+  }
+
+  // ---- friends ----
+  addFriend(username) { return this.rpc('send_friend_request', { p_username: normUsername(username) }); }
+  respond(userId, accept) { return this.rpc('respond_friend_request', { p_user: userId, p_accept: !!accept }); }
+  removeFriend(userId) { return this.rpc('remove_friend', { p_user: userId }); }
+  block(userId) { return this.rpc('block_user', { p_user: userId }); }
+  unblock(userId) { return this.rpc('unblock_user', { p_user: userId }); }
+
+  // ---- chats ----
+  startDm(userId) { return this.rpc('start_dm', { p_user: userId }); }
+  createGroup(name, memberIds) { return this.rpc('create_group', { p_name: name, p_members: memberIds }); }
+  addMembers(conversationId, ids) { return this.rpc('add_group_members', { p_conversation: conversationId, p_members: ids }); }
+  removeMember(conversationId, userId) { return this.rpc('remove_group_member', { p_conversation: conversationId, p_user: userId }); }
+  renameGroup(conversationId, name) { return this.rpc('rename_group', { p_conversation: conversationId, p_name: name }); }
+  leave(conversationId) { return this.rpc('leave_conversation', { p_conversation: conversationId }); }
+  send(conversationId, body, art = null) {
+    return this.rpc('send_message', {
+      p_conversation: conversationId,
+      p_body: body || null,
+      p_art_id: art ? art.id ?? null : null,
+      p_art_title: art ? art.title ?? null : null,
+      p_art_text: art ? art.art : null,
+    });
+  }
+  deleteMessage(id) { return this.rpc('delete_message', { p_message: id }); }
+  markRead(conversationId) { return this.rpc('mark_read', { p_conversation: conversationId }); }
+  report({ messageId = null, userId = null, reason = null }) {
+    return this.rpc('report', { p_message: messageId, p_user: userId, p_reason: reason });
+  }
+  setDisplayName(name) { return this.rpc('set_display_name', { p_name: name }); }
+
+  // ---- admin ----
+  createInvite(note, days) { return this.rpc('admin_create_invite', { p_note: note || null, p_days: days }); }
+  revokeInvite(code) { return this.rpc('admin_revoke_invite', { p_code: code }); }
+  invites() { return this.rpc('admin_list_invites').then((r) => r || []); }
+  members() { return this.rpc('admin_list_members').then((r) => r || []); }
+  setAdmin(userId, on) { return this.rpc('admin_set_admin', { p_user: userId, p_on: !!on }); }
+  reports() { return this.rpc('admin_list_reports').then((r) => r || []); }
+  resolveReport(id) { return this.rpc('admin_resolve_report', { p_report: id }); }
+  adminDeleteMessage(id) { return this.rpc('admin_delete_message', { p_message: id }); }
+
+  /** Admin actions that need the server key: reset_password / remove_member. */
+  async adminAccount(action, body) {
+    const { data } = await this.sb.auth.getSession();
+    const token = data?.session?.access_token;
+    if (!token) throw new Error('Please sign in again');
+    const res = await this.fetch(ACCOUNT_FN, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY, Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action, ...body }),
+    });
+    let out = null;
+    try { out = await res.json(); } catch { /* not JSON */ }
+    if (!res.ok) throw new Error(out?.error || 'That did not work — try again');
+    return out;
+  }
+
+  // ---- live updates ----
+  /** Subscribe to new/changed messages and "refresh your lists" events. The database's
+   *  read rules decide what arrives, so a member only ever hears about their own chats. */
+  startLive() {
+    if (this.channel || !this.user) return;
+    const uid = this.user.id;
+    const ch = this.sb.channel(`frostline-chat-${uid}`);
+    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (p) => this.emit('message', p.new))
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'messages' }, (p) => this.emit('message-update', p.new))
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'events', filter: `user_id=eq.${uid}` },
+        (p) => this.emit('event', p.new))
+      .subscribe((status) => {
+        const live = status === 'SUBSCRIBED';
+        if (live !== this.live) { this.live = live; this.emit('live', live); }
+      });
+    this.channel = ch;
+  }
+
+  stopLive() {
+    if (this.channel) {
+      try { this.sb.removeChannel(this.channel); } catch { /* already closed */ }
+      this.channel = null;
+    }
+    if (this.live) { this.live = false; this.emit('live', false); }
+  }
+}

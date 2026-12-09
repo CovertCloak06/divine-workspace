@@ -94,6 +94,10 @@ apps/text-art-library/
 ├── tweaks-panel.jsx      # Tweaks panel React shell + form controls
 ├── README.md
 │
+├── chat/                 # Frostline chat (browser side) — see "Chat" below
+├── vendor/               # pinned third-party files (Supabase browser library)
+├── supabase/             # chat backend: migrations/ (database) + functions/ (Edge Function)
+│
 ├── netlify.toml          # Netlify build config
 ├── package.json          # @netlify/blobs dependency
 ├── netlify/functions/    # Netlify Functions backend
@@ -150,12 +154,59 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
+## Chat (wos123)
+
+Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
+gallery piece to a friend ("💬 Send to a friend" in the picture view). The chat bubble at the top
+right of the header opens it; it shows a red count for unread messages and friend requests.
+
+- **Backend:** a free Supabase project, `frostline-chat` (ref `rqfmlniwobkvlenrqfjr`). Postgres holds
+  the data, Supabase Auth the logins, Realtime pushes new messages live.
+- **Accounts:** username + password only. A username signs in as `<username>@frostline.invalid`
+  behind the scenes (no email is ever sent). Joining needs a one-time **invite code** from an admin.
+  The **first account ever created is the admin**; admins can make other members admins.
+- **Database** (`supabase/migrations/20261209000000_chat.sql`): every table has Row Level Security;
+  browsers can only *read* through those rules and change things only through database functions that
+  check everything themselves (friends only, members only, owners manage groups, admins only, rate
+  limits). A trigger on `auth.users` refuses any new account without a valid unused invite, however
+  it was created.
+- **Edge Function** `chat-account` (`supabase/functions/chat-account/`): sign-up with an invite, and the
+  admin actions that need the server key (reset a member's password — they get signed out —
+  and remove a member). Deployed with JWT verification off; it checks callers itself.
+- **Browser code** (`chat/`): `boot.js` (loads with the page: the button, the lazy loader),
+  `chat-api.js` (data layer; holds the project URL and the *publishable* key, which is meant to be
+  public), `chat-ui.js` (panel, navigation, sign-in/join, chats list, live updates + polling fallback,
+  unread badge, phone Back button), `chat-convo.js` (a conversation, chat info, adding people),
+  `chat-people.js` (friends, new chat/group, settings, admin, sending art), `chat-dom.js`, `chat.css`.
+  The Supabase library (`vendor/supabase-js-2.119.2.min.js`, see `vendor/README.md`) and the chat
+  screens download only when someone opens chat — or quietly for a member already signed in on that
+  device, for the badge. Everything a member typed is put on the page as text, never as HTML.
+- **Live updates:** messages arrive instantly over a WebSocket where the network allows it; if that
+  can't connect, the chat checks every 4 seconds in an open conversation (every 12 s on the lists,
+  every 60 s in the background) — still works, just a little slower.
+- **Admin screen** (chat ⚙ Settings → Open admin): make invite codes (with an optional note and an
+  expiry; "Copy invite message" gives a ready-to-send text), cancel unused ones, reset a member's
+  password, make/remove admins, remove a member, and handle reports (delete the message / mark done).
+  Admins cannot read other people's chats — only messages someone reported.
+- **Free plan notes:** 500 MB database, 2 million live-update messages and 200 simultaneous live
+  connections a month — far beyond a family-and-friends chat. Supabase *pauses* a free project after
+  about a week with very little use (it emails the owner a week before); a paused project is resumed
+  from the Supabase dashboard (Resume project) within 90 days with everything intact.
+
 ## Tests (site)
 
 Browser tests run the real function files against an in-memory Blobs stand-in (no network, no real data):
 
 ```bash
 node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
+```
+
+`tests/gallery/chat.test.mjs` drives the chat against a fake Supabase that lives in the test browser
+(`tests/gallery/_helpers/fake-supabase.js`). The chat's server side has its own tests:
+
+```bash
+node --test tests/chat-functions/*.test.mjs                               # the chat-account Edge Function
+PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres tests/chat-db/run.sh         # the database rules (any Postgres 15+, superuser)
 ```
 
 They need Playwright (preinstalled in the cloud sandbox; the browser tests skip themselves without it).

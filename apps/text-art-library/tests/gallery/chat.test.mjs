@@ -1,0 +1,477 @@
+// Frostline chat in the real app, against a fake Supabase that lives in the test browser
+// (tests/gallery/_helpers/fake-supabase.js — same rules as the real database functions).
+// The real project's database rules are tested in tests/chat-db, its Edge Function in
+// tests/chat-functions. Nothing here touches the internet.
+//   node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
+
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { siteSuite, test, APP_ROOT } from './harness.mjs';
+
+const FAKE = path.join(APP_ROOT, 'tests/gallery/_helpers/fake-supabase.js');
+const STORE = 'sb-rqfmlniwobkvlenrqfjr-auth-token';
+const ID = {
+  alice: '00000000-0000-4000-8000-00000000000a',
+  bob: '00000000-0000-4000-8000-00000000000b',
+  carol: '00000000-0000-4000-8000-00000000000c',
+  dave: '00000000-0000-4000-8000-00000000000d',
+};
+const USERS = [
+  { id: ID.alice, username: 'alice', password: 'alicepass1', display_name: 'Alice', is_admin: true },
+  { id: ID.bob, username: 'bob', password: 'bobpass12', display_name: 'Bob W' },
+  { id: ID.carol, username: 'carol', password: 'carolpass1', display_name: null },
+  { id: ID.dave, username: 'dave', password: 'davepass12', display_name: 'Dave' },
+];
+const PASS = Object.fromEntries(USERS.map((u) => [u.username, u.password]));
+
+/** The app with the fake Supabase. signedInAs: plant a saved chat login for that member. */
+function chatApp(env, { seed = {}, signedInAs = null, ...opts } = {}) {
+  const s = { users: USERS, invites: ['JOINME23'], friends: [['alice', 'bob'], ['alice', 'carol']], ...seed };
+  const storage = signedInAs
+    ? { [STORE]: { access_token: 'tok-seed', refresh_token: 'ref-seed', user: { id: ID[signedInAs], email: `${signedInAs}@frostline.invalid` } } }
+    : null;
+  return env.app({
+    unlocked: false, width: 390, height: 844, ...opts, storage,
+    init: [{ fn: (x) => { window.__FAKE_CHAT_SEED__ = x; }, arg: s }, { path: FAKE }],
+  });
+}
+
+async function openChat(page) {
+  await page.click('#btn-chat');
+  await page.waitForSelector('#chat-overlay.open');
+}
+async function signIn(page, user = 'alice', pass = PASS[user]) {
+  await openChat(page);
+  await page.waitForSelector('.chat-auth');
+  await page.fill('.chat-form input[name=username]', user);
+  await page.fill('.chat-form input[name=password]', pass);
+  await page.click('.chat-form button[type=submit]');
+  await page.waitForSelector('.chat-panel[data-screen=home]');
+}
+const screen = (page) => page.getAttribute('.chat-panel', 'data-screen');
+const title = (page) => page.textContent('.chat-title');
+const inPanel = (page, text) => page.click(`.chat-panel button:has-text("${text}")`);
+const toast = (page, re) => page.waitForFunction((src) => new RegExp(src).test(document.querySelector('.chat-toast.show')?.textContent || ''), re.source);
+const headerBadge = (page) => page.$eval('#btn-chat .chat-badge', (b) => (b.hidden ? null : b.textContent));
+/** Run something in the fake backend (e.g. as another member). */
+const backend = (page, fn, arg) => page.evaluate(fn, arg);
+const bobWrites = (page, text) => backend(page, (t) => {
+  const f = window.__fakeChat;
+  const bob = f.as('bob');
+  const cid = bob.rpc('start_dm', { p_user: f.idOf('alice') });
+  bob.rpc('send_message', { p_conversation: cid, p_body: t });
+  return cid;
+}, text);
+
+siteSuite('chat', (env) => {
+  test('the chat button sits in the header; nothing heavy loads until someone opens chat', async () => {
+    const { page, errors } = await chatApp(env);
+    const where = await page.$eval('#btn-chat', (b) => ({ inHeader: !!b.closest('.header'), label: b.getAttribute('aria-label'), badgeHidden: b.querySelector('.chat-badge').hidden }));
+    assert.deepEqual(where, { inHeader: true, label: 'Open chat', badgeHidden: true });
+    const box = await page.locator('#btn-chat').boundingBox();
+    assert.ok(box.x > 390 / 2 && box.y < 80, 'top-right of the header');
+    const loaded = () => env.server.hits.filter((h) => /chat-ui|chat-convo|chat-people|vendor\/supabase/.test(h));
+    assert.deepEqual(loaded(), [], 'the chat screens and the Supabase library are not downloaded with the gallery');
+    await openChat(page);
+    await page.waitForSelector('.chat-auth');
+    assert.ok(loaded().some((h) => h.includes('chat-ui.js')), 'the chat screens load on first open');
+    assert.equal(await title(page), 'Frostline Chat');
+    assert.deepEqual(errors, []);
+  });
+
+  test('sign in with username + password (a wrong password is explained, not a crash)', async () => {
+    const { page, errors } = await chatApp(env);
+    await openChat(page);
+    await page.fill('.chat-form input[name=username]', 'alice');
+    await page.fill('.chat-form input[name=password]', 'nope-nope');
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForFunction(() => /Wrong username or password/.test(document.querySelector('.chat-form .chat-error')?.textContent));
+    await page.fill('.chat-form input[name=username]', ' @Alice ');
+    await page.fill('.chat-form input[name=password]', PASS.alice);
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForSelector('.chat-panel[data-screen=home]');
+    assert.equal(await title(page), 'Chats');
+    const signIns = await backend(page, () => window.__fakeChat.calls.filter((c) => c.name === 'auth.signIn').map((c) => c.email));
+    assert.deepEqual(signIns, ['alice@frostline.invalid', 'alice@frostline.invalid'], 'the username becomes the hidden placeholder address');
+    assert.deepEqual(errors, []);
+  });
+
+  test('joining with an invite code: checks first, explains a bad code, then signs straight in', async () => {
+    const { page, errors } = await chatApp(env, { seed: { invites: ['JOINME23', 'USEDUP99'] } });
+    await backend(page, () => { window.__fakeChat.invites.get('USEDUP99').used_at = new Date().toISOString(); });
+    await openChat(page);
+    await page.click('.chat-seg-btn >> text=I have an invite');
+    const fnCalls = () => backend(page, () => window.__fakeChat.calls.filter((c) => c.name === 'fn.signup').length);
+    await page.fill('.chat-form input[name=invite]', 'abc');
+    await page.fill('.chat-form input[name=username]', 'erin');
+    await page.fill('.chat-form input[name=new-password]', 'erinpass1');
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForFunction(() => /8 letters and numbers/.test(document.querySelector('.chat-form .chat-error').textContent));
+    assert.equal(await fnCalls(), 0, 'a malformed code never leaves the phone');
+    assert.equal(await page.$eval('.chat-form input[name=invite]', (i) => i.classList.contains('invalid')), true);
+    await page.fill('.chat-form input[name=invite]', 'used-up99');
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForFunction(() => /not valid/.test(document.querySelector('.chat-form .chat-error').textContent));
+    await page.fill('.chat-form input[name=invite]', 'join-me23');
+    await page.fill('.chat-form input[name=username]', 'Bob');
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForFunction(() => /taken/.test(document.querySelector('.chat-form .chat-error').textContent));
+    assert.equal(await page.$eval('.chat-form input[name=username]', (i) => i.classList.contains('invalid')), true);
+    await page.fill('.chat-form input[name=username]', 'erin');
+    await page.fill('.chat-form input[name=display]', 'Erin K');
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForSelector('.chat-panel[data-screen=home]');
+    await toast(page, /Welcome/);
+    const made = await backend(page, () => {
+      const f = window.__fakeChat;
+      const p = f.profiles.get(f.idOf('erin'));
+      return { name: p.display_name, admin: p.is_admin, invite: !!f.invites.get('JOINME23').used_at };
+    });
+    assert.deepEqual(made, { name: 'Erin K', admin: false, invite: true });
+    assert.deepEqual(errors, []);
+  });
+
+  test('friends: add by username; an incoming request shows on the header badge; accept it', async () => {
+    const { page, errors } = await chatApp(env, { seed: { friends: [] } });
+    await signIn(page);
+    await page.click('.chat-friends-btn');
+    await page.fill('.chat-addfriend input', '@BOB');
+    await page.click('.chat-addfriend button');
+    await toast(page, /request sent to @bob/);
+    await page.waitForSelector('.chat-section-title >> text=Waiting for them to accept');
+    await page.fill('.chat-addfriend input', 'nobody');
+    await page.click('.chat-addfriend button');
+    await page.waitForFunction(() => /No member with that username/.test(document.querySelector('.chat-page > .chat-section .chat-error').textContent));
+    await page.click('.chat-close');
+    await backend(page, () => window.__fakeChat.as('carol').rpc('send_friend_request', { p_username: 'alice' }));
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1' && !document.querySelector('#btn-chat .chat-badge').hidden);
+    assert.match(await page.getAttribute('#btn-chat', 'aria-label'), /1 new/);
+    await openChat(page);
+    assert.equal(await screen(page), 'friends', 'chat reopens where you left it');
+    await page.click('.chat-back');
+    await page.waitForSelector('.chat-friends-btn .chat-dot:not([hidden])');
+    await page.click('.chat-friends-btn');
+    await page.click('.chat-person:has-text("carol") button:text-is("Accept")');
+    await toast(page, /now friends/);
+    await page.waitForSelector('.chat-section-title >> text=Friends');
+    assert.equal(await headerBadge(page), null, 'nothing waiting any more');
+    const status = await backend(page, () => window.__fakeChat.friendships.map((f) => f.status).sort());
+    assert.deepEqual(status, ['accepted', 'pending']);
+    assert.deepEqual(errors, []);
+  });
+
+  test('one-to-one chat: start it, send, and get the reply live; unread shows while away', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await page.click('.chat-friends-btn');
+    await page.click('.chat-person:has-text("Bob W") >> text=Message');
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    assert.equal(await title(page), 'Bob W');
+    await page.fill('.cm-input', 'hi bob 👋');
+    await page.press('.cm-input', 'Enter');
+    assert.equal(await page.inputValue('.cm-input'), 'hi bob 👋\n', 'on a phone, Enter starts a new line');
+    await page.fill('.cm-input', 'hi bob 👋');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.mine >> text=hi bob 👋');
+    assert.equal(await page.inputValue('.cm-input'), '', 'the box empties after sending');
+    const stored = await backend(page, () => window.__fakeChat.messages.map((m) => m.body));
+    assert.deepEqual(stored, ['hi bob 👋']);
+    await bobWrites(page, 'hey alice!');
+    await page.waitForSelector('.cm-msg.theirs >> text=hey alice!');
+    // away from the chat: a new message counts as unread on the list and on the header
+    await page.click('.chat-back');
+    assert.equal(await screen(page), 'friends', 'Back returns to where the chat was started from');
+    await page.click('.chat-back');
+    await page.click('.chat-close');
+    await bobWrites(page, 'you there?');
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1');
+    await openChat(page);
+    await page.waitForSelector('.chat-row.has-unread .chat-unread >> text=1');
+    assert.match(await page.textContent('.chat-row .chat-row-preview'), /you there\?/);
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg.theirs >> text=you there?');
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 4000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('when live updates cannot connect, new messages still arrive (checked every few seconds)', async () => {
+    const { page, errors } = await chatApp(env, { seed: { live: false } });
+    await signIn(page);
+    const cid = await backend(page, () => window.__fakeChat.as('alice').rpc('start_dm', { p_user: window.__fakeChat.idOf('bob') }));
+    await backend(page, () => window.__fakeChat.as('bob').rpc('send_message', { p_conversation: [...window.__fakeChat.convos.keys()][0], p_body: 'first' }));
+    await page.evaluate(() => {});
+    await page.click('.chat-friends-btn');
+    await page.click('.chat-back');
+    await page.waitForSelector(`.chat-row[data-id="${cid}"]`, { timeout: 15000 });
+    await page.click(`.chat-row[data-id="${cid}"]`);
+    await page.waitForSelector('.cm-msg >> text=first');
+    await backend(page, (c) => window.__fakeChat.as('bob').rpc('send_message', { p_conversation: c, p_body: 'polled in' }), cid);
+    await page.waitForSelector('.cm-msg >> text=polled in', { timeout: 8000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('messages are text only: markup someone types is shown, never run', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await bobWrites(page, '<img src=x onerror="window.__pwned=1"><b>bold?</b>');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg.theirs');
+    const r = await page.evaluate(() => ({ img: document.querySelectorAll('.cm-list img, .cm-list b').length, text: document.querySelector('.cm-msg.theirs .cm-text').textContent, pwned: !!window.__pwned }));
+    assert.deepEqual(r, { img: 0, text: '<img src=x onerror="window.__pwned=1"><b>bold?</b>', pwned: false });
+    assert.deepEqual(errors, []);
+  });
+
+  test('your own message can be deleted; someone else\'s can be reported', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await bobWrites(page, 'rude words');
+    await page.click('.chat-row');
+    await page.fill('.cm-input', 'oops typo');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.mine >> text=oops typo');
+    await page.click('.cm-msg.mine .cm-bubble');
+    await page.click('.cm-actions >> text=Delete');
+    await page.click('.chat-dialog-buttons button:text-is("Delete")');
+    await page.waitForSelector('.cm-msg.mine .cm-deleted >> text=Message deleted');
+    await page.click('.cm-msg.theirs .cm-bubble');
+    assert.equal(await page.locator('.cm-actions >> text=Delete').count(), 0, 'no delete on other people\'s messages');
+    await page.click('.cm-actions >> text=Report');
+    await page.fill('.chat-dialog input', 'not nice');
+    await page.click('.chat-dialog-buttons button:text-is("Report")');
+    await toast(page, /Reported/);
+    const r = await backend(page, () => ({ deleted: window.__fakeChat.messages.filter((m) => m.deleted_at).length, reports: window.__fakeChat.reports.map((x) => x.reason) }));
+    assert.deepEqual(r, { deleted: 1, reports: ['not nice'] });
+    assert.deepEqual(errors, []);
+  });
+
+  test('groups: make one from friends, rename it, see who is in it, leave it', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await page.click('.chat-new-btn');
+    await inPanel(page, 'New group');
+    await inPanel(page, 'Create group');
+    await page.waitForFunction(() => /name/.test(document.querySelector('.chat-page .chat-error').textContent));
+    await page.fill('.chat-page .chat-input', 'Family');
+    await inPanel(page, 'Create group');
+    await page.waitForFunction(() => /at least one/.test(document.querySelector('.chat-page .chat-error').textContent));
+    await page.check('.chat-pick:has-text("Bob W") input');
+    await page.check('.chat-pick:has-text("carol") input');
+    await inPanel(page, 'Create group');
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    assert.equal(await title(page), 'Family');
+    await backend(page, () => { const f = window.__fakeChat; const g = [...f.convos.values()].find((c) => c.is_group); f.as('carol').rpc('send_message', { p_conversation: g.id, p_body: 'hi fam' }); });
+    await page.waitForSelector('.cm-msg.theirs >> text=hi fam');
+    assert.equal(await page.textContent('.cm-msg.theirs .cm-sender'), 'carol', 'group messages say who wrote them');
+    await page.click('.cm-info-btn');
+    await page.waitForSelector('.chat-panel[data-screen=convo-info]');
+    assert.equal(await page.locator('.chat-people .chat-person').count(), 3);
+    await inPanel(page, 'Rename group');
+    await page.fill('.chat-dialog input', 'The Fam');
+    await page.click('.chat-dialog-buttons button:text-is("Rename")');
+    await page.waitForSelector('.chat-info-name >> text=The Fam');
+    await inPanel(page, 'Leave group');
+    await page.click('.chat-dialog-buttons button:text-is("Leave")');
+    await page.waitForSelector('.chat-panel[data-screen=home]');
+    await toast(page, /left the group/);
+    assert.equal(await page.locator('.chat-row').count(), 0);
+    const owner = await backend(page, () => { const f = window.__fakeChat; return f.members.filter((m) => m.role === 'owner').map((m) => f.profiles.get(m.user_id).username); });
+    assert.deepEqual(owner, ['bob'], 'the group passed to the next member');
+    assert.deepEqual(errors, []);
+  });
+
+  test('blocking from a chat stops the conversation and says why', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await bobWrites(page, 'hello');
+    await page.click('.chat-row');
+    await page.click('.cm-info-btn');
+    await page.click('.chat-page button:text-is("Block")');
+    await page.click('.chat-dialog-buttons button:text-is("Block")');
+    await toast(page, /blocked/);
+    await page.click('.chat-back');
+    await page.waitForSelector('.cm-notice:not([hidden])');
+    assert.match(await page.textContent('.cm-notice'), /You blocked Bob W/);
+    assert.equal(await page.isVisible('.cm-composer'), false);
+    assert.match(await page.textContent('.cm-msg.theirs'), /Message from someone you blocked/);
+    assert.deepEqual(errors, []);
+  });
+
+  test('send art from the picture view: sign in first if needed, pick a friend, it arrives as art', async () => {
+    const { page, errors } = await chatApp(env, { clipboard: true });
+    await page.click('.card[data-id="cat-1"] .card-title');
+    await page.waitForSelector('#lightbox.open');
+    await page.click('#lb-send');
+    await page.waitForSelector('.chat-auth');
+    assert.match(await page.textContent('.chat-auth'), /Sign in to send “Sleepy cat”/);
+    await page.fill('.chat-form input[name=username]', 'alice');
+    await page.fill('.chat-form input[name=password]', PASS.alice);
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForSelector('.chat-panel[data-screen=share]');
+    assert.match(await page.textContent('.chat-share-title'), /Sleepy cat/);
+    await page.click('.chat-pick:has-text("Bob W")');
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    await toast(page, /Sent/);
+    await page.waitForSelector('.cm-msg.mine .cm-art-title >> text=Sleepy cat');
+    const sent = await backend(page, () => window.__fakeChat.messages.map((m) => ({ body: m.body, id: m.art_id, title: m.art_title, art: m.art_text })));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body, null);
+    assert.equal(sent[0].id, 'cat-1');
+    assert.equal(sent[0].title, 'Sleepy cat');
+    assert.equal(sent[0].art, ' /\\_/\\\n( -.- )\n > ~ <'.replace(/ /g, ' '), 'the exact art text, game-safe spaces included');
+    // Copy art from the chat copies it the gallery way (game-safe spaces)
+    await page.click('.cm-art-copy');
+    await page.waitForFunction(() => /Copied/.test(document.querySelector('.cm-art-copy').textContent));
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), sent[0].art);
+    // and "Open in gallery" closes chat and shows the piece
+    await page.click('.cm-art-actions >> text=Open in gallery');
+    await page.waitForSelector('#chat-overlay', { state: 'hidden' });
+    await page.waitForSelector('#lightbox.open');
+    assert.equal(await page.textContent('#lb-title'), 'Sleepy cat');
+    assert.deepEqual(errors, []);
+  });
+
+  test('Esc and the phone Back button step back through chat without leaving the site', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await page.click('.chat-close');
+    await page.click('.card[data-id="cat-1"] .card-title');
+    await page.waitForSelector('#lightbox.open');
+    await page.click('#lb-send');
+    await page.waitForSelector('.chat-panel[data-screen=share]');
+    await page.keyboard.press('Escape');
+    assert.equal(await screen(page), 'home', 'Esc: one screen back');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#chat-overlay', { state: 'hidden' });
+    assert.equal(await page.locator('#lightbox.open').count(), 1, 'the picture view underneath stayed open');
+    const url = page.url();
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#lightbox', { state: 'hidden' });
+    await openChat(page);
+    await page.click('.chat-settings-btn');
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector('.chat-panel').dataset.screen === 'home');
+    assert.equal(await page.isVisible('#chat-overlay'), true, 'Back: one screen back, chat still open');
+    await page.goBack();
+    await page.waitForSelector('#chat-overlay', { state: 'hidden' });
+    assert.equal(page.url(), url, 'still on the gallery');
+    assert.ok(await page.locator('.grid .card').count() > 0);
+    assert.deepEqual(errors, []);
+  });
+
+  test('a member already signed in on this device gets the unread badge without opening chat', async () => {
+    const { page, errors } = await chatApp(env, { signedInAs: 'alice' });
+    await page.waitForFunction(() => window.__fakeChat.channels.size > 0, null, { timeout: 10000 });
+    await bobWrites(page, 'ping');
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1' && !document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 10000 });
+    await openChat(page);
+    await page.waitForSelector('.chat-panel[data-screen=home] .chat-row');
+    assert.deepEqual(errors, []);
+  });
+
+  test('a login that stops working (e.g. password reset by an admin) lands on sign-in, with a note', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await backend(page, () => {
+      const s = JSON.parse(localStorage.getItem('sb-rqfmlniwobkvlenrqfjr-auth-token'));
+      window.__fakeChat.revoked.add(s.access_token);
+    });
+    await page.click('.chat-friends-btn');
+    await page.waitForSelector('.chat-auth', { timeout: 8000 });
+    assert.match(await page.textContent('.chat-auth'), /signed out/i);
+    assert.deepEqual(errors, []);
+  });
+
+  test('settings: change your name and password; sign out', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page, 'bob');
+    await page.click('.chat-settings-btn');
+    assert.equal(await page.locator('.chat-panel button:has-text("Open admin")').count(), 0, 'no admin section for members');
+    await page.fill('.chat-page input[autocomplete=nickname]', 'Bobby');
+    await inPanel(page, 'Save name');
+    await toast(page, /Name saved/);
+    const pws = page.locator('.chat-page input[type=password]');
+    await pws.nth(0).fill('newpass99');
+    await pws.nth(1).fill('different');
+    await inPanel(page, 'Change password');
+    await page.waitForFunction(() => /match/.test([...document.querySelectorAll('.chat-page .chat-error')].map((e) => e.textContent).join(' ')));
+    await pws.nth(1).fill('newpass99');
+    await inPanel(page, 'Change password');
+    await toast(page, /Password changed/);
+    const r = await backend(page, () => { const f = window.__fakeChat; return { name: f.profiles.get(f.idOf('bob')).display_name, pw: f.users.get(f.idOf('bob')).password }; });
+    assert.deepEqual(r, { name: 'Bobby', pw: 'newpass99' });
+    await inPanel(page, 'Sign out of chat');
+    await page.click('.chat-dialog-buttons button:text-is("Sign out")');
+    await page.waitForSelector('.chat-auth');
+    assert.equal(await page.evaluate((k) => localStorage.getItem(k), STORE), null, 'the login is gone from this device');
+    assert.deepEqual(errors, []);
+  });
+
+  test('admin: invite codes, password reset and removing a member', async () => {
+    const { page, errors } = await chatApp(env, { clipboard: true });
+    await signIn(page);
+    await page.click('.chat-settings-btn');
+    await inPanel(page, 'Open admin');
+    await page.waitForSelector('.chat-panel[data-screen=admin]');
+    await page.fill('.chat-admin-pane input', 'for my sister');
+    await inPanel(page, 'Make an invite code');
+    await page.waitForSelector('.chat-invite-code');
+    const code = (await page.textContent('.chat-invite-code')).replace('-', '');
+    assert.match(code, /^[A-HJ-NP-Z2-9]{8}$/);
+    await inPanel(page, 'Copy invite message');
+    const msg = await page.evaluate(() => navigator.clipboard.readText());
+    assert.match(msg, /frostline-art\.netlify\.app/);
+    assert.ok(msg.includes(`${code.slice(0, 4)}-${code.slice(4)}`), 'the message carries the code');
+    assert.match(await page.textContent('.chat-admin-pane'), /for my sister/);
+    await page.click('.chat-seg-btn >> text=Members');
+    await page.waitForSelector('.chat-person:has-text("@dave")');
+    await page.click('.chat-person:has-text("@bob") button:text-is("Password")');
+    await page.fill('.chat-dialog input', 'short');
+    await page.click('.chat-dialog-buttons button:text-is("Set password")');
+    await page.waitForFunction(() => /8 characters/.test(document.querySelector('.chat-dialog .chat-error').textContent));
+    await page.fill('.chat-dialog input', 'temp-pass-123');
+    await page.click('.chat-dialog-buttons button:text-is("Set password")');
+    await toast(page, /tell @bob/);
+    await page.click('.chat-person:has-text("@dave") button:text-is("Remove")');
+    await page.click('.chat-dialog-buttons button:text-is("Remove member")');
+    await toast(page, /@dave was removed/);
+    await page.waitForFunction(() => !/@dave/.test(document.querySelector('.chat-admin-pane').textContent));
+    const r = await backend(page, () => { const f = window.__fakeChat; return { bobPw: f.users.get(f.idOf('bob')).password, dave: f.idOf('dave') }; });
+    assert.deepEqual(r, { bobPw: 'temp-pass-123', dave: null });
+    assert.equal(await page.locator('.chat-person:has-text("@alice") button:text-is("Remove")').count(), 0, 'an admin cannot remove themselves');
+    assert.equal(await page.locator('.chat-person:has-text("@alice") button:text-is("Remove admin")').count(), 0, 'the only admin cannot step down');
+    assert.deepEqual(errors, []);
+  });
+
+  test('the chat fits a small phone (320px) and a desktop without sideways scrolling', async () => {
+    for (const [width, height] of [[320, 640], [1280, 800]]) {
+      const { page, errors } = await chatApp(env, { width, height });
+      await signIn(page);
+      await bobWrites(page, 'a long message '.repeat(20));
+      await page.click('.chat-row');
+      await page.waitForSelector('.cm-msg.theirs');
+      const m = await page.evaluate(() => {
+        const p = document.querySelector('.chat-panel');
+        const top = document.querySelector('.chat-top');
+        const r = p.getBoundingClientRect();
+        return { overflow: p.scrollWidth - p.clientWidth, topOverflow: top.scrollWidth - top.clientWidth, width: r.width, right: r.right, vw: innerWidth };
+      });
+      assert.ok(m.overflow <= 0 && m.topOverflow <= 0, `no sideways overflow at ${width}px: ${JSON.stringify(m)}`);
+      if (width >= 1000) assert.ok(m.width <= 460 && m.right === m.vw, 'a side panel on desktop');
+      else assert.equal(m.width, m.vw, 'full screen on a phone');
+      assert.deepEqual(errors, []);
+    }
+  });
+
+  test('the real Supabase library file loads and makes a client (no network needed)', async () => {
+    const { page, errors } = await env.app({ unlocked: false });
+    const r = await page.evaluate(async () => {
+      const api = await import('/chat/chat-api.js');
+      const lib = await api.loadLibrary();
+      const c = lib.createClient(api.SUPABASE_URL, api.SUPABASE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
+      return { fn: typeof lib.createClient, rpc: typeof c.rpc, auth: typeof c.auth.signInWithPassword, channel: typeof c.channel };
+    });
+    assert.deepEqual(r, { fn: 'function', rpc: 'function', auth: 'function', channel: 'function' });
+    assert.ok(env.server.hits.some((h) => h.includes('/vendor/supabase-js-2.119.2.min.js')));
+    assert.deepEqual(errors, []);
+  });
+});

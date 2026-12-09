@@ -143,6 +143,7 @@ const els = {
   lbDim: $('lb-dim'),
   lbPills: $('lb-pills'),
   lbCopy: $('lb-copy'),
+  lbSend: $('lb-send'),   // wos123: send this art to a friend in chat
 
   auth: $('auth'),
   authClose: $('auth-close'),
@@ -2788,7 +2789,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos122';
+const APP_VERSION = 'wos123';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -2994,6 +2995,13 @@ function openLightbox(p) {
   els.lbCopy.classList.remove('copied');
   els.lbCopy.textContent = '📋 Copy to Clipboard';
   els.lbCopy.onclick = () => copyArt(p.art, els.lbCopy, true, p.id);
+  // wos123: hand the piece to chat (chat/boot.js) — it signs in first if needed.
+  if (els.lbSend) {
+    els.lbSend.onclick = () => {
+      if (window.FrostlineChat) window.FrostlineChat.shareArt({ id: p.id, title: p.title, art: p.art });
+      else showToast('Chat is still loading — try again in a moment');
+    };
+  }
   // Size the type so the FIXED 17.5em bubble fits the modal. Wrap behavior is
   // scale-invariant (line width and bubble width share the em), so shrinking
   // the font never changes WHERE a line wraps — the render stays game-true.
@@ -3117,6 +3125,18 @@ async function copyArt(text, btn, isLightbox, id) {
     btn.removeAttribute('aria-label');
   }, 1400);
 }
+
+/* wos123: the small set of gallery helpers the chat (chat/*.js) may use. */
+window.FrostlineHost = {
+  toast: (msg, ms) => showToast(msg, ms),
+  copyArt: (text, btn) => copyArt(text, btn, true),
+  hasPiece: (id) => state.merged.some((p) => p.id === id && !p.draft),
+  openPiece: (id) => {
+    const p = state.merged.find((x) => x.id === id && !x.draft);
+    if (p) openLightbox(p);
+    return !!p;
+  },
+};
 
 /* ============ 09  Share bar ============ */
 els.shareBar.addEventListener('click', async () => {

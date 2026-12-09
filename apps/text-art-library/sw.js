@@ -3,7 +3,7 @@
  * the install prompt. Bumps the cache name on every release so old assets
  * are evicted cleanly.
  */
-const CACHE = 'frostline-v64-wos122';
+const CACHE = 'frostline-v65-wos123';
 /* SHELL urls are stored WITHOUT version query strings; cache lookups use
  * { ignoreSearch: true } so a request for /app.js?v=wos60 still matches
  * the cached /app.js. This avoids re-listing every URL on each version bump. */
@@ -14,6 +14,9 @@ const SHELL = [
   '/app.js',
   '/art.js',
   '/palette-data.js',
+  '/chat/chat.css',
+  '/chat/boot.js',
+  '/chat/chat-api.js',
   '/manifest.webmanifest',
   '/assets/bg-frostline.webp',
   '/assets/btn-ice.webp',

@@ -21,7 +21,8 @@
   <!-- wos106: Noto JP/KR/Tibetan/Symbols-2 removed — they rendered glyphs the
        WoS game font can't, making broken art look fine in-app. -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="style.css?v=wos122">
+  <link rel="stylesheet" href="style.css?v=wos123">
+  <link rel="stylesheet" href="chat/chat.css?v=wos123">
   <script>
     /* wos89 — AUTO-UPDATE self-heal. The PWA service worker can keep serving an
        old build (esp. on iOS / an installed app resumed from memory), so a new
@@ -1403,6 +1404,16 @@
         <span></span>
       </span>
     </button>
+    <!-- wos123: Frostline chat (invite-only messaging). chat/boot.js wires it up. -->
+    <button class="chat-btn-header" id="btn-chat" type="button" aria-label="Open chat" aria-haspopup="dialog" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" d="M4.2 4.8h15.6a1.7 1.7 0 0 1 1.7 1.7v9.2a1.7 1.7 0 0 1-1.7 1.7H10.6L5.8 21v-3.6H4.2a1.7 1.7 0 0 1-1.7-1.7V6.5a1.7 1.7 0 0 1 1.7-1.7z"/>
+        <circle cx="8" cy="11.1" r="1.35" fill="currentColor"/>
+        <circle cx="12" cy="11.1" r="1.35" fill="currentColor"/>
+        <circle cx="16" cy="11.1" r="1.35" fill="currentColor"/>
+      </svg>
+      <span class="chat-badge" hidden>0</span>
+    </button>
     <div class="header-inner">
       <div class="title-row">
         <button class="snowflake-btn" id="snowflake" aria-label="Frostline emblem">
@@ -1594,6 +1605,7 @@
           <div class="pills" id="lb-pills"></div>
         </div>
         <button class="modal-copy" id="lb-copy">📋 Copy to Clipboard</button>
+        <button class="modal-send" id="lb-send" type="button">💬 Send to a friend</button>
       </div>
     </div>
   </div>
@@ -1835,7 +1847,8 @@
   </script>
   <script src="art.js?v=ds7r2"></script>
   <script src="palette-data.js?v=wos6"></script>
-  <script src="app.js?v=wos122"></script>
+  <script src="app.js?v=wos123"></script>
+  <script type="module" src="chat/boot.js?v=wos123"></script>
   <script>
     /* PWA: register the service worker so the app is installable and runs
        offline. Only on production-like origins (https or localhost). */

@@ -1,0 +1,635 @@
+// Frostline chat — the chat panel: shell, navigation, sign-in / join screens, the chats
+// list, live updates + a polling fallback, and the unread badge on the header button.
+// Conversation screens live in chat-convo.js; friends, settings, admin and sharing art
+// live in chat-people.js.
+import { ChatApi, loadLibrary, friendlyError, isAuthError, normInvite, USERNAME_RE } from './chat-api.js';
+import { h, clear, add, avatar, nameOf, shortTime, field, busy } from './chat-dom.js';
+import { conversationScreen } from './chat-convo.js';
+import { friendsScreen, newChatScreen, settingsScreen, shareScreen } from './chat-people.js';
+
+let instance = null;
+/** The one chat controller for this page. */
+export function ensureChat() {
+  if (!instance) instance = new ChatApp();
+  return instance;
+}
+
+/** A small round icon button for the top bar. */
+export function iconBtn(symbol, label, onclick, { badge = false, cls = '' } = {}) {
+  return h('button', { class: `chat-icon-btn ${cls}`.trim(), type: 'button', 'aria-label': label, title: label, onclick },
+    h('span', { 'aria-hidden': 'true', text: symbol }),
+    badge ? h('span', { class: 'chat-dot', hidden: true }) : null);
+}
+
+export class ChatApp {
+  constructor() {
+    this.api = null;
+    this.apiPromise = null;
+    this.ready = false;           // saved login restored (or found absent)
+    this.stack = [];
+    this.convos = [];
+    this.friends = [];
+    this.blocked = [];
+    this.blockedIds = new Set();
+    this.loaded = { convos: false, friends: false };
+    this.pendingShare = null;
+    this.timers = {};
+    this.tick = 0;
+    this.el = null;
+    this.dialog = null;
+    this.historyPushed = false;
+    this.host = window.FrostlineHost || {};
+    document.addEventListener('visibilitychange', () => this.onVisibility());
+    window.addEventListener('popstate', () => this.onPopState());
+  }
+
+  /* ---------- the Supabase connection ---------- */
+  getApi() {
+    if (this.api) return Promise.resolve(this.api);
+    if (!this.apiPromise) {
+      this.apiPromise = loadLibrary().then((lib) => {
+        const api = new ChatApi({ lib });
+        api.addEventListener('message', (e) => this.onLiveMessage(e.detail, false));
+        api.addEventListener('message-update', (e) => this.onLiveMessage(e.detail, true));
+        api.addEventListener('event', (e) => this.onLiveEvent(e.detail));
+        api.addEventListener('live', () => this.schedulePolls());
+        api.addEventListener('signed-out', () => this.onSignedOut());
+        api.addEventListener('auth-problem', () => this.onAuthProblem());
+        this.api = api;
+        return api;
+      }).catch((e) => { this.apiPromise = null; throw e; });
+    }
+    return this.apiPromise;
+  }
+
+  get me() { return this.api?.profile; }
+
+  /* ---------- open / close ---------- */
+  async open(opts = {}) {
+    this.buildShell();
+    if (opts.share) this.pendingShare = opts.share;
+    this.show();
+    if (this.me && this.ready) {
+      if (this.pendingShare) this.startShare();
+      else if (!this.stack.length || this.top().kind === 'auth') this.reset(homeScreen);
+      this.refreshAll();
+      this.schedulePolls();
+      return;
+    }
+    this.reset(loadingScreen);
+    try {
+      const api = await this.getApi();
+      if (!this.ready) { await api.init(); this.ready = true; }
+    } catch (e) {
+      this.reset(problemScreen, { message: friendlyError(e), retry: () => this.open() });
+      return;
+    }
+    if (!this.me) { this.reset(authScreen, { mode: 'signin' }); return; }
+    this.afterSignIn();
+  }
+
+  /** For members who are signed in: fill the unread badge without opening anything. */
+  async startBackground() {
+    try {
+      const api = await this.getApi();
+      if (!this.ready) { await api.init(); this.ready = true; }
+      if (!this.me) return;
+      api.startLive();
+      await this.refreshAll();
+      this.schedulePolls();
+    } catch { /* the badge is a nicety: stay quiet */ }
+  }
+
+  afterSignIn() {
+    this.api.startLive();
+    this.loaded = { convos: false, friends: false };
+    this.reset(homeScreen);
+    this.refreshAll();
+    if (this.pendingShare) this.startShare();
+    this.schedulePolls();
+  }
+
+  startShare() {
+    const art = this.pendingShare;
+    this.pendingShare = null;
+    if (!this.stack.length || this.top().kind === 'auth' || this.top().kind === 'loading') this.reset(homeScreen);
+    this.go(shareScreen, { art });
+  }
+
+  isOpen() { return !!this.el && !this.el.hidden; }
+
+  buildShell() {
+    if (this.el) return;
+    this.backBtn = h('button', { class: 'chat-icon-btn chat-back', type: 'button', 'aria-label': 'Back', title: 'Back', onclick: () => this.back() },
+      h('span', { 'aria-hidden': 'true', text: '‹' }));
+    this.titleEl = h('h2', { class: 'chat-title', id: 'chat-title', text: 'Chat' });
+    this.actionsEl = h('div', { class: 'chat-top-actions' });
+    this.closeBtn = h('button', { class: 'chat-icon-btn chat-close', type: 'button', 'aria-label': 'Close chat', title: 'Close chat', onclick: () => this.close() },
+      h('span', { 'aria-hidden': 'true', text: '×' }));
+    this.bodyEl = h('div', { class: 'chat-body' });
+    this.toastEl = h('div', { class: 'chat-toast', role: 'status', 'aria-live': 'polite' });
+    this.panel = h('div', { class: 'chat-panel', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'chat-title' },
+      h('div', { class: 'chat-top' }, this.backBtn, this.titleEl, this.actionsEl, this.closeBtn),
+      this.bodyEl,
+      this.toastEl);
+    this.el = h('div', { class: 'chat-overlay', id: 'chat-overlay', hidden: true }, this.panel);
+    this.el.addEventListener('click', (e) => { if (e.target === this.el) this.close(); });
+    document.body.append(this.el);
+    // Esc goes back one screen (capture phase, so the gallery's own Esc handling —
+    // e.g. closing the picture view underneath — does not fire as well).
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !this.isOpen()) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      if (this.dialog) this.dialog.cancel();
+      else this.back();
+    }, true);
+  }
+
+  show() {
+    if (this.isOpen()) return;
+    this.lastFocus = document.activeElement;
+    this.el.hidden = false;
+    document.documentElement.classList.add('chat-open');
+    requestAnimationFrame(() => this.el.classList.add('open'));
+    if (!this.historyPushed) {
+      try { history.pushState({ frostlineChat: true }, ''); this.historyPushed = true; } catch { /* no history API */ }
+    }
+    const btn = document.getElementById('btn-chat');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+  }
+
+  close({ fromHistory = false } = {}) {
+    if (!this.isOpen()) return;
+    if (this.dialog) this.dialog.cancel();
+    this.top()?.onHide?.();
+    this.el.classList.remove('open');
+    this.el.hidden = true;
+    document.documentElement.classList.remove('chat-open');
+    const btn = document.getElementById('btn-chat');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    if (!fromHistory && this.historyPushed) {
+      this.historyPushed = false;
+      try { history.back(); } catch { /* ignore */ }
+    }
+    try { this.lastFocus?.focus?.({ preventScroll: true }); } catch { /* element gone */ }
+    this.schedulePolls();
+  }
+
+  // The phone's Back button: one chat screen back, then close chat (instead of leaving the site).
+  onPopState() {
+    if (!this.isOpen() || !this.historyPushed) return;
+    this.historyPushed = false;
+    if (this.dialog) { this.dialog.cancel(); this.repush(); return; }
+    if (this.stack.length > 1) { this.back(); this.repush(); return; }
+    this.close({ fromHistory: true });
+  }
+
+  repush() {
+    try { history.pushState({ frostlineChat: true }, ''); this.historyPushed = true; } catch { /* ignore */ }
+  }
+
+  /* ---------- screens ---------- */
+  top() { return this.stack[this.stack.length - 1] || null; }
+
+  go(factory, params = {}) {
+    this.top()?.onHide?.();
+    const s = factory(this, params);
+    this.stack.push(s);
+    this.render();
+    s.onShow?.();
+    this.schedulePolls();
+    return s;
+  }
+
+  back() {
+    if (this.dialog) { this.dialog.cancel(); return; }
+    if (this.stack.length <= 1) { this.close(); return; }
+    const s = this.stack.pop();
+    s.onHide?.();
+    s.destroy?.();
+    this.render();
+    this.top().onShow?.();
+    this.schedulePolls();
+  }
+
+  /** Swap the top screen for another (e.g. "new chat" → the chat it opened). */
+  replace(factory, params = {}) {
+    const s = this.stack.pop();
+    s?.onHide?.();
+    s?.destroy?.();
+    return this.go(factory, params);
+  }
+
+  reset(factory, params = {}) {
+    for (const s of this.stack) { s.onHide?.(); s.destroy?.(); }
+    this.stack = [];
+    return this.go(factory, params);
+  }
+
+  render() {
+    const s = this.top();
+    if (!s || !this.el) return;
+    this.titleEl.textContent = s.title || 'Chat';
+    this.backBtn.hidden = this.stack.length <= 1;
+    clear(this.actionsEl).append(...(s.actions || []));
+    clear(this.bodyEl).append(s.body);
+    this.panel.dataset.screen = s.kind || '';
+    this.bodyEl.scrollTop = 0;
+    this.updateBadge();
+    requestAnimationFrame(() => {
+      if (s !== this.top()) return;
+      const first = s.focus || this.bodyEl.querySelector('[autofocus]');
+      if (first && window.matchMedia && !window.matchMedia('(pointer: coarse)').matches) first.focus({ preventScroll: true });
+    });
+  }
+
+  setTitle(screen, text) {
+    screen.title = text;
+    if (screen === this.top() && this.titleEl) this.titleEl.textContent = text;
+  }
+
+  /* ---------- data ---------- */
+  async refreshAll() {
+    await Promise.allSettled([this.refreshConvos(), this.refreshFriends()]);
+  }
+
+  async refreshConvos() {
+    if (!this.me) return;
+    try {
+      this.convos = await this.api.conversations();
+      this.loaded.convos = true;
+      this.updateBadge();
+      this.top()?.onData?.('convos');
+    } catch (e) {
+      if (!this.loaded.convos) this.top()?.onData?.('convos-error', e);
+    }
+  }
+
+  async refreshFriends() {
+    if (!this.me) return;
+    try {
+      const [friends, blocked] = await Promise.all([this.api.friends(), this.api.blocked()]);
+      this.friends = friends;
+      this.blocked = blocked;
+      this.blockedIds = new Set(blocked.map((b) => b.user_id));
+      this.loaded.friends = true;
+      this.updateBadge();
+      this.top()?.onData?.('friends');
+    } catch (e) {
+      if (!this.loaded.friends) this.top()?.onData?.('friends-error', e);
+    }
+  }
+
+  friendStatus(userId) {
+    const f = this.friends.find((x) => x.user_id === userId);
+    if (!f) return this.blockedIds.has(userId) ? 'blocked' : null;
+    if (f.status === 'accepted') return 'friend';
+    return f.incoming ? 'incoming' : 'outgoing';
+  }
+
+  convoName(c) {
+    if (!c) return 'Chat';
+    if (c.is_group) return c.name || 'Group';
+    if (!c.other_user) return 'Removed member';
+    return nameOf({ display_name: c.other_display_name, username: c.other_username });
+  }
+
+  incomingCount() { return this.friends.filter((f) => f.status === 'pending' && f.incoming).length; }
+  unreadCount() { return this.convos.reduce((n, c) => n + (c.unread || 0), 0); }
+
+  updateBadge() {
+    const total = this.me ? this.unreadCount() + this.incomingCount() : 0;
+    const btn = document.getElementById('btn-chat');
+    const badge = btn?.querySelector('.chat-badge');
+    if (badge) {
+      badge.textContent = total > 99 ? '99+' : String(total);
+      badge.hidden = total === 0;
+    }
+    if (btn) btn.setAttribute('aria-label', total ? `Open chat — ${total} new` : 'Open chat');
+    const friendsDot = this.actionsEl?.querySelector('.chat-friends-btn .chat-dot');
+    if (friendsDot) friendsDot.hidden = this.incomingCount() === 0;
+  }
+
+  debounce(key, fn, ms) {
+    clearTimeout(this.timers[key]);
+    this.timers[key] = setTimeout(fn, ms);
+  }
+
+  /* ---------- live updates + polling fallback ---------- */
+  onLiveMessage(row, isUpdate) {
+    if (!row || !this.me) return;
+    const s = this.top();
+    if (this.isOpen() && s && s.convoId === row.conversation_id && s.onMessage) s.onMessage(row, isUpdate);
+    this.debounce('convos', () => this.refreshConvos(), 400);
+  }
+
+  onLiveEvent(ev) {
+    if (!ev || !this.me) return;
+    if (ev.kind === 'friends') this.debounce('friends', () => this.refreshFriends(), 300);
+    else this.debounce('convos', () => this.refreshConvos(), 300);
+  }
+
+  /** Instant updates arrive over a live connection when the network allows it; this
+   *  polling keeps chat working (a little slower) whenever it does not. */
+  schedulePolls() {
+    clearTimeout(this.timers.poll);
+    if (!this.me || document.hidden) return;
+    const s = this.isOpen() ? this.top() : null;
+    const inChat = !!(s?.poll);
+    let ms;
+    if (this.api.live) ms = inChat ? 20000 : this.isOpen() ? 30000 : 120000;
+    else ms = inChat ? 4000 : this.isOpen() ? 12000 : 60000;
+    this.timers.poll = setTimeout(() => this.pollTick(), ms);
+  }
+
+  async pollTick() {
+    this.tick += 1;
+    try {
+      const s = this.isOpen() ? this.top() : null;
+      if (s?.poll) {
+        await s.poll();
+        if (this.tick % 3 === 0) await this.refreshAll();
+      } else {
+        await this.refreshAll();
+      }
+    } catch { /* keep going */ }
+    this.schedulePolls();
+  }
+
+  onVisibility() {
+    if (!this.me) return;
+    if (document.hidden) { clearTimeout(this.timers.poll); return; }
+    const s = this.isOpen() ? this.top() : null;
+    if (s?.poll) s.poll().catch(() => {});
+    this.refreshAll();
+    this.schedulePolls();
+  }
+
+  onSignedOut() {
+    this.convos = [];
+    this.friends = [];
+    this.blocked = [];
+    this.blockedIds = new Set();
+    this.loaded = { convos: false, friends: false };
+    clearTimeout(this.timers.poll);
+    this.updateBadge();
+    if (this.isOpen()) this.reset(authScreen, { mode: 'signin', note: 'You were signed out. Sign in again to keep chatting.' });
+    else this.stack = [];
+  }
+
+  async onAuthProblem() {
+    if (this.authFixing) return;
+    this.authFixing = true;
+    try {
+      const { error } = await this.api.sb.auth.refreshSession();
+      if (error) throw error;
+      await this.api.loadProfile();
+    } catch {
+      await this.api.signOut(true);
+      this.onSignedOut();
+    } finally {
+      this.authFixing = false;
+    }
+  }
+
+  /* ---------- small UI services for the screens ---------- */
+  toast(msg, ms = 2600) {
+    if (!this.isOpen()) { (this.host.toast || (() => {}))(msg, ms); return; }
+    this.toastEl.textContent = msg;
+    this.toastEl.classList.add('show');
+    clearTimeout(this.timers.toast);
+    this.timers.toast = setTimeout(() => this.toastEl.classList.remove('show'), ms);
+  }
+
+  /** Copy art the way the gallery does (spaces become game-safe spaces). */
+  async copyArt(text, btn) {
+    if (typeof this.host.copyArt === 'function') { await this.host.copyArt(text, btn); return; }
+    const { copyText } = await import('./chat-dom.js');
+    await copyText(text);
+    this.toast('Copied');
+  }
+
+  /** In-panel confirm: resolves true / false. */
+  confirm(message, { ok = 'OK', cancel = 'Cancel', danger = false } = {}) {
+    return this.openDialog((done) => {
+      const okBtn = h('button', { class: `chat-btn ${danger ? 'danger' : 'primary'}`, type: 'button', text: ok, onclick: () => done(true) });
+      return { body: [h('p', { class: 'chat-dialog-msg', text: message })], buttons: [h('button', { class: 'chat-btn', type: 'button', text: cancel, onclick: () => done(false) }), okBtn], focus: okBtn, cancelValue: false };
+    });
+  }
+
+  /** In-panel prompt: resolves the text, or null when cancelled. */
+  prompt(message, { label = '', value = '', ok = 'OK', type = 'text', placeholder = '', maxlength = 300, validate = null, autocomplete = 'off' } = {}) {
+    return this.openDialog((done) => {
+      const input = h('input', { class: 'chat-input', type, value, placeholder, maxlength, autocomplete, autocapitalize: 'off', spellcheck: 'false' });
+      const err = h('div', { class: 'chat-error', role: 'alert' });
+      const submit = () => {
+        const v = input.value;
+        const problem = validate ? validate(v) : null;
+        if (problem) { err.textContent = problem; input.focus(); return; }
+        done(v);
+      };
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+      return {
+        body: [h('p', { class: 'chat-dialog-msg', text: message }), label ? field(label, input) : input, err],
+        buttons: [h('button', { class: 'chat-btn', type: 'button', text: 'Cancel', onclick: () => done(null) }),
+          h('button', { class: 'chat-btn primary', type: 'button', text: ok, onclick: submit })],
+        focus: input,
+        cancelValue: null,
+      };
+    });
+  }
+
+  openDialog(build) {
+    if (this.dialog) this.dialog.cancel();
+    return new Promise((resolve) => {
+      let finished = false;
+      const done = (v) => {
+        if (finished) return;
+        finished = true;
+        wrap.remove();
+        this.dialog = null;
+        resolve(v);
+      };
+      const spec = build(done);
+      const box = h('div', { class: 'chat-dialog', role: 'alertdialog', 'aria-modal': 'true' },
+        ...spec.body, h('div', { class: 'chat-dialog-buttons' }, ...spec.buttons));
+      const wrap = h('div', { class: 'chat-dialog-wrap' }, box);
+      wrap.addEventListener('click', (e) => { if (e.target === wrap) done(spec.cancelValue); });
+      this.panel.append(wrap);
+      this.dialog = { cancel: () => done(spec.cancelValue) };
+      requestAnimationFrame(() => spec.focus?.focus());
+    });
+  }
+}
+
+/* ======================= screens ======================= */
+
+function loadingScreen() {
+  return { kind: 'loading', title: 'Chat', body: h('div', { class: 'chat-center' }, h('div', { class: 'chat-spinner', 'aria-hidden': 'true' }), h('p', { text: 'Opening chat…' })) };
+}
+
+function problemScreen(_app, { message, retry }) {
+  return {
+    kind: 'problem',
+    title: 'Chat',
+    body: h('div', { class: 'chat-center' },
+      h('p', { class: 'chat-error', text: message }),
+      h('button', { class: 'chat-btn primary', type: 'button', text: 'Try again', onclick: retry })),
+  };
+}
+
+/** Sign in, or join with an invite code. */
+export function authScreen(app, { mode = 'signin', note = '' } = {}) {
+  const s = { kind: 'auth', title: 'Frostline Chat' };
+  const wrap = h('div', { class: 'chat-auth' });
+  const tabs = h('div', { class: 'chat-seg', role: 'tablist' });
+  const formHolder = h('div');
+  const share = app.pendingShare;
+  add(wrap,
+    h('div', { class: 'chat-auth-hero' },
+      h('div', { class: 'chat-auth-icon', 'aria-hidden': 'true', text: '💬' }),
+      h('p', { text: 'Chat with friends and send them art from the gallery.' }),
+      h('p', { class: 'chat-dim', text: 'Invite only — an admin gives each new member a code.' })),
+    note ? h('p', { class: 'chat-note', text: note }) : null,
+    share ? h('p', { class: 'chat-note', text: `Sign in to send “${share.title || 'this art'}”.` }) : null,
+    tabs,
+    formHolder);
+  const tabBtn = (id, label) => h('button', {
+    class: 'chat-seg-btn', type: 'button', role: 'tab', 'aria-selected': String(mode === id),
+    text: label, onclick: () => { mode = id; draw(); },
+  });
+
+  function signInForm() {
+    const user = h('input', { class: 'chat-input', name: 'username', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: 21, required: true, autofocus: true });
+    const pass = h('input', { class: 'chat-input', name: 'password', type: 'password', autocomplete: 'current-password', required: true });
+    const err = h('div', { class: 'chat-error', role: 'alert' });
+    const submit = h('button', { class: 'chat-btn primary wide', type: 'submit', text: 'Sign in' });
+    const form = h('form', { class: 'chat-form', novalidate: true },
+      field('Username', user), field('Password', pass, null), showToggle(pass), err, submit);
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      busy(submit, async () => {
+        try {
+          await (await app.getApi()).signIn(user.value, pass.value);
+          app.afterSignIn();
+        } catch (e2) {
+          err.textContent = friendlyError(e2);
+          pass.select();
+        }
+      });
+    });
+    s.focus = user;
+    return form;
+  }
+
+  function joinForm() {
+    const code = h('input', { class: 'chat-input chat-code', name: 'invite', autocomplete: 'off', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false', maxlength: 12, placeholder: 'ABCD-2345', required: true, autofocus: true });
+    const user = h('input', { class: 'chat-input', name: 'username', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: 20, required: true });
+    const disp = h('input', { class: 'chat-input', name: 'display', autocomplete: 'nickname', maxlength: 40 });
+    const pass = h('input', { class: 'chat-input', name: 'new-password', type: 'password', autocomplete: 'new-password', required: true, minlength: 8 });
+    const err = h('div', { class: 'chat-error', role: 'alert' });
+    const submit = h('button', { class: 'chat-btn primary wide', type: 'submit', text: 'Join Frostline chat' });
+    const fields = { invite: code, username: user, password: pass };
+    const form = h('form', { class: 'chat-form', novalidate: true },
+      field('Invite code', code),
+      field('Pick a username', user, '3–20 lowercase letters, numbers or _ — friends add you by this name.'),
+      field('Your name (optional)', disp, 'Shown in chats. You can change it later.'),
+      field('Pick a password', pass, 'At least 8 characters.'),
+      showToggle(pass), err, submit);
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      for (const f of Object.values(fields)) f.classList.remove('invalid');
+      const problem = !/^[A-Z0-9]{8}$/.test(normInvite(code.value)) ? ['invite', 'Invite codes are 8 letters and numbers']
+        : !USERNAME_RE.test(user.value.trim().toLowerCase()) ? ['username', 'Usernames are 3–20 lowercase letters, numbers or _']
+          : pass.value.length < 8 ? ['password', 'Passwords need at least 8 characters'] : null;
+      if (problem) {
+        err.textContent = problem[1];
+        fields[problem[0]].classList.add('invalid');
+        fields[problem[0]].focus();
+        return;
+      }
+      busy(submit, async () => {
+        try {
+          await (await app.getApi()).signUp({ invite: code.value, username: user.value, password: pass.value, displayName: disp.value });
+          app.afterSignIn();
+          app.toast('Welcome to Frostline chat!');
+        } catch (e2) {
+          err.textContent = friendlyError(e2);
+          if (e2.field && fields[e2.field]) { fields[e2.field].classList.add('invalid'); fields[e2.field].focus(); }
+        }
+      });
+    });
+    s.focus = code;
+    return form;
+  }
+
+  function draw() {
+    clear(tabs).append(tabBtn('signin', 'Sign in'), tabBtn('join', 'I have an invite'));
+    clear(formHolder).append(mode === 'join' ? joinForm() : signInForm());
+    if (s === app.top()) requestAnimationFrame(() => s.focus && !window.matchMedia('(pointer: coarse)').matches && s.focus.focus());
+  }
+  draw();
+  s.body = wrap;
+  return s;
+}
+
+function showToggle(input) {
+  const cb = h('input', { type: 'checkbox', onchange: (e) => { input.type = e.target.checked ? 'text' : 'password'; } });
+  return h('label', { class: 'chat-check' }, cb, ' Show password');
+}
+
+/** The chats list. */
+export function homeScreen(app) {
+  const s = { kind: 'home', title: 'Chats' };
+  const list = h('div', { class: 'chat-list' });
+  const friendsBtn = iconBtn('👥', 'Friends', () => app.go(friendsScreen), { badge: true, cls: 'chat-friends-btn' });
+  s.actions = [
+    iconBtn('✎', 'New chat', () => app.go(newChatScreen), { cls: 'chat-new-btn' }),
+    friendsBtn,
+    iconBtn('⚙', 'Settings', () => app.go(settingsScreen), { cls: 'chat-settings-btn' }),
+  ];
+  const me = () => app.me?.id;
+
+  function row(c) {
+    const name = app.convoName(c);
+    const mine = c.last_sender && c.last_sender === me();
+    const preview = c.last_preview ? `${mine ? 'You: ' : ''}${c.last_preview}` : (c.is_group ? `${c.member_count} people` : 'No messages yet');
+    return h('button', { class: `chat-row${c.unread ? ' has-unread' : ''}`, type: 'button', dataset: { id: c.id }, onclick: () => app.go(conversationScreen, { id: c.id }) },
+      avatar(c.is_group ? c.id : c.other_user, name, { group: c.is_group }),
+      h('span', { class: 'chat-row-main' },
+        h('span', { class: 'chat-row-name', text: name }),
+        h('span', { class: 'chat-row-preview', text: preview })),
+      h('span', { class: 'chat-row-side' },
+        h('span', { class: 'chat-row-time', text: shortTime(c.last_message_at || c.created_at) }),
+        c.unread ? h('span', { class: 'chat-unread', text: c.unread > 99 ? '99+' : String(c.unread), 'aria-label': `${c.unread} unread` }) : null));
+  }
+
+  function draw(what, err) {
+    if (what === 'friends') { app.updateBadge(); return; }
+    clear(list);
+    if (what === 'convos-error' && !app.loaded.convos) {
+      list.append(h('div', { class: 'chat-center' },
+        h('p', { class: 'chat-error', text: friendlyError(err) }),
+        h('button', { class: 'chat-btn', type: 'button', text: 'Try again', onclick: () => app.refreshConvos() })));
+      return;
+    }
+    if (!app.loaded.convos) { list.append(h('div', { class: 'chat-center chat-dim', text: 'Loading chats…' })); return; }
+    if (!app.convos.length) {
+      const hasFriends = app.friends.some((f) => f.status === 'accepted');
+      list.append(h('div', { class: 'chat-empty' },
+        h('div', { class: 'chat-empty-icon', 'aria-hidden': 'true', text: '❄' }),
+        h('p', { text: hasFriends ? 'No chats yet — start one with a friend.' : 'No chats yet. Add a friend by their username to start chatting.' }),
+        h('button', { class: 'chat-btn primary', type: 'button', text: hasFriends ? 'Start a chat' : 'Add a friend', onclick: () => app.go(hasFriends ? newChatScreen : friendsScreen) })));
+      return;
+    }
+    for (const c of app.convos) list.append(row(c));
+  }
+  s.onData = draw;
+  s.onShow = () => { draw(); app.updateBadge(); };
+  s.body = h('div', { class: 'chat-home' }, list);
+  draw();
+  return s;
+}

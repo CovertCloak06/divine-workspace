@@ -64,7 +64,7 @@ export function resetBackend({ tabs, library = SEED } = {}) {
 }
 
 /* One browser context + page. unlocked → the editor is signed in from the first paint. */
-export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, likes = null, storage = null, clipboard = false, serviceWorkers = 'block' } = {}) {
+export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, likes = null, storage = null, clipboard = false, serviceWorkers = 'block', init = [] } = {}) {
   const phone = width < 700;
   const ctx = await browser.newContext({
     viewport: { width, height },
@@ -87,6 +87,12 @@ export async function openApp(browser, server, { width = 360, height = 780, unlo
       }
     } catch { /* storage unavailable */ }
   }, { pw: PASSWORD, unlock: unlocked, liked: likes, extra: storage });
+  // Extra page set-up that must exist before the app's own scripts run (e.g. the fake Supabase
+  // for the chat tests): [{ path }] files, or [{ fn, arg }] functions, in order.
+  for (const s of init) {
+    if (s.path) await ctx.addInitScript({ path: s.path });
+    else await ctx.addInitScript(s.fn, s.arg);
+  }
   // Nothing outside the local server is needed (fonts, CDN scripts): keep tests offline and fast.
   await ctx.route((url) => url.hostname !== '127.0.0.1', (route) => route.abort());
   // The bundled art (art.js) is the seed copy of the whole real gallery; the app folds any bundled
