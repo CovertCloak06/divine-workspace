@@ -32,6 +32,8 @@ export class ChatApp {
     this.blocked = [];
     this.blockedIds = new Set();
     this.loaded = { convos: false, friends: false };
+    this.errors = { convos: null, friends: null };   // why a first load failed (for "Try again")
+    this.gen = { convos: 0, friends: 0 };            // newer refreshes win over older ones
     this.pendingShare = null;
     this.timers = {};
     this.tick = 0;
@@ -53,7 +55,7 @@ export class ChatApp {
         api.addEventListener('message-update', (e) => this.onLiveMessage(e.detail, true));
         api.addEventListener('event', (e) => this.onLiveEvent(e.detail));
         api.addEventListener('live', () => this.schedulePolls());
-        api.addEventListener('signed-out', () => this.onSignedOut());
+        api.addEventListener('signed-out', () => this.onSignedOut({ note: 'You were signed out. Sign in again to keep chatting.' }));
         api.addEventListener('auth-problem', () => this.onAuthProblem());
         this.api = api;
         return api;
@@ -72,6 +74,7 @@ export class ChatApp {
     if (this.me && this.ready) {
       if (this.pendingShare) this.startShare();
       else if (!this.stack.length || this.top().kind === 'auth') this.reset(homeScreen);
+      else this.top().onShow?.();          // the screen you left catches up (new messages, read)
       this.refreshAll();
       this.schedulePolls();
       return;
@@ -103,6 +106,7 @@ export class ChatApp {
   afterSignIn() {
     this.api.startLive();
     this.loaded = { convos: false, friends: false };
+    this.errors = { convos: null, friends: null };
     this.reset(homeScreen);
     this.refreshAll();
     if (this.pendingShare) this.startShare();
@@ -162,6 +166,7 @@ export class ChatApp {
   close({ fromHistory = false } = {}) {
     if (!this.isOpen()) return;
     if (this.dialog) this.dialog.cancel();
+    this.pendingShare = null;
     this.top()?.onHide?.();
     this.el.classList.remove('open');
     this.el.hidden = true;
@@ -254,31 +259,64 @@ export class ChatApp {
     await Promise.allSettled([this.refreshConvos(), this.refreshFriends()]);
   }
 
+  /** True when a reply that started as `uid` / generation `n` is still the newest, for the same member. */
+  current(kind, n, uid) { return n === this.gen[kind] && !!this.me && this.me.id === uid; }
+
   async refreshConvos() {
     if (!this.me) return;
+    const n = ++this.gen.convos;
+    const uid = this.me.id;
     try {
-      this.convos = await this.api.conversations();
+      const rows = await this.api.conversations();
+      if (!this.current('convos', n, uid)) return;
+      this.convos = rows;
       this.loaded.convos = true;
+      this.errors.convos = null;
       this.updateBadge();
       this.top()?.onData?.('convos');
     } catch (e) {
-      if (!this.loaded.convos) this.top()?.onData?.('convos-error', e);
+      if (!this.current('convos', n, uid)) return;
+      if (!this.loaded.convos) { this.errors.convos = e; this.top()?.onData?.('convos-error', e); }
     }
   }
 
   async refreshFriends() {
     if (!this.me) return;
+    const n = ++this.gen.friends;
+    const uid = this.me.id;
     try {
       const [friends, blocked] = await Promise.all([this.api.friends(), this.api.blocked()]);
+      if (!this.current('friends', n, uid)) return;
+      const blockedSig = blocked.map((b) => b.user_id).sort().join(',');
+      this.blockedChanged = blockedSig !== this.blockedSig;
+      this.blockedSig = blockedSig;
       this.friends = friends;
       this.blocked = blocked;
       this.blockedIds = new Set(blocked.map((b) => b.user_id));
       this.loaded.friends = true;
+      this.errors.friends = null;
       this.updateBadge();
       this.top()?.onData?.('friends');
     } catch (e) {
-      if (!this.loaded.friends) this.top()?.onData?.('friends-error', e);
+      if (!this.current('friends', n, uid)) return;
+      if (!this.loaded.friends) { this.errors.friends = e; this.top()?.onData?.('friends-error', e); }
     }
+  }
+
+  /** "Loading…", or what went wrong with a Try again button, while a list has never loaded. */
+  loadingNote(kind) {
+    const err = this.errors[kind];
+    if (!err) return h('p', { class: 'chat-dim', text: 'Loading…' });
+    return h('div', { class: 'chat-center' },
+      h('p', { class: 'chat-error', text: friendlyError(err) }),
+      h('button', { class: 'chat-btn', type: 'button', text: 'Try again',
+        onclick: () => { this.errors[kind] = null; this.top()?.onData?.(kind); (kind === 'friends' ? this.refreshFriends() : this.refreshConvos()); } }));
+  }
+
+  /** Run `fn` only if `screen` is still the one on top (a slow reply must not move you). */
+  ifStillOn(screen, fn) {
+    if (this.top() === screen && this.isOpen()) return fn();
+    return undefined;
   }
 
   friendStatus(userId) {
@@ -320,7 +358,7 @@ export class ChatApp {
   onLiveMessage(row, isUpdate) {
     if (!row || !this.me) return;
     const s = this.top();
-    if (this.isOpen() && s && s.convoId === row.conversation_id && s.onMessage) s.onMessage(row, isUpdate);
+    if (s && s.convoId === row.conversation_id && s.onMessage) s.onMessage(row, isUpdate);
     this.debounce('convos', () => this.refreshConvos(), 400);
   }
 
@@ -361,20 +399,26 @@ export class ChatApp {
     if (!this.me) return;
     if (document.hidden) { clearTimeout(this.timers.poll); return; }
     const s = this.isOpen() ? this.top() : null;
-    if (s?.poll) s.poll().catch(() => {});
+    if (s?.onVisible) s.onVisible();
+    else if (s?.poll) s.poll().catch(() => {});
     this.refreshAll();
     this.schedulePolls();
   }
 
-  onSignedOut() {
+  /** note: shown on the sign-in screen when the login was ended for us (not a deliberate sign-out). */
+  onSignedOut({ note = '' } = {}) {
     this.convos = [];
     this.friends = [];
     this.blocked = [];
     this.blockedIds = new Set();
     this.loaded = { convos: false, friends: false };
+    this.errors = { convos: null, friends: null };
+    this.gen.convos += 1;                    // anything still in flight is now stale
+    this.gen.friends += 1;
+    this.blockedSig = '';
     clearTimeout(this.timers.poll);
     this.updateBadge();
-    if (this.isOpen()) this.reset(authScreen, { mode: 'signin', note: 'You were signed out. Sign in again to keep chatting.' });
+    if (this.isOpen()) this.reset(authScreen, { mode: 'signin', note });
     else this.stack = [];
   }
 
@@ -386,8 +430,8 @@ export class ChatApp {
       if (error) throw error;
       await this.api.loadProfile();
     } catch {
-      await this.api.signOut(true);
-      this.onSignedOut();
+      await this.api.signOut();
+      this.onSignedOut({ note: 'You were signed out. Sign in again to keep chatting.' });
     } finally {
       this.authFixing = false;
     }
@@ -486,6 +530,8 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
   const tabs = h('div', { class: 'chat-seg', role: 'tablist' });
   const formHolder = h('div');
   const share = app.pendingShare;
+  const banner = h('p', { class: 'chat-note', role: 'status', hidden: true });
+  let prefillUser = '';
   add(wrap,
     h('div', { class: 'chat-auth-hero' },
       h('div', { class: 'chat-auth-icon', 'aria-hidden': 'true', text: '💬' }),
@@ -493,6 +539,7 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
       h('p', { class: 'chat-dim', text: 'Invite only — an admin gives each new member a code.' })),
     note ? h('p', { class: 'chat-note', text: note }) : null,
     share ? h('p', { class: 'chat-note', text: `Sign in to send “${share.title || 'this art'}”.` }) : null,
+    banner,
     tabs,
     formHolder);
   const tabBtn = (id, label) => h('button', {
@@ -501,7 +548,7 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
   });
 
   function signInForm() {
-    const user = h('input', { class: 'chat-input', name: 'username', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: 21, required: true, autofocus: true });
+    const user = h('input', { class: 'chat-input', name: 'username', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: 21, required: true, autofocus: true, value: prefillUser });
     const pass = h('input', { class: 'chat-input', name: 'password', type: 'password', autocomplete: 'current-password', required: true });
     const err = h('div', { class: 'chat-error', role: 'alert' });
     const submit = h('button', { class: 'chat-btn primary wide', type: 'submit', text: 'Sign in' });
@@ -557,6 +604,15 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
           app.afterSignIn();
           app.toast('Welcome to Frostline chat!');
         } catch (e2) {
+          if (e2.accountCreated) {
+            // the account exists — don't let them burn another invite: go to Sign in
+            prefillUser = user.value.trim().toLowerCase();
+            banner.textContent = e2.message;
+            banner.hidden = false;
+            mode = 'signin';
+            draw();
+            return;
+          }
           err.textContent = friendlyError(e2);
           if (e2.field && fields[e2.field]) { fields[e2.field].classList.add('invalid'); fields[e2.field].focus(); }
         }

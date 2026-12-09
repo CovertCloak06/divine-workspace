@@ -78,13 +78,14 @@ export class ChatApi extends EventTarget {
     this.profile = null;     // { id, username, display_name, is_admin }
     this.live = false;       // live updates connected?
     this.channel = null;
+    this.signingOut = false; // a sign-out we asked for (vs. the login being ended for us)
     this.sb.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT' || !session) {
         const was = !!this.user;
         this.user = null;
         this.profile = null;
         this.stopLive();
-        if (was) this.emit('signed-out');
+        if (was && !this.signingOut) this.emit('signed-out');
       } else if (session.user && (!this.user || this.user.id !== session.user.id)) {
         this.user = { id: session.user.id };
       }
@@ -101,24 +102,23 @@ export class ChatApi extends EventTarget {
     try {
       return await this.loadProfile();
     } catch (e) {
-      if (isAuthError(e)) { await this.signOut(true); return null; }
+      if (isAuthError(e)) { await this.signOut(); return null; }
       throw e;
     }
   }
 
   async loadProfile() {
-    const { data, error } = await this.sb.from('profiles')
-      .select('id, username, display_name, is_admin')
-      .eq('id', this.user.id)
-      .maybeSingle();
+    // my_profile(): your own row, with your admin flag (members can't read anyone's flag)
+    const { data, error } = await this.sb.rpc('my_profile');
     if (error) throw error;
-    if (!data) {                       // the login exists but the member was removed
-      await this.signOut(true);
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) {                        // the login exists but the member was removed
+      await this.signOut();
       throw new Error('This account was removed from Frostline chat');
     }
-    this.profile = data;
-    this.emit('profile', data);
-    return data;
+    this.profile = row;
+    this.emit('profile', row);
+    return row;
   }
 
   async signIn(username, password) {
@@ -148,12 +148,23 @@ export class ChatApi extends EventTarget {
       err.field = body?.field;
       throw err;
     }
-    return this.signIn(username, password);
+    try {
+      return await this.signIn(username, password);
+    } catch {
+      // The account exists now (and the invite is used): say so, so the person signs in
+      // instead of trying the invite again.
+      const err = new Error('Your account is ready — sign in with your username and password.');
+      err.accountCreated = true;
+      throw err;
+    }
   }
 
-  async signOut(local = false) {
+  /** Sign out on THIS device only (other phones/computers stay signed in). */
+  async signOut() {
     this.stopLive();
-    try { await this.sb.auth.signOut(local ? { scope: 'local' } : undefined); } catch { /* already gone */ }
+    this.signingOut = true;
+    try { await this.sb.auth.signOut({ scope: 'local' }); } catch { /* already gone */ }
+    this.signingOut = false;
     this.user = null;
     this.profile = null;
   }

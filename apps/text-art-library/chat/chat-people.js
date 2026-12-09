@@ -29,6 +29,12 @@ export function friendsScreen(app) {
     busy(addBtn, async () => {
       try {
         const r = await api.addFriend(u);
+        const problem = {
+          not_found: 'No member with that username',
+          self: 'That’s you! Type a friend’s username.',
+          blocked: 'You can’t add this member',
+        }[r];
+        if (problem) { err.textContent = problem; input.select(); return; }
         input.value = '';
         app.toast({
           requested: `Friend request sent to @${u}`,
@@ -53,7 +59,7 @@ export function friendsScreen(app) {
 
   function draw() {
     clear(lists);
-    if (!app.loaded.friends) { lists.append(h('p', { class: 'chat-dim', text: 'Loading…' })); return; }
+    if (!app.loaded.friends) { lists.append(app.loadingNote('friends')); return; }
     const incoming = app.friends.filter((f) => f.status === 'pending' && f.incoming);
     const outgoing = app.friends.filter((f) => f.status === 'pending' && !f.incoming);
     const friends = app.friends.filter((f) => f.status === 'accepted');
@@ -67,7 +73,7 @@ export function friendsScreen(app) {
           h('button', {
             class: 'chat-btn small primary', type: 'button', text: 'Message',
             onclick: (e) => busy(e.currentTarget, async () => {
-              try { const cid = await api.startDm(f.user_id); await app.refreshConvos(); app.go(conversationScreen, { id: cid }); } catch (err2) { app.toast(friendlyError(err2)); }
+              try { const cid = await api.startDm(f.user_id); await app.refreshConvos(); app.ifStillOn(s, () => app.go(conversationScreen, { id: cid })); } catch (err2) { app.toast(friendlyError(err2)); }
             }),
           }),
           h('button', {
@@ -124,7 +130,7 @@ export function newChatScreen(app) {
     clear(wrap);
     const friends = app.friends.filter((f) => f.status === 'accepted');
     wrap.append(h('button', { class: 'chat-btn primary wide', type: 'button', text: '👥 New group', onclick: () => app.replace(newGroupScreen) }));
-    if (!app.loaded.friends) { wrap.append(h('p', { class: 'chat-dim', text: 'Loading friends…' })); return; }
+    if (!app.loaded.friends) { wrap.append(app.loadingNote('friends')); return; }
     if (!friends.length) {
       wrap.append(h('p', { class: 'chat-dim', text: 'You need a friend to chat with first.' }),
         h('button', { class: 'chat-btn', type: 'button', text: 'Add a friend', onclick: () => app.replace(friendsScreen) }));
@@ -136,14 +142,14 @@ export function newChatScreen(app) {
       listEl.append(h('button', {
         class: 'chat-person chat-pick', type: 'button',
         onclick: (e) => busy(e.currentTarget, async () => {
-          try { const cid = await api.startDm(f.user_id); await app.refreshConvos(); app.replace(conversationScreen, { id: cid }); } catch (err) { app.toast(friendlyError(err)); }
+          try { const cid = await api.startDm(f.user_id); await app.refreshConvos(); app.ifStillOn(s, () => app.replace(conversationScreen, { id: cid })); } catch (err) { app.toast(friendlyError(err)); }
         }),
       }, avatar(f.user_id, nameOf(f), { size: 36 }), personMain(f)));
     }
     wrap.append(listEl);
   }
   s.body = wrap;
-  s.onData = (what) => { if (what === 'friends') draw(); };
+  s.onData = (what) => { if (what === 'friends' || what === 'friends-error') draw(); };
   s.onShow = () => { draw(); if (!app.loaded.friends) app.refreshFriends(); };
   draw();
   return s;
@@ -162,7 +168,8 @@ export function newGroupScreen(app) {
   function draw() {
     clear(listEl);
     const friends = app.friends.filter((f) => f.status === 'accepted');
-    if (!friends.length) { listEl.append(h('p', { class: 'chat-dim', text: app.loaded.friends ? 'Add some friends first — groups are made from your friends.' : 'Loading friends…' })); return; }
+    if (!app.loaded.friends) { listEl.append(app.loadingNote('friends')); return; }
+    if (!friends.length) { listEl.append(h('p', { class: 'chat-dim', text: 'Add some friends first — groups are made from your friends.' })); return; }
     for (const f of friends) {
       const cb = h('input', { type: 'checkbox', checked: chosen.has(f.user_id), onchange: (e) => { if (e.target.checked) chosen.add(f.user_id); else chosen.delete(f.user_id); } });
       listEl.append(h('label', { class: 'chat-person chat-pick' }, cb, avatar(f.user_id, nameOf(f), { size: 36 }), personMain(f)));
@@ -176,12 +183,12 @@ export function newGroupScreen(app) {
       try {
         const cid = await api.createGroup(name.value.trim(), [...chosen]);
         await app.refreshConvos();
-        app.replace(conversationScreen, { id: cid });
+        app.ifStillOn(s, () => app.replace(conversationScreen, { id: cid }));
       } catch (e) { err.textContent = friendlyError(e); }
     });
   });
   s.body = h('div', { class: 'chat-page' }, field('Group name', name), h('h3', { class: 'chat-section-title', text: 'Who’s in it?' }), listEl, err, createBtn);
-  s.onData = (what) => { if (what === 'friends') draw(); };
+  s.onData = (what) => { if (what === 'friends' || what === 'friends-error') draw(); };
   s.onShow = () => { draw(); if (!app.loaded.friends) app.refreshFriends(); };
   draw();
   return s;
@@ -251,15 +258,19 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
 
   const tabBtn = (id, label) => h('button', { class: 'chat-seg-btn', type: 'button', role: 'tab', 'aria-selected': String(tab === id), text: label, onclick: () => { tab = id; draw(); } });
 
+  let ticket = 0;
+  /** Paint the pane only if this is still the newest request for the tab on screen. */
+  const paint = (t, ...nodes) => { if (t === ticket) clear(pane).append(...nodes); };
   function draw() {
+    const t = ++ticket;
     clear(tabs).append(tabBtn('invites', 'Invites'), tabBtn('members', 'Members'), tabBtn('reports', 'Reports'));
     clear(pane).append(h('p', { class: 'chat-dim', text: 'Loading…' }));
-    ({ invites: drawInvites, members: drawMembers, reports: drawReports })[tab]().catch((e) => {
-      clear(pane).append(h('p', { class: 'chat-error', text: friendlyError(e) }));
+    ({ invites: drawInvites, members: drawMembers, reports: drawReports })[tab](t).catch((e) => {
+      paint(t, h('p', { class: 'chat-error', text: friendlyError(e) }));
     });
   }
 
-  async function drawInvites() {
+  async function drawInvites(t) {
     const note = h('input', { class: 'chat-input', maxlength: 80, placeholder: 'Who is it for? (optional)' });
     const days = h('select', { class: 'chat-input' }, INVITE_DAYS.map(([d, l]) => h('option', { value: String(d), text: `Expires: ${l}`, selected: d === 14 })));
     const make = h('button', { class: 'chat-btn primary wide', type: 'button', text: 'Make an invite code' });
@@ -305,12 +316,12 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
       }
     }
     await listInvites();
-    clear(pane).append(
+    paint(t,
       h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: 'Invite someone' }), field('Note', note), days, make, result),
       h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: 'Invite codes' }), listEl));
   }
 
-  async function drawMembers() {
+  async function drawMembers(t) {
     const rows = await api.members();
     const me = app.me.id;
     const admins = rows.filter((r) => r.is_admin).length;
@@ -336,7 +347,7 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
         onclick: async () => {
           const ok = await app.confirm(m.is_admin ? `Remove admin rights from @${m.username}?` : `Make @${m.username} an admin? Admins can make invites, reset passwords and remove members.`, { ok: m.is_admin ? 'Remove admin' : 'Make admin' });
           if (!ok) return;
-          try { await api.setAdmin(m.id, !m.is_admin); if (self) await api.loadProfile(); await drawMembers(); } catch (e) { app.toast(friendlyError(e)); }
+          try { await api.setAdmin(m.id, !m.is_admin); if (self) await api.loadProfile(); draw(); } catch (e) { app.toast(friendlyError(e)); }
         },
       }));
       if (!self) {
@@ -344,17 +355,17 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
           class: 'chat-btn small danger', type: 'button', text: 'Remove',
           onclick: async () => {
             if (!(await app.confirm(`Remove @${m.username} from Frostline chat? Their login stops working, they leave every chat, and their old messages stay without a name.`, { ok: 'Remove member', danger: true }))) return;
-            try { await api.adminAccount('remove_member', { userId: m.id }); app.toast(`@${m.username} was removed`); await drawMembers(); } catch (e) { app.toast(friendlyError(e)); }
+            try { await api.adminAccount('remove_member', { userId: m.id }); app.toast(`@${m.username} was removed`); draw(); } catch (e) { app.toast(friendlyError(e)); }
           },
         }));
       }
       listEl.append(h('div', { class: 'chat-person chat-person-wrap' }, avatar(m.id, nameOf(m), { size: 36 }),
         personMain(m, `@${m.username}${m.is_admin ? ' · admin' : ''}${self ? ' · you' : ''}`), actions));
     }
-    clear(pane).append(h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: `Members (${rows.length})` }), listEl));
+    paint(t, h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: `Members (${rows.length})` }), listEl));
   }
 
-  async function drawReports() {
+  async function drawReports(t) {
     const rows = await api.reports();
     const listEl = h('div', { class: 'chat-reports' });
     if (!rows.length) listEl.append(h('p', { class: 'chat-dim', text: 'No reports. 🎉' }));
@@ -365,12 +376,12 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
           class: 'chat-btn small danger', type: 'button', text: 'Delete message',
           onclick: async () => {
             if (!(await app.confirm('Delete the reported message for everyone?', { ok: 'Delete', danger: true }))) return;
-            try { await api.adminDeleteMessage(r.message_id); await drawReports(); } catch (e) { app.toast(friendlyError(e)); }
+            try { await api.adminDeleteMessage(r.message_id); draw(); } catch (e) { app.toast(friendlyError(e)); }
           },
         }));
       }
       if (!r.resolved_at) {
-        actions.append(h('button', { class: 'chat-btn small', type: 'button', text: 'Mark done', onclick: async () => { try { await api.resolveReport(r.id); await drawReports(); } catch (e) { app.toast(friendlyError(e)); } } }));
+        actions.append(h('button', { class: 'chat-btn small', type: 'button', text: 'Mark done', onclick: async () => { try { await api.resolveReport(r.id); draw(); } catch (e) { app.toast(friendlyError(e)); } } }));
       }
       const what = r.message_id
         ? (r.message_deleted ? '(message deleted)' : r.message_body || (r.message_art_title ? `🎨 ${r.message_art_title}` : '(message gone)'))
@@ -381,12 +392,11 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
         h('div', { class: 'chat-report-msg', text: what }),
         actions));
     }
-    clear(pane).append(listEl);
+    paint(t, listEl);
   }
 
   s.body = h('div', { class: 'chat-page' }, tabs, pane);
-  s.onShow = draw;
-  draw();
+  s.onShow = draw;        // also runs when the screen first opens
   return s;
 }
 
@@ -403,7 +413,7 @@ export function shareScreen(app, { art }) {
         const cid = await getConvoId();
         await api.send(cid, null, { id: art.id, title: art.title, art: art.art });
         await app.refreshConvos();
-        app.replace(conversationScreen, { id: cid });
+        app.ifStillOn(s, () => app.replace(conversationScreen, { id: cid }));
         app.toast('Sent!');
       } catch (e) { app.toast(friendlyError(e)); }
     });
@@ -411,7 +421,8 @@ export function shareScreen(app, { art }) {
 
   function draw() {
     clear(listEl);
-    if (!app.loaded.convos || !app.loaded.friends) { listEl.append(h('p', { class: 'chat-dim', text: 'Loading…' })); return; }
+    if (!app.loaded.convos) { listEl.append(app.loadingNote('convos')); return; }
+    if (!app.loaded.friends) { listEl.append(app.loadingNote('friends')); return; }
     const dmWith = new Set(app.convos.filter((c) => !c.is_group && c.other_user).map((c) => c.other_user));
     const canWrite = (c) => c.is_group || (c.other_user && app.friendStatus(c.other_user) === 'friend');
     const chats = app.convos.filter(canWrite);

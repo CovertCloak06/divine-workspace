@@ -27,6 +27,7 @@ export function conversationScreen(app, { id }) {
   let gone = false;              // removed from this chat
   let openActions = null;
   let loaded = false;
+  let savedScroll = null;        // where you were when you left this screen
 
   const convo = () => app.convos.find((c) => c.id === id) || null;
   const list = h('div', { class: 'cm-list' });
@@ -195,9 +196,9 @@ export function conversationScreen(app, { id }) {
 
   async function markRead() {
     if (document.hidden || !app.isOpen() || app.top() !== s) return;
-    const c = convo();
     try {
       await api.markRead(id);
+      const c = convo();                 // the list may have been refreshed meanwhile
       if (c?.unread) { c.unread = 0; app.updateBadge(); }
     } catch { /* next time */ }
   }
@@ -236,13 +237,15 @@ export function conversationScreen(app, { id }) {
   }
 
   async function send() {
-    const text = input.value.trim();
+    const raw = input.value;
+    const text = raw.trim();
     if (!text) { input.focus(); return; }
     if (text.length > 2000) { app.toast('Messages can be up to 2000 characters'); return; }
     await busy(sendBtn, async () => {
       try {
         const newId = await api.send(id, text);
-        input.value = '';
+        // keep anything typed while the message was on its way
+        input.value = input.value.startsWith(raw) ? input.value.slice(raw.length).replace(/^\s+/, '') : input.value;
         autosize();
         merge([{ id: newId, sender_id: me, body: text, created_at: new Date().toISOString(), deleted_at: null }]);
         draw();
@@ -266,16 +269,32 @@ export function conversationScreen(app, { id }) {
     }
   };
 
-  /** Polling fallback (and safety net when live updates are on). */
+  const minId = (rows) => rows.reduce((m, r) => Math.min(m, Number(r.id)), Number.POSITIVE_INFINITY);
+
+  /** Polling fallback (and safety net when live updates are on). Fetches what is new; if
+   *  more arrived than one page (a long time away), pages back until it meets what is shown. */
   s.poll = async () => {
-    if (gone || !loaded) return;
+    if (!loaded) return;
     try {
-      const rows = await api.messages(id, { limit: 30 });
+      const newest = msgs.length ? msgs[msgs.length - 1].id : 0;
+      let rows = await api.messages(id, { limit: PAGE });
+      for (let pages = 0; newest && rows.length && minId(rows) > newest && pages < 6; pages++) {
+        const older = await api.messages(id, { before: minId(rows), limit: 100 });
+        rows = rows.concat(older);
+        if (older.length < 100) break;
+      }
+      let restart = false;
+      if (newest && rows.length && minId(rows) > newest) {   // still a gap: show the newest stretch
+        msgs = [];
+        hasMore = true;
+        restart = true;
+      }
+      if (gone) { gone = false; updateNotice(); }            // added back to the chat
       const wasNear = nearBottom();
       const before = msgs.length;
-      if (merge(rows)) {
+      if (merge(rows) || restart) {
         draw();
-        if (wasNear) toBottom();
+        if (wasNear || restart) toBottom();
         if (msgs.length > before && msgs[msgs.length - 1].sender_id !== me) markRead();
       }
     } catch (e) {
@@ -287,17 +306,25 @@ export function conversationScreen(app, { id }) {
     if (what === 'convos') {
       const c = convo();
       if (c) app.setTitle(s, app.convoName(c));
-      else if (app.loaded.convos && loaded) gone = true;
     }
-    if (what === 'friends' && loaded) draw();      // blocking / unblocking changes what is shown
+    // blocking / unblocking changes what is shown; other friend updates leave the list alone
+    if (what === 'friends' && loaded && app.blockedChanged) draw();
     updateNotice();
   };
+  s.onHide = () => { savedScroll = { top: scroller.scrollTop, atBottom: nearBottom() }; };
   s.onShow = () => {
     const c = convo();
     if (c) app.setTitle(s, app.convoName(c));
     updateNotice();
-    if (loaded) { draw(); s.poll(); markRead(); }
+    if (loaded) {
+      draw();
+      if (!savedScroll || savedScroll.atBottom) toBottom(); else scroller.scrollTop = savedScroll.top;
+      s.poll();
+      markRead();
+    }
   };
+  /** Back in the tab: catch up, and count what is on screen as read. */
+  s.onVisible = () => { if (loaded) { s.poll(); markRead(); } };
 
   draw();
   updateNotice();
@@ -440,8 +467,10 @@ export function addMembersScreen(app, { id }) {
   let inGroup = new Set();
   const addBtn = h('button', { class: 'chat-btn primary wide', type: 'button', text: 'Add', disabled: true });
 
+  let peopleLoaded = false;
   function draw() {
     clear(wrap);
+    if (!peopleLoaded || !app.loaded.friends) { wrap.append(app.loadingNote('friends')); return; }
     const friends = app.friends.filter((f) => f.status === 'accepted' && !inGroup.has(f.user_id));
     if (!friends.length) {
       wrap.append(h('p', { class: 'chat-dim', text: 'All your friends are already in this group. Add more friends first, then come back.' }));
@@ -456,20 +485,22 @@ export function addMembersScreen(app, { id }) {
     wrap.append(listEl, addBtn);
   }
   addBtn.addEventListener('click', () => busy(addBtn, async () => {
+    const adding = [...chosen].filter((u) => !inGroup.has(u));
     try {
-      await api.addMembers(id, [...chosen]);
+      await api.addMembers(id, adding);
       await app.refreshConvos();
-      app.back();
-      app.toast(chosen.size === 1 ? 'Added' : `Added ${chosen.size} people`);
+      app.ifStillOn(s, () => app.back());
+      app.toast(adding.length === 1 ? 'Added' : `Added ${adding.length} people`);
     } catch (e) { app.toast(friendlyError(e)); }
   }));
   s.body = wrap;
   s.onShow = async () => {
     try { inGroup = new Set((await api.people(id)).map((p) => p.user_id)); } catch { /* show all friends */ }
+    peopleLoaded = true;
     if (!app.loaded.friends) await app.refreshFriends();
     draw();
   };
-  s.onData = (what) => { if (what === 'friends') draw(); };
+  s.onData = (what) => { if (what === 'friends' || what === 'friends-error') draw(); };
   draw();
   return s;
 }

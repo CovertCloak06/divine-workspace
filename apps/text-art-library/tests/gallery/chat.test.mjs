@@ -403,6 +403,9 @@ siteSuite('chat', (env) => {
     await page.click('.chat-dialog-buttons button:text-is("Sign out")');
     await page.waitForSelector('.chat-auth');
     assert.equal(await page.evaluate((k) => localStorage.getItem(k), STORE), null, 'the login is gone from this device');
+    const scopes = await backend(page, () => window.__fakeChat.calls.filter((c) => c.name === 'auth.signOut').map((c) => c.scope));
+    assert.deepEqual(scopes, ['local'], 'only this device is signed out (other phones stay signed in)');
+    assert.doesNotMatch(await page.textContent('.chat-auth'), /You were signed out/, 'no "signed out on you" note after choosing to sign out');
     assert.deepEqual(errors, []);
   });
 
@@ -439,6 +442,120 @@ siteSuite('chat', (env) => {
     assert.deepEqual(r, { bobPw: 'temp-pass-123', dave: null });
     assert.equal(await page.locator('.chat-person:has-text("@alice") button:text-is("Remove")').count(), 0, 'an admin cannot remove themselves');
     assert.equal(await page.locator('.chat-person:has-text("@alice") button:text-is("Remove admin")').count(), 0, 'the only admin cannot step down');
+    assert.deepEqual(errors, []);
+  });
+
+  test('reopening chat on a conversation shows what arrived meanwhile, and counts it as read', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await bobWrites(page, 'first');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=first');
+    await page.click('.chat-close');
+    await bobWrites(page, 'while you were away');
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1');
+    await openChat(page);
+    assert.equal(await screen(page), 'conversation', 'chat reopens on the conversation you left');
+    await page.waitForSelector('.cm-msg >> text=while you were away', { timeout: 2500 });
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 3000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('coming back to the tab marks a message that arrived while it was hidden as read', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await bobWrites(page, 'hello');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=hello');
+    const setHidden = (hidden) => page.evaluate((hd) => {
+      Object.defineProperty(document, 'hidden', { value: hd, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { value: hd ? 'hidden' : 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    await setHidden(true);
+    await bobWrites(page, 'are you there');
+    await page.waitForSelector('.cm-msg >> text=are you there');
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1', null, { timeout: 3000 });
+    await setHidden(false);
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 3000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('a slow reply never moves you: tap a friend, press Back before it answers', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await backend(page, () => { window.__fakeChat.delay.start_dm = 700; });
+    await page.click('.chat-new-btn');
+    await page.click('.chat-pick:has-text("Bob W")');
+    await page.click('.chat-back');
+    assert.equal(await screen(page), 'home');
+    await page.waitForTimeout(1200);
+    assert.equal(await screen(page), 'home', 'still on the chats list');
+    assert.equal(await page.isVisible('.chat-back'), false, 'and nothing was stacked on top of it');
+    assert.deepEqual(errors, []);
+  });
+
+  test('joining, when the automatic sign-in fails, sends you to Sign in (the invite is not wasted again)', async () => {
+    const { page, errors } = await chatApp(env);
+    await openChat(page);
+    await page.click('.chat-seg-btn >> text=I have an invite');
+    await page.fill('.chat-form input[name=invite]', 'JOINME23');
+    await page.fill('.chat-form input[name=username]', 'erin');
+    await page.fill('.chat-form input[name=new-password]', 'erinpass1');
+    await backend(page, () => { window.__fakeChat.failNext.set('auth.signIn', {}); });
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForSelector('.chat-note >> text=Your account is ready');
+    assert.equal(await page.getAttribute('.chat-seg-btn:has-text("Sign in")', 'aria-selected'), 'true');
+    assert.equal(await page.inputValue('.chat-form input[name=username]'), 'erin', 'username filled in');
+    await page.fill('.chat-form input[name=password]', 'erinpass1');
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForSelector('.chat-panel[data-screen=home]');
+    assert.deepEqual(errors, []);
+  });
+
+  test('after a long time away, every message that arrived shows (not just the newest page)', async () => {
+    const { page, errors } = await chatApp(env, { seed: { live: false } });
+    await signIn(page);
+    const cid = await bobWrites(page, 'start');
+    await page.waitForSelector('.chat-row', { timeout: 15000 });
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=start');
+    await page.click('.chat-close');
+    await backend(page, (c) => { const bob = window.__fakeChat.as('bob'); for (let i = 1; i <= 70; i++) bob.rpc('send_message', { p_conversation: c, p_body: `catch-up ${i}` }); }, cid);
+    await openChat(page);
+    await page.waitForSelector('.cm-msg >> text="catch-up 70"');
+    const texts = await page.$$eval('.cm-msg .cm-text', (els) => els.map((e) => e.textContent));
+    for (const n of [1, 2, 20, 21, 50, 69, 70]) assert.ok(texts.includes(`catch-up ${n}`), `message ${n} is there`);
+    assert.equal(texts.length, 71);
+    assert.deepEqual(errors, []);
+  });
+
+  test('closing chat drops a "send this art" that was never sent', async () => {
+    const { page, errors } = await chatApp(env);
+    await page.click('.card[data-id="cat-1"] .card-title');
+    await page.waitForSelector('#lightbox.open');
+    await page.click('#lb-send');
+    await page.waitForSelector('.chat-auth >> text=Sign in to send');
+    await page.click('.chat-close');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#lightbox', { state: 'hidden' });
+    await openChat(page);
+    await page.waitForSelector('.chat-auth');
+    assert.doesNotMatch(await page.textContent('.chat-auth'), /Sign in to send/);
+    assert.deepEqual(errors, []);
+  });
+
+  test('admins cannot reset or remove another admin until its admin rights are removed', async () => {
+    const { page, errors } = await chatApp(env);
+    await backend(page, () => { const f = window.__fakeChat; f.profiles.get(f.idOf('dave')).is_admin = true; });
+    await signIn(page);
+    await page.click('.chat-settings-btn');
+    await inPanel(page, 'Open admin');
+    await page.click('.chat-seg-btn >> text=Members');
+    await page.click('.chat-person:has-text("@dave") button:text-is("Remove")');
+    await page.click('.chat-dialog-buttons button:text-is("Remove member")');
+    await toast(page, /remove their admin rights first/);
+    assert.ok(await backend(page, () => !!window.__fakeChat.idOf('dave')), 'dave is still a member');
     assert.deepEqual(errors, []);
   });
 

@@ -137,10 +137,13 @@ async function adminAction(action: string, req: Request, body: any, base: string
       ? 'You can\'t remove yourself'
       : 'Change your own password from your chat settings');
   }
-  const memberRes = await fetchFn(`${base}/rest/v1/profiles?id=eq.${userId}&select=id`, {
+  const memberRes = await fetchFn(`${base}/rest/v1/profiles?id=eq.${userId}&select=id,is_admin`, {
     headers: { ...keyHeaders(key), Accept: 'application/json' },
   });
-  if (!memberRes.ok || !((await readJson(memberRes)) ?? []).length) return fail(404, 'No such member');
+  const member = memberRes.ok ? ((await readJson(memberRes)) ?? [])[0] : null;
+  if (!member) return fail(404, 'No such member');
+  // one admin can't take over or delete another: remove their admin rights first
+  if (member.is_admin) return fail(400, 'They are an admin — remove their admin rights first');
 
   if (action === 'reset_password') {
     const password = String(body?.password ?? '');
@@ -172,10 +175,13 @@ export async function handle(req: Request, env: Env, fetchFn: FetchFn = fetch): 
   let key: string;
   try { key = serverKey(env); } catch { return fail(500, 'Chat is not set up yet'); }
   if (!base) return fail(500, 'Chat is not set up yet');
-  const len = Number(req.headers.get('Content-Length') ?? '0');
-  if (len > 8192) return fail(413, 'Too much data');
+  const MAX = 8192;
+  if (Number(req.headers.get('Content-Length') ?? '0') > MAX) return fail(413, 'Too much data');
+  let raw: string;
+  try { raw = await req.text(); } catch { return fail(400, 'Bad request'); }
+  if (raw.length > MAX) return fail(413, 'Too much data');   // also when no length was sent
   let body: any;
-  try { body = await req.json(); } catch { return fail(400, 'Bad request'); }
+  try { body = JSON.parse(raw); } catch { return fail(400, 'Bad request'); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'Bad request');
   try {
     const action = String(body.action ?? '');

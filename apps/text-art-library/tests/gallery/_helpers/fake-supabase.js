@@ -22,7 +22,7 @@
     users: new Map(), profiles: new Map(), invites: new Map(),
     friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
     nextId: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
-    revoked: new Set(), failNext: new Map(),
+    revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply
   };
   window.__fakeChat = db;
 
@@ -72,6 +72,10 @@
 
   /* ---------- the database functions ---------- */
   const RPC = {
+    my_profile(me) {
+      const p = db.profiles.get(me);
+      return p ? [{ id: p.id, username: p.username, display_name: p.display_name, is_admin: p.is_admin }] : [];
+    },
     set_display_name(me, { p_name }) { requireMember(me); db.profiles.get(me).display_name = String(p_name ?? '').trim().slice(0, 40) || null; },
     my_friends(me) {
       return db.friendships.filter((f) => f.a === me || f.b === me).map((f) => {
@@ -84,10 +88,12 @@
     },
     send_friend_request(me, { p_username }) {
       requireMember(me);
+      db.friendRequests = (db.friendRequests || 0) + 1;
+      if (db.friendRequests > 30) throw fail('Too many tries — please wait a while and try again', '54000');
       const them = profileByName(String(p_username ?? '').trim().toLowerCase());
-      if (!them) throw fail('No member with that username', 'P0002');
-      if (them.id === me) throw fail('That is you', '22023');
-      if (blockedBetween(me, them.id)) throw fail('You can\'t add this member', '42501');
+      if (!them) return 'not_found';
+      if (them.id === me) return 'self';
+      if (blockedBetween(me, them.id)) return 'blocked';
       const f = friendship(me, them.id);
       if (f) {
         if (f.status === 'accepted') return 'already_friends';
@@ -248,7 +254,8 @@
       if (p_message === null && p_user === null) throw fail('Nothing to report', '22023');
       const msg = p_message !== null ? db.messages.find((m) => m.id === p_message) : null;
       if (p_message !== null && (!msg || !isMember(msg.conversation_id, me))) throw fail('You can only report messages in your chats', '42501');
-      db.reports.push({ id: db.reports.length + 1, reporter: me, message_id: p_message, reported_user: p_user || (msg?.sender_id), reason: String(p_reason ?? '').trim() || null, created_at: iso(), resolved_at: null });
+      db.reports.push({ id: db.reports.length + 1, reporter: me, message_id: p_message, reported_user: p_user || (msg?.sender_id), reason: String(p_reason ?? '').trim() || null, created_at: iso(), resolved_at: null,
+        message_body: msg ? msg.body : null, message_art_title: msg ? msg.art_title : null });   // a copy, like the database keeps
     },
     admin_create_invite(me, { p_note = null, p_days = 14 }) {
       requireAdmin(me);
@@ -266,7 +273,7 @@
     admin_list_members(me) { requireAdmin(me); return [...db.profiles.values()].map((p) => ({ ...p })); },
     admin_set_admin(me, { p_user, p_on }) {
       requireAdmin(me);
-      if (!p_on && p_user === me && [...db.profiles.values()].filter((p) => p.is_admin).length <= 1) throw fail('You are the only admin', '22023');
+      if (!p_on && [...db.profiles.values()].filter((p) => p.is_admin && p.id !== p_user).length < 1) throw fail('Frostline chat needs at least one admin', '22023');
       const p = db.profiles.get(p_user);
       if (!p) throw fail('No such member', 'P0002');
       p.is_admin = !!p_on;
@@ -275,7 +282,7 @@
       requireAdmin(me);
       return db.reports.slice().reverse().map((r) => {
         const m = r.message_id !== null ? db.messages.find((x) => x.id === r.message_id) : null;
-        return { id: r.id, created_at: r.created_at, reason: r.reason, reporter_username: db.profiles.get(r.reporter)?.username ?? null, reported_user: r.reported_user, reported_username: db.profiles.get(r.reported_user)?.username ?? null, message_id: r.message_id, message_body: m ? m.body : null, message_art_title: m ? m.art_title : null, message_deleted: !!(m?.deleted_at), resolved_at: r.resolved_at };
+        return { id: r.id, created_at: r.created_at, reason: r.reason, reporter_username: db.profiles.get(r.reporter)?.username ?? null, reported_user: r.reported_user, reported_username: db.profiles.get(r.reported_user)?.username ?? null, message_id: r.message_id, message_body: r.message_body ?? (m ? m.body : null), message_art_title: r.message_art_title ?? (m ? m.art_title : null), message_deleted: r.message_id !== null && (!m || !!m.deleted_at), resolved_at: r.resolved_at };
       });
     },
     admin_resolve_report(me, { p_report }) { requireAdmin(me); const r = db.reports.find((x) => x.id === p_report); if (r && !r.resolved_at) r.resolved_at = iso(); },
@@ -327,6 +334,10 @@
         onAuthStateChange: (cb) => { listeners.add(cb); return { data: { subscription: { unsubscribe: () => listeners.delete(cb) } } }; },
         signInWithPassword: async ({ email, password }) => {
           db.calls.push({ name: 'auth.signIn', email });
+          if (db.failNext.has('auth.signIn')) {
+            db.failNext.delete('auth.signIn');
+            return { data: { user: null, session: null }, error: { message: 'Failed to fetch', status: 0 } };
+          }
           const u = [...db.users.values()].find((x) => x.email === email && x.password === password);
           if (!u) return { data: { user: null, session: null }, error: { message: 'Invalid login credentials', status: 400, code: 'invalid_credentials' } };
           const session = { access_token: `tok-${uuid()}`, refresh_token: `ref-${uuid()}`, user: { id: u.id, email: u.email } };
@@ -334,7 +345,12 @@
           fire('SIGNED_IN', session);
           return { data: { user: session.user, session }, error: null };
         },
-        signOut: async () => { localStorage.removeItem(storageKey); fire('SIGNED_OUT', null); return { error: null }; },
+        signOut: async (o) => {
+          db.calls.push({ name: 'auth.signOut', scope: o?.scope || 'global' });   // supabase-js default: every device
+          localStorage.removeItem(storageKey);
+          fire('SIGNED_OUT', null);
+          return { error: null };
+        },
         updateUser: async ({ password }) => {
           const uid = currentUid();
           if (!uid) return { data: null, error: { message: 'Auth session missing!', status: 401 } };
@@ -345,7 +361,9 @@
         refreshSession: async () => (currentUid() ? { data: { session: readSession() }, error: null } : { data: null, error: { message: 'Invalid Refresh Token', status: 400 } }),
       },
       rpc: (name, args) => {
-        try { return ok(runRpc(currentUid(), name, args)); } catch (e) { return bad(e); }
+        const run = () => { try { return ok(runRpc(currentUid(), name, args)); } catch (e) { return bad(e); } };
+        const wait = db.delay[name];
+        return wait ? new Promise((r) => setTimeout(() => r(run()), wait)) : run();
       },
       from: (table) => {
         const q = { filters: [] };
@@ -422,6 +440,7 @@
     const target = String(body.userId || '');
     if (target === session.user.id) return reply(400, { error: 'Not on yourself' });
     if (!db.profiles.has(target)) return reply(404, { error: 'No such member' });
+    if (db.profiles.get(target).is_admin) return reply(400, { error: 'They are an admin — remove their admin rights first' });
     if (body.action === 'reset_password') {
       if (String(body.password || '').length < 8) return reply(400, { error: 'Passwords need at least 8 characters', field: 'password' });
       db.users.get(target).password = body.password;

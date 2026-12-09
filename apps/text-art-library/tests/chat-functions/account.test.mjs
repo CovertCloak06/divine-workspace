@@ -55,7 +55,8 @@ function fakeSupabase({ key = SECRET } = {}) {
     }
     if (u.pathname === '/rest/v1/profiles') {
       const rows = [...db.profiles.values()].filter((p) => (eq('id') ? p.id === eq('id') : p.username === eq('username')));
-      return reply(200, rows.map((p) => (u.searchParams.get('select') === 'is_admin' ? { is_admin: p.is_admin } : { id: p.id })));
+      const cols = (u.searchParams.get('select') || 'id').split(',');
+      return reply(200, rows.map((p) => Object.fromEntries(cols.map((c) => [c, p[c]]))));
     }
     if (u.pathname === '/auth/v1/admin/users' && method === 'POST') {
       const b = JSON.parse(init.body);
@@ -209,6 +210,31 @@ test('an admin can remove a member, but not themselves', async () => {
   const notAdmin = await call({ action: 'remove_member', userId: ADMIN }, { token: 'member-token' });
   assert.equal(notAdmin.res.status, 403);
   assert.equal(notAdmin.sb.db.users.has(ADMIN), true);
+});
+
+test('an admin cannot reset or remove another admin (demote them first)', async () => {
+  const sb = fakeSupabase();
+  const other = '00000000-0000-4000-8000-00000000000c';
+  sb.db.profiles.set(other, { id: other, username: 'carol', is_admin: true });
+  sb.db.users.set(other, { id: other, email: `carol@${EMAIL_DOMAIN}`, password: 'carolpass' });
+  let r = await call({ action: 'reset_password', userId: other, password: 'newpass123' }, { token: 'admin-token', sb });
+  assert.equal(r.res.status, 400);
+  assert.match(r.data.error, /admin rights first/);
+  r = await call({ action: 'remove_member', userId: other }, { token: 'admin-token', sb });
+  assert.equal(r.res.status, 400);
+  assert.equal(sb.db.users.get(other).password, 'carolpass');
+  assert.ok(sb.db.users.has(other));
+});
+
+test('the size limit holds even when no length header is sent', async () => {
+  const sb = fakeSupabase();
+  const big = JSON.stringify({ action: 'signup', invite: 'GOODCODE', username: 'zed', password: 'x'.repeat(9000) });
+  const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(big)); c.close(); } });
+  const req = new Request(`${BASE}/x`, { method: 'POST', body: stream, duplex: 'half' });
+  assert.equal(req.headers.get('Content-Length'), null);
+  const res = await handle(req, ENV, sb.fetchFn);
+  assert.equal(res.status, 413);
+  assert.equal(sb.db.calls.length, 0);
 });
 
 test('bad requests and upstream failures get plain answers', async () => {

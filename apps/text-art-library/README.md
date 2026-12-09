@@ -181,6 +181,21 @@ right of the header opens it; it shows a red count for unread messages and frien
   The Supabase library (`vendor/supabase-js-2.119.2.min.js`, see `vendor/README.md`) and the chat
   screens download only when someone opens chat — or quietly for a member already signed in on that
   device, for the badge. Everything a member typed is put on the page as text, never as HTML.
+- **Rules worth knowing:**
+  - The very first invite code was made directly in the database (there is no admin yet to make
+    one); the person who uses it becomes the admin. After that, admins make invites in the app.
+  - "Sign out of chat" signs out *this device* only. An admin password reset signs that member out
+    everywhere (checked on the live project).
+  - Members can't see who is an admin. There is always at least one admin, and an admin can't reset
+    the password of — or remove — another admin until that admin's rights are removed.
+  - Limits: 30 messages a minute and 300,000 characters an hour per member; 30 friend requests
+    (or username look-ups) and 20 new groups an hour; 20 reports an hour; 50 unused invites at a time.
+  - A report keeps a copy of the reported message, so deleting it afterwards doesn't hide it from admins.
+  - Someone added to a group can read the group's earlier messages.
+- **Database updates:** `supabase/migrations/20261209000000_chat.sql` (the chat) and
+  `20261209010000_chat_hardening.sql` (the review fixes: limits that can't be dodged, report copies,
+  strong random invite codes, admin flag hidden, one-time admin bootstrap, a capped live-update feed).
+  Both are applied to the project; apply new files in order (Supabase dashboard → SQL, or the CLI).
 - **Live updates:** messages arrive instantly over a WebSocket where the network allows it; if that
   can't connect, the chat checks every 4 seconds in an open conversation (every 12 s on the lists,
   every 60 s in the background) — still works, just a little slower.

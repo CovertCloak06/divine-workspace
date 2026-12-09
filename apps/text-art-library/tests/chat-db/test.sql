@@ -89,10 +89,13 @@ select set_config('request.jwt.claim.sub', :'alice', false);
 set role authenticated;
 select t.ok(public.send_friend_request(' BOB ') = 'requested', 'alice asks bob (username is case/space tolerant)');
 select t.ok(public.send_friend_request('bob') = 'already_requested', 'asking twice is harmless');
-select t.raises($$select public.send_friend_request('nobody')$$, 'no member', 'unknown username');
-select t.raises($$select public.send_friend_request('alice')$$, 'that is you', 'cannot befriend yourself');
+select t.ok(public.send_friend_request('nobody') = 'not_found', 'unknown username (answered, and counted)');
+select t.ok(public.send_friend_request('alice') = 'self', 'cannot befriend yourself');
 select t.ok((select count(*) from public.profiles) = 4, 'alice is the admin, so she can see every member');
 select t.raises($$update public.profiles set is_admin = true$$, 'permission denied', 'members cannot change profiles directly');
+select t.raises($$select is_admin from public.profiles$$, 'permission denied', 'members cannot read who is an admin');
+select t.ok((select is_admin from public.my_profile()), 'but each member can read their own admin flag');
+select t.ok((select count(*) from (select id, username, display_name, created_at from public.profiles) x) >= 1, 'names are still readable');
 select t.raises($$insert into public.friendships values (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'accepted')$$,
                 'permission denied', 'members cannot write friendships directly');
 select public.send_friend_request('carol');
@@ -179,7 +182,9 @@ select set_config('request.jwt.claim.sub', :'alice', false);
 set role authenticated;
 select t.ok((select count(*) from public.my_friends() where username = 'bob') = 0, 'blocking ends the friendship');
 select t.raises(format('select public.send_message(%L, %L)', :'dm', 'hello?'), 'can''t message', 'a blocked member cannot write');
-select t.raises($$select public.send_friend_request('bob')$$, 'can''t add', 'a blocked member cannot ask again');
+select t.ok(public.send_friend_request('bob') = 'blocked', 'a blocked member cannot ask again');
+select t.ok((select count(*) from public.friendships where :'bob'::uuid in (user_a, user_b) and :'alice'::uuid in (user_a, user_b)) = 0,
+            'and no request was made');
 select t.ok((select count(*) from public.blocks) = 0, 'alice cannot see who blocked her');
 reset role;
 -- Even if a friendship somehow survived the block (it can't through the app), the block wins.
@@ -289,6 +294,15 @@ select public.report(:bad, null, 'rude');
 reset role;
 select set_config('request.jwt.claim.sub', :'bob', false);
 set role authenticated;
+select public.delete_message(:bad);
+reset role;
+select set_config('request.jwt.claim.sub', :'alice', false);
+set role authenticated;
+select t.ok((select message_body = 'report me' and message_deleted from public.admin_list_reports() where message_id = :bad),
+            'the reported message stays visible to admins even after its sender deleted it');
+reset role;
+select set_config('request.jwt.claim.sub', :'bob', false);
+set role authenticated;
 select t.raises('select public.admin_list_reports()', 'admins only', 'members cannot read reports');
 select t.raises($$select public.admin_create_invite('x')$$, 'admins only', 'members cannot make invites');
 select t.raises('select public.admin_list_members()', 'admins only', 'members cannot list everyone');
@@ -299,7 +313,7 @@ select set_config('request.jwt.claim.sub', :'alice', false);
 set role authenticated;
 select t.ok((select reported_username from public.admin_list_reports() where message_id = :bad) = 'bob', 'the admin sees the report');
 select public.admin_delete_message(:bad);
-select t.ok((select message_deleted from public.admin_list_reports() where message_id = :bad), 'the admin removed the reported message');
+select t.ok((select message_deleted from public.admin_list_reports() where message_id = :bad), 'the reported message is gone from the chat');
 select public.admin_resolve_report((select id from public.admin_list_reports() where message_id = :bad));
 select public.admin_create_invite('for frank', 7) as code \gset
 select t.ok(:'code' ~ '^[A-HJ-NP-Z2-9]{8}$', 'invite codes are 8 easy-to-read characters');
@@ -309,7 +323,7 @@ select public.admin_revoke_invite(:'code2');
 select t.ok((select count(*) from public.admin_list_members()) = 4, 'the admin lists every member');
 select public.admin_set_admin(:'bob', true);
 select public.admin_set_admin(:'bob', false);
-select t.raises(format('select public.admin_set_admin(%L, false)', :'alice'), 'only admin', 'the last admin cannot step down');
+select t.raises(format('select public.admin_set_admin(%L, false)', :'alice'), 'at least one admin', 'the last admin cannot step down');
 reset role;
 set role supabase_auth_admin;
 select t.signup(:'frank', 'frank', :'code');
@@ -354,6 +368,62 @@ set role authenticated;
 select t.raises($$select public.send_friend_request('carol')$$, 'sign in first', 'a removed member''s leftover login does nothing');
 select t.ok((select count(*) from public.profiles) = 0, 'and can see no one');
 reset role;
+
+\echo '# hardening: limits that cannot be dodged, bounded feeds, one-time admin bootstrap'
+select set_config('request.jwt.claim.sub', :'carol', false);
+set role authenticated;
+-- asking and cancelling 30 times uses up the hour's friend requests (cancelling does not refund)
+select set_config('t.dave', :'dave', false);
+do $$ begin
+  for i in 1..30 loop
+    perform public.send_friend_request('dave');
+    perform public.remove_friend(current_setting('t.dave')::uuid);
+  end loop;
+end $$;
+select t.raises($$select public.send_friend_request('dave')$$, 'too many tries', 'cancel-and-resend cannot get around the friend-request limit');
+reset role;
+select count(*) from public.action_log;    -- (rows exist only while they count)
+select set_config('request.jwt.claim.sub', :'frank', false);
+set role authenticated;
+select t.raises($$select count(public.send_message(gen_random_uuid(), 'x'))$$, 'not in this chat', 'sending into a chat you are not in still fails first');
+reset role;
+-- the live-update feed keeps at most 200 events per member
+select public.notify(:'frank'::uuid, 'friends') from generate_series(1, 260);
+select t.ok((select count(*) from public.events where user_id = :'frank'::uuid) = 200, 'the live-update feed is capped at 200 per member');
+-- characters per hour are capped too (count limit aside)
+insert into public.friendships (user_a, user_b, requested_by, status)
+values (least(:'carol'::uuid, :'frank'::uuid), greatest(:'carol'::uuid, :'frank'::uuid), :'carol', 'accepted');
+select set_config('request.jwt.claim.sub', :'frank', false);
+set role authenticated;
+select public.start_dm(:'carol') as fdm \gset
+select count(public.send_message(:'fdm', null, 'big', 'Big', repeat('#', 20000))) from generate_series(1, 15);
+select t.raises(format('select public.send_message(%L, null, %L, %L, %L)', :'fdm', 'big', 'Big', repeat('#', 20000)),
+                'a lot of sending', 'no more than 300,000 characters an hour');
+reset role;
+-- groups per hour
+select set_config('request.jwt.claim.sub', :'frank', false);
+set role authenticated;
+select count(public.create_group('g' || g, array[:'carol']::uuid[])) from generate_series(1, 20) g;
+select t.raises(format('select public.create_group(%L, array[%L]::uuid[])', 'one more', :'carol'), 'too many tries', 'no more than 20 new groups an hour');
+reset role;
+-- the "first account becomes admin" rule fires once, even if every profile is later removed
+delete from auth.users;
+insert into public.invites (code) values ('AFTERALL');
+set role supabase_auth_admin;
+select t.signup(gen_random_uuid(), 'newcomer', 'AFTERALL');
+reset role;
+select t.ok(not (select is_admin from public.profiles where username = 'newcomer'), 'an empty member list does not make the next person admin');
+-- invite codes come from the strong random source (32 letters, 8 long, all different)
+insert into public.chat_meta (key, value) values ('test', 'x');
+update public.profiles set is_admin = true where username = 'newcomer';
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'newcomer'), false);
+set role authenticated;
+select t.ok((select count(distinct c) = 40 and bool_and(c ~ '^[A-HJ-NP-Z2-9]{8}$')
+               from (select public.admin_create_invite('batch', 1) as c from generate_series(1, 40)) x),
+            'forty fresh invite codes: all different, all readable');
+reset role;
+select t.ok(not has_table_privilege('authenticated', 'public.action_log', 'select'), 'members cannot see the action log');
+select t.ok(not has_table_privilege('authenticated', 'public.chat_meta', 'select'), 'members cannot see chat settings');
 
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text)', 'execute'), 'anon cannot call send_message');
