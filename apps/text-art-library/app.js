@@ -739,7 +739,9 @@ function paintLike(btn, on) {
   btn.setAttribute('aria-label', msg);
   btn.title = msg;
   const label = btn.querySelector('.act-label');
-  if (label) label.textContent = on ? 'liked' : 'like';
+  // wos122: the caption names the feature it feeds — Favorites (the filled, glowing
+  // thumbs-up and the button's spoken name tell whether this one is saved).
+  if (label) label.textContent = 'favorite';
 }
 
 function onLikeClick(p, btn) {
@@ -757,7 +759,7 @@ function onLikeClick(p, btn) {
     try {
       if (!localStorage.getItem(LIKED_HINT_KEY)) {
         localStorage.setItem(LIKED_HINT_KEY, '1');
-        showToast('Saved to Favorites — top right ↗', 2800);
+        showToast('Saved to Favorites', 2400);
       }
     } catch { /* storage blocked — the button state already shows it worked */ }
   }
@@ -767,9 +769,9 @@ function onLikeClick(p, btn) {
   syncActiveThemeChip();
 }
 
-/* wos120: Favorites is its OWN BUTTON in the header (top-right, mirroring the
- * menu button top-left) — not a tab in the theme strip. Always present so the
- * feature is discoverable; a small count badge appears once something is saved.
+/* wos120/wos122: Favorites is its OWN BUTTON — at the bottom of the search panel,
+ * with its thumbs-up and its name — not a tab in the theme strip. Always present so
+ * the feature is discoverable; a small count badge appears once something is saved.
  * Tapping it opens the favorites section; tapping it again (or the ✕ on the
  * active pill) goes back to All. Called from render() via syncFlaggedTab(),
  * from setActiveTag(), and whenever a like changes. */
@@ -791,9 +793,8 @@ function syncFavoritesButton() {
   btn.title = msg;
 }
 els.btnFavorites?.addEventListener('click', () => {
+  // the gallery is right under the panel this button sits in — no scrolling needed
   setActiveTag(state.activeTag === '__favs' ? 'all' : '__favs');
-  // The gallery sits right under the header; make sure it is what is on screen.
-  if (state.activeTag === '__favs') window.scrollTo({ top: 0, behavior: 'smooth' });
 });
 
 // Another open tab of the app changed the list — pick it up.
@@ -1915,35 +1916,8 @@ function render() {
   }
   els.grid.innerHTML = '';
   for (const p of list) els.grid.appendChild(renderCard(p));
-  syncFooterFit();   // wos120
 }
 
-/* ============ wos120: card footer — one row, or the thumbs-up above ============
- * Copy · thumbs-up · flag share ONE row when they fit. When they cannot (a narrow phone,
- * a larger text-size setting) the thumbs-up takes its own row above, so Copy and the flag
- * stay together on the bottom row, in the two bottom corners. style.css does this from the
- * footer's width in em of its own text size — right when a text-size setting scales the
- * computed sizes — but a phone can also enlarge the glyphs WITHOUT changing that em, and
- * web fonts that load late change the widths too. So the decision is ALSO made from the
- * REAL widths: every footer has the same room and the same three controls, so measuring
- * one footer answers for the whole grid (a class on the grid). */
-const FOOTER_GAP_PX = 2;   // keep in step with the footer's column gap in style.css
-function syncFooterFit() {
-  const grid = els.grid;
-  const f = grid && grid.querySelector('.card-footer');
-  if (!f) return;
-  const w = (sel) => { const e = f.querySelector(sel); return e ? e.offsetWidth : 0; };
-  const need = w('.copy-btn') + w('.like-btn') + w('.flag-corner') + 2 * FOOTER_GAP_PX + 1;
-  grid.classList.toggle('footer-tight', need > f.clientWidth);
-}
-let _footerFitFrame = 0;
-function syncFooterFitSoon() {
-  if (_footerFitFrame) return;
-  _footerFitFrame = requestAnimationFrame(() => { _footerFitFrame = 0; syncFooterFit(); });
-}
-window.addEventListener('resize', syncFooterFitSoon);
-window.addEventListener('orientationchange', syncFooterFitSoon);
-if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncFooterFitSoon);
 
 function renderCard(p) {
   const card = document.createElement('article');
@@ -2091,12 +2065,10 @@ function renderCard(p) {
   // compatibility. (wos107: no card risk badge either — the verdict lives in
   // the lightbox game view and the copy toast.)
 
-  // wos120: footer order is Copy (bottom-LEFT corner) · thumbs-up (middle) ·
-  // flag (bottom-RIGHT corner). DOM order == visual order so keyboard Tab goes
-  // the way the eye does. Each control sits in its own cell: the cells share the
-  // row, each one never narrower than its control, and the last cell drops to a
-  // second row (still in its corner) instead of overlapping when text is scaled
-  // up or the phone is narrow.
+  // wos122: the footer is the Copy PILL on top (centred), then the thumbs-up in the
+  // bottom-LEFT corner and the flag in the bottom-RIGHT corner. DOM order == visual
+  // order (Copy, thumbs-up, flag), so keyboard Tab goes the way the eye does. Each
+  // control sits in its own cell (style.css: the Copy cell takes a whole row).
   const fcell = (kind, el) => {
     const c = document.createElement('div');
     c.className = 'fcell fcell-' + kind;
@@ -2104,7 +2076,7 @@ function renderCard(p) {
     footer.appendChild(c);
   };
 
-  // copy (left corner). Text-only so the glyph can't change the footer height.
+  // copy — the pill on top. Text-only so the glyph can't change the footer height.
   const copy = document.createElement('button');
   copy.className = 'copy-btn';
   copy.textContent = 'Copy';
@@ -2114,7 +2086,7 @@ function renderCard(p) {
   });
   fcell('copy', copy);
 
-  // wos119: thumbs-up — saves this art to the visitor's Favorites.
+  // wos119: thumbs-up (bottom-left corner) — saves this art to the visitor's Favorites.
   const like = document.createElement('button');
   like.type = 'button';
   like.className = 'like-btn card-act';
@@ -2816,7 +2788,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos121';
+const APP_VERSION = 'wos122';
 
 function captureFeedbackContext() {
   let editorState = 'locked';

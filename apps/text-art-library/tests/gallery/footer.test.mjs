@@ -27,21 +27,23 @@ function setTextScale({ scale, mode }) {
       el.style.setProperty('font-size', `${parseFloat(el.dataset.fs0) * scale}px`, 'important');
     }
   }
-  window.dispatchEvent(new Event('resize'));   // the page re-measures its footers on a resize
+  window.dispatchEvent(new Event('resize'));
 }
 const MODES = ['all', 'controls'];
 const settle = (page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-/* Runs in the page: the problems found on EVERY card in the grid (an empty list = all clear). */
-function problems({ width, scale }) {
+/* Runs in the page: the problems found on EVERY card in the grid (an empty list = all clear).
+ * The arrangement (wos122): the Copy PILL on top, centred; below it the thumbs-up in the bottom-LEFT
+ * corner and the flag in the bottom-RIGHT corner. */
+function problems({ width = 1100, scale = 1 } = {}) {
+  // On the very narrowest phones (<=340px) at the very largest text (150%) the two captioned
+  // controls cannot sit side by side; the flag then drops just below the thumbs-up (still in the
+  // right corner, still overlapping nothing). Everywhere else they share the bottom row.
+  const mustShareRow = !(width <= 340 && scale >= 1.5);
   const R = (e) => { const b = e.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom }; };
   const hit = (a, b) => a.l < b.r - 0.5 && b.l < a.r - 0.5 && a.t < b.b - 0.5 && b.t < a.b - 0.5;
   const sameRow = (a, b) => Math.abs((a.t + a.b) / 2 - (b.t + b.b) / 2) < 6;
-  // Narrowest screens at which Copy and the flag are still expected to share the BOTTOM row, by text size.
-  // (Below that even the two of them do not fit side by side, and a third row is the last-resort fallback.)
-  const expectRow = (width >= (scale <= 1.15 ? 320 : scale <= 1.3 ? 340 : 360));
   const out = [];
-  const kinds = { single: 0, stacked: 0, other: 0 };
   let flagged = 0;
   const cards = [...document.querySelectorAll('.grid .card')];
   for (const c of cards) {
@@ -62,20 +64,13 @@ function problems({ width, scale }) {
     }
     if (fr.l < cr.l + parseFloat(cs.borderLeftWidth) - 0.6 || fr.r > cr.r - parseFloat(cs.borderRightWidth) + 0.6
         || fr.b > cr.b - parseFloat(cs.borderBottomWidth) + 0.6) why.push('the footer is outside the card border');
-    if (Math.abs(copy.l - fr.l) > 1.2) why.push('Copy is not at the left edge');
-    if (Math.abs(fr.r - flag.r) > 1.2) why.push('the flag is not at the right edge');
-    // which arrangement is this?
-    let kind = 'other';
-    if (sameRow(copy, like) && sameRow(like, flag)) {
-      kind = 'single';
-      if (!(copy.r <= like.l + 0.5 && like.r <= flag.l + 0.5)) why.push('in one row the thumbs-up is not between Copy and the flag');
-    } else if (sameRow(copy, flag) && like.b <= copy.t + 4) {
-      kind = 'stacked';
-    }
-    kinds[kind]++;
-    // the point of the exercise: Copy and the flag are BOTH on the bottom row, in the two bottom corners
-    if (expectRow && !sameRow(copy, flag)) why.push('Copy and the flag are not on the same bottom row');
-    if (expectRow && flag.b < like.b - 0.5) why.push('the thumbs-up sits below the flag');
+    // the arrangement itself
+    if (copy.b > Math.min(like.t, flag.t) + 0.5) why.push('Copy is not ABOVE the thumbs-up and the flag');
+    if (Math.abs((copy.l + copy.r) / 2 - (fr.l + fr.r) / 2) > 1.5) why.push('Copy is not centred');
+    if (mustShareRow && !sameRow(like, flag)) why.push('the thumbs-up and the flag are not on the same (bottom) row');
+    if (Math.abs(like.l - fr.l) > 1.2) why.push('the thumbs-up is not in the bottom-left corner');
+    if (Math.abs(fr.r - flag.r) > 1.2) why.push('the flag is not in the bottom-right corner');
+    if (Math.abs(fr.b - Math.max(like.b, flag.b)) > 1.2) why.push('the thumbs-up / flag row is not at the bottom');
     for (const el of f.querySelectorAll('*')) {
       const pos = getComputedStyle(el).position;
       if (pos === 'absolute' || pos === 'fixed') { why.push(`${el.className} is positioned ${pos}`); break; }
@@ -87,7 +82,7 @@ function problems({ width, scale }) {
     if (getComputedStyle(c.querySelector('.flag-label')).display === 'none') why.push('the flag caption is hidden');
     if (why.length) out.push({ id: c.dataset.id, why });
   }
-  return { problems: out, cards: cards.length, flagged, kinds };
+  return { problems: out, cards: cards.length, flagged };
 }
 
 siteSuite('card footer', (env) => {
@@ -95,7 +90,7 @@ siteSuite('card footer', (env) => {
 
   for (const width of WIDTHS) {
     for (const editor of [false, true]) {
-      test(`${width}px, ${editor ? 'editor' : 'visitor'}: Copy left, flag right, nothing overlaps (flagged and not, text up to 150%, both ways a phone can enlarge it)`, async () => {
+      test(`${width}px, ${editor ? 'editor' : 'visitor'}: Copy pill on top, thumbs-up and flag in the bottom corners, nothing overlaps (flagged and not, text up to 150%)`, async () => {
         env.reset();
         flagSome();
         const { page, errors } = await env.app({ width, height: 900, unlocked: editor });
@@ -114,51 +109,8 @@ siteSuite('card footer', (env) => {
     }
   }
 
-  test('on a normal phone at normal text the three controls share ONE row (the footer stays short)', async () => {
-    env.reset();
-    flagSome();
-    for (const width of [360, 390, 412, 600, 1100]) {
-      const { page, ctx } = await env.app({ width, height: 900, unlocked: false });
-      const r = await page.evaluate(problems, { width, scale: 1 });
-      assert.equal(r.kinds.single, r.cards, `${width}px: ${JSON.stringify(r.kinds)}`);
-      await ctx.close();
-    }
-  });
 
-  test('when text is bigger and the three cannot share a row, the THUMBS-UP moves up — Copy and the flag stay at the bottom corners', async () => {
-    env.reset();
-    flagSome();
-    // (the em-based CSS rule is deliberately a little conservative, so with 'all' it also stacks a bit earlier than
-    //  strictly needed; with 'controls' only the measured switch can stack, and it stacks exactly when the controls do not fit)
-    const PAIRS = {
-      all: [[360, 1.15], [360, 1.3], [390, 1.3], [412, 1.3], [412, 1.5], [340, 1.3], [768, 1.5]],
-      controls: [[360, 1.15], [360, 1.3], [340, 1.3], [390, 1.5], [768, 1.5]],
-    };
-    for (const mode of MODES) {
-      for (const [width, scale] of PAIRS[mode]) {
-        const { page, ctx } = await env.app({ width, height: 900, unlocked: false });
-        await page.evaluate(setTextScale, { scale, mode });
-        await settle(page);
-        const r = await page.evaluate(problems, { width, scale });
-        assert.equal(r.kinds.stacked, r.cards, `${width}px at ${scale}x (${mode}): ${JSON.stringify(r.kinds)}`);
-        assert.deepEqual(r.problems, []);
-        await ctx.close();
-      }
-    }
-  });
 
-  test('the page measures the real widths: a text-size change that leaves em alone still stacks the footer, and undoing it un-stacks', async () => {
-    env.reset();
-    const { page } = await env.app({ width: 360, height: 900, unlocked: false });
-    const tight = () => page.$eval('#grid', (g) => g.classList.contains('footer-tight'));
-    assert.equal(await tight(), false, 'normal text on a normal phone: one row');
-    await page.evaluate(setTextScale, { scale: 1.3, mode: 'controls' });
-    await settle(page);
-    assert.equal(await tight(), true, 'bigger glyphs, same em: measured, so stacked');
-    await page.evaluate(setTextScale, { scale: 1, mode: 'controls' });
-    await settle(page);
-    assert.equal(await tight(), false, 'back to normal: one row again');
-  });
 
   test('flagging a card as the editor does not move Copy or change the footer height', async () => {
     env.reset();
@@ -212,26 +164,20 @@ siteSuite('card footer', (env) => {
     assert.ok(clip.includes('( -.- )'.replace(/ /g, '\u00A0')), 'it is that piece');
   });
 
-  test('keyboard order: Copy, thumbs-up, flag — the picture\'s order in the normal one-row footer', async () => {
+  test('keyboard order follows the picture — Copy, then thumbs-up, then flag — on a phone and on a desktop', async () => {
     env.reset();
-    const { page } = await env.app({ width: 1100, height: 900, unlocked: false });
-    const orders = () => page.evaluate(() => {
-      const ctl = [...document.querySelector('.card .card-footer').querySelectorAll('button, [role="button"]')];
-      const name = (e) => (e.classList.contains('copy-btn') ? 'copy' : e.classList.contains('like-btn') ? 'like' : 'flag');
-      const visual = [...ctl].sort((a, b) => { const x = a.getBoundingClientRect(), y = b.getBoundingClientRect(); return (Math.abs(x.top - y.top) > 6 ? x.top - y.top : x.left - y.left); });
-      return { dom: ctl.map(name), visual: visual.map(name) };
-    });
-    const one = await orders();
-    assert.deepEqual(one.dom, ['copy', 'like', 'flag']);
-    assert.deepEqual(one.visual, one.dom, 'one row: tab order == what the eye sees');
-    // Known and accepted: when the thumbs-up moves ABOVE the other two (narrow phone / big text) it is first to the
-    // eye but still second for the Tab key — the order the footer has in the common case.
-    await page.setViewportSize({ width: 360, height: 900 });
-    await page.evaluate(setTextScale, { scale: 1.3, mode: 'controls' });
-    await settle(page);
-    const two = await orders();
-    assert.deepEqual(two.dom, ['copy', 'like', 'flag']);
-    assert.deepEqual(two.visual, ['like', 'copy', 'flag']);
+    for (const width of [360, 1100]) {
+      const { page, ctx } = await env.app({ width, height: 900, unlocked: false });
+      const o = await page.evaluate(() => {
+        const ctl = [...document.querySelector('.card .card-footer').querySelectorAll('button, [role="button"]')];
+        const name = (e) => (e.classList.contains('copy-btn') ? 'copy' : e.classList.contains('like-btn') ? 'like' : 'flag');
+        const visual = [...ctl].sort((a, b) => { const x = a.getBoundingClientRect(), y = b.getBoundingClientRect(); return (Math.abs(x.top - y.top) > 6 ? x.top - y.top : x.left - y.left); });
+        return { dom: ctl.map(name), visual: visual.map(name) };
+      });
+      assert.deepEqual(o.dom, ['copy', 'like', 'flag']);
+      assert.deepEqual(o.visual, o.dom, `${width}px: tab order == what the eye sees`);
+      await ctx.close();
+    }
   });
 });
 
@@ -295,13 +241,13 @@ siteSuite('card footer: tapping Copy', (env) => {
     await page.waitForFunction((l) => document.getElementById('lb-copy').textContent === l, label, { timeout: 4000 });
   });
 
-  test('phones keep the compact Copy pill; desktop keeps its normal one (not shrunk by the footer change)', async () => {
+  test('the Copy pill has its set size on phones and on a desktop (it has a row to itself now)', async () => {
     env.reset();
     const phone = await env.app({ width: 360, height: 900, unlocked: false });
     const p = await phone.page.$eval('.card[data-id="cat-1"] .copy-btn', (b) => { const s = getComputedStyle(b); return { l: s.paddingLeft, t: s.paddingTop }; });
-    assert.deepEqual(p, { l: '6px', t: '3px' });
+    assert.deepEqual(p, { l: '14px', t: '3px' });
     const desk = await env.app({ width: 1100, height: 900, unlocked: false });
     const d = await desk.page.$eval('.card[data-id="cat-1"] .copy-btn', (b) => { const s = getComputedStyle(b); return { l: s.paddingLeft, t: s.paddingTop }; });
-    assert.deepEqual(d, { l: '12px', t: '4px' });
+    assert.deepEqual(d, { l: '16px', t: '4px' });
   });
 });

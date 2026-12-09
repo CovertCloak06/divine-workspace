@@ -1,4 +1,5 @@
-// Favorites is its OWN BUTTON in the header — not a tab — and it opens the favorites section.
+// Favorites is its OWN BUTTON at the bottom of the search panel — with its thumbs-up and its name, not a tab —
+// and it opens the favorites section.
 //   node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
 
 import assert from 'node:assert/strict';
@@ -10,18 +11,37 @@ const badge = (page) => page.$eval('#btn-favorites .favs-count', (b) => ({ text:
 const pressed = (page) => page.getAttribute('#btn-favorites', 'aria-pressed');
 
 siteSuite('favorites: a button of its own', (env) => {
-  test('there is a Favorites button in the header and NO Favorites tab in the tab strip', async () => {
+  test('there is a Favorites button — thumbs-up + the word "Favorites" — in the search panel, and NO Favorites tab', async () => {
     env.reset({ tabs: { v: 2, tags: ['love', 'sign cat'] } });
     const { page, errors } = await env.app({ unlocked: false });
     assert.equal(await page.locator('#btn-favorites').count(), 1);
-    assert.equal(await page.locator('.favs-btn').count(), 1);
     assert.equal(await page.locator('#theme-tabs .favs-tab').count(), 0);
     assert.equal(await page.locator('#theme-tabs [data-tag="__favs"]').count(), 0);
     assert.equal(await page.locator('#tag-strip [data-tag="__favs"]').count(), 0);
-    // the button lives in the page header, outside the tab strip
-    assert.equal(await page.$eval('#btn-favorites', (b) => Boolean(b.closest('.header')) && !b.closest('#theme-tabs')), true);
+    const where = await page.$eval('#btn-favorites', (b) => ({
+      inPanel: Boolean(b.closest('.controls-inner')),
+      inHeader: Boolean(b.closest('.header')),
+      inTabs: Boolean(b.closest('#theme-tabs')),
+      label: b.querySelector('.favs-cap').textContent.trim(),
+      icon: Boolean(b.querySelector('svg.ico')),
+    }));
+    assert.deepEqual(where, { inPanel: true, inHeader: false, inTabs: false, label: 'Favorites', icon: true });
     assert.equal(await page.isVisible('#btn-favorites'), true);
     assert.deepEqual(errors, []);
+  });
+
+  test('the thumbs-up on each card is labelled "favorite" (never "like"), saved or not', async () => {
+    env.reset();
+    const { page } = await env.app({ unlocked: false });
+    const caption = () => page.$eval('.card[data-id="cat-1"] .like-btn .act-label', (e) => e.textContent.trim());
+    assert.equal(await caption(), 'favorite');
+    assert.equal(await page.getAttribute('.card[data-id="cat-1"] .like-btn', 'aria-label'), 'Add to favorites');
+    await page.click('.card[data-id="cat-1"] .like-btn');
+    assert.equal(await caption(), 'favorite');
+    assert.equal(await page.getAttribute('.card[data-id="cat-1"] .like-btn', 'aria-pressed'), 'true');
+    assert.equal(await page.getAttribute('.card[data-id="cat-1"] .like-btn', 'aria-label'), 'Remove from favorites');
+    const anyLike = await page.$$eval('.card .act-label', (ls) => ls.some((l) => /\blik(e|ed)\b/i.test(l.textContent)));
+    assert.equal(anyLike, false, 'no card says "like"');
   });
 
   test('it is there even when there are no tabs at all (only "All")', async () => {
@@ -142,28 +162,56 @@ siteSuite('favorites: a button of its own', (env) => {
   });
 });
 
-siteSuite('favorites: the button never sits on anything else in the header', (env) => {
-  for (const width of [320, 340, 360, 390, 412, 480, 768, 1100, 1440]) {
-    test(`${width}px wide`, async () => {
-      env.reset({ tabs: { v: 2, tags: ['love'] } });
-      const { page } = await env.app({ width, height: 800, unlocked: false, likes: ['cat-1', 'wolf-1', 'banner-1'] });
-      const r = await page.evaluate(() => {
-        const box = (el) => { const b = el.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom }; };
-        const hit = (a, b) => a.l < b.r - 0.5 && b.l < a.r - 0.5 && a.t < b.b - 0.5 && b.t < a.b - 0.5;
-        const fav = box(document.getElementById('btn-favorites'));
-        const others = {
-          hamburger: box(document.getElementById('hamburger')),
-          snowflake: box(document.getElementById('snowflake')),
-          title: box(document.querySelector('.title-img')),
-          subtitle: box(document.querySelector('.subtitle')),
-          share: box(document.getElementById('share-bar')),
-        };
-        const overlaps = Object.entries(others).filter(([, b]) => hit(fav, b)).map(([k]) => k);
-        return { overlaps, fav, vw: window.innerWidth, scrollW: document.documentElement.scrollWidth };
+siteSuite('the search panel: Favorites at the bottom, a long search bar, nothing on top of anything', (env) => {
+  for (const width of [320, 340, 360, 390, 412, 480, 600, 641, 768, 1100, 1440]) {
+    for (const editor of [false, true]) {
+      test(`${width}px wide (${editor ? 'editor' : 'visitor'})`, async () => {
+        env.reset({ tabs: { v: 2, tags: ['love', 'cats', 'funny'] } });
+        const { page } = await env.app({ width, height: 800, unlocked: editor, likes: ['cat-1', 'wolf-1', 'banner-1'] });
+        const r = await page.evaluate(() => {
+          const box = (el) => { const b = el.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom, w: b.width, h: b.height }; };
+          const hit = (a, b) => a.l < b.r - 0.5 && b.l < a.r - 0.5 && a.t < b.b - 0.5 && b.t < a.b - 0.5;
+          const vis = (el) => el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0;
+          const panel = box(document.querySelector('.controls-inner'));
+          const fav = box(document.getElementById('btn-favorites'));
+          const submitEl = [document.getElementById('btn-submit-art'), document.getElementById('btn-add')].find(vis);
+          const others = {
+            search: box(document.querySelector('.search-input')),
+            tabs: box(document.querySelector('#theme-tabs')),
+            submit: box(submitEl),
+          };
+          return {
+            panel, fav, ...others,
+            overlaps: Object.entries(others).filter(([, b]) => hit(fav, b)).map(([k]) => k),
+            submitOverSearch: hit(others.submit, others.search),
+            vw: window.innerWidth, scrollW: document.documentElement.scrollWidth,
+          };
+        });
+        assert.deepEqual(r.overlaps, [], 'Favorites sits on nothing');
+        assert.equal(r.submitOverSearch, false);
+        assert.ok(r.fav.l >= r.panel.l - 0.5 && r.fav.r <= r.panel.r + 0.5 && r.fav.b <= r.panel.b + 0.5, 'inside the panel');
+        assert.ok(r.fav.t >= r.search.b - 0.5, 'below the search bar — at the bottom of the panel');
+        assert.ok(r.scrollW <= r.vw + 1, 'no sideways scrolling');
+        if (width <= 640) {
+          assert.ok(r.search.w >= r.panel.w * 0.9, `phones: the search bar takes (nearly) the whole width (${Math.round(r.search.w)} of ${Math.round(r.panel.w)})`);
+          assert.ok(Math.abs((r.fav.t + r.fav.b) / 2 - (r.submit.t + r.submit.b) / 2) < 4, 'phones: Favorites and Submit Art share the bottom row');
+          assert.ok(r.fav.r <= r.submit.l + 0.5, 'phones: Favorites on the left, Submit Art on the right');
+        }
       });
-      assert.deepEqual(r.overlaps, [], JSON.stringify(r));
-      assert.ok(r.fav.r <= r.vw + 0.5 && r.fav.l >= 0, 'fully on screen');
-      assert.ok(r.scrollW <= r.vw + 1, 'it does not make the page scroll sideways');
-    });
+    }
   }
+
+  test('the tabs are smaller on phones than on a desktop', async () => {
+    env.reset({ tabs: { v: 2, tags: ['love'] } });
+    const size = async (width) => {
+      const { page, ctx } = await env.app({ width, height: 800, unlocked: false });
+      const v = await page.$eval('#theme-tabs .theme-tab', (t) => ({ font: parseFloat(getComputedStyle(t).fontSize), h: t.getBoundingClientRect().height }));
+      await ctx.close();
+      return v;
+    };
+    const phone = await size(360);
+    const desk = await size(1100);
+    assert.ok(phone.font < desk.font, `font ${phone.font}px on a phone vs ${desk.font}px on a desktop`);
+    assert.ok(phone.h < desk.h, `height ${phone.h} vs ${desk.h}`);
+  });
 });
