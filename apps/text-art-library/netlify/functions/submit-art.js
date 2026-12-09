@@ -186,13 +186,21 @@ export const handler = async (event) => {
           return json(410, { error: 'This art was removed' });
         }
       }
-      // Preserve an admin-granted wosVerified badge across owner edits.
+      // Preserve what the EDITOR decided across owner edits: the admin-granted
+      // wosVerified badge and (wos121) the tabs the editor put this art in — an
+      // owner fixing their art must not take it out of its categories, and a
+      // submitter can never choose categories (sanitizePiece has no tabs).
       let prevVerified = false;
+      let prevTabs = [];
       try {
         const prevRaw = await store.get(`piece/${p.id}`);
-        if (prevRaw !== null) prevVerified = !!JSON.parse(prevRaw).wosVerified;
-      } catch { /* corrupt/missing previous record — treat as unverified */ }
-      const record = { ...p, wosVerified: prevVerified };
+        if (prevRaw !== null) {
+          const prev = JSON.parse(prevRaw);
+          prevVerified = !!prev.wosVerified;
+          if (Array.isArray(prev.tabs)) prevTabs = prev.tabs.filter((t) => typeof t === 'string' && t).slice(0, 40);
+        }
+      } catch { /* corrupt/missing previous record — treat as unverified, no tabs */ }
+      const record = { ...p, wosVerified: prevVerified, ...(prevTabs.length ? { tabs: prevTabs } : {}) };
       // NOTE: no tombstone clear here — only admin actions may undelete an id.
       await store.set(`piece/${p.id}`, JSON.stringify(record));
       return json(200, { ok: true, live: true });

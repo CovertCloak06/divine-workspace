@@ -33,6 +33,7 @@
 const THEMES_KEY = 'frostline:themes:v2';
 const THEMES_PENDING_MS = 120000;   // Blobs reads can trail a write by up to ~60s
 let TAGS = ['all'];
+let sheetTabs = [];   // wos121: the tabs chosen in the save sheet for the piece being edited
 let pendingThemes = null;           // { tags, at } — a list THIS device just saved
 (() => {
   try {
@@ -88,7 +89,11 @@ function adoptServerThemes(list) {
 function normTag(t) {
   return String(t == null ? '' : t).trim().toLowerCase().replace(/\s+/g, ' ');
 }
-const pieceHasTag = (p, tag) => Array.isArray(p.tags) && p.tags.some((t) => normTag(t) === tag);
+// wos121: which tab(s) a piece is in is ITS OWN list, p.tabs — set only by the editor
+// (the 🏷 picker and the tab chips in the save sheet). Every piece starts in no tab.
+// The old free-text labels (p.tags — now only search words) and anything a visitor
+// types never put art in a tab: the editor decides the names AND what goes where.
+const pieceInTab = (p, tab) => Array.isArray(p.tabs) && p.tabs.some((t) => normTag(t) === tab);
 // "love, Symbols ,love" → ['love', 'symbols'] — what the Tags field saves.
 function parseTags(text) {
   const out = [];
@@ -1121,7 +1126,7 @@ const TAG_INPUT_RE = /^[a-z0-9][a-z0-9 &_-]{0,23}$/; // LOCKSTEP: save-tags.js
 // How many PUBLISHED pieces a tab holds right now (what a visitor would see).
 function tabCount(tag) {
   let n = 0;
-  for (const p of state.library) if (p && !p.draft && pieceHasTag(p, tag)) n++;
+  for (const p of state.library) if (p && !p.draft && pieceInTab(p, tag)) n++;
   return n;
 }
 
@@ -1221,33 +1226,39 @@ async function saveTagsManager() {
   saveBtn.textContent = 'Saving…';
   const done = () => { saveBtn.disabled = false; saveBtn.textContent = 'Save tabs'; };
 
-  // 1. Renames FIRST: move the art over to the new name, so the renamed tab keeps showing
-  //    it. Only the pieces that carry an old name are sent (never the whole library — that
-  //    would overwrite what other devices saved meanwhile), the answer is checked, and if
-  //    the art cannot be saved nothing else changes.
+  // 1. The art FIRST. A renamed tab keeps its art (the pieces get the new name); a REMOVED
+  //    tab lets its art go (the pieces leave it — so making a tab with that name again
+  //    starts empty: nothing is ever pre-selected). Only the pieces involved are sent
+  //    (never the whole library — that would overwrite what other devices saved
+  //    meanwhile), the answer is checked, and if it fails nothing else changes.
+  const kept = new Set();
+  for (const input of rows) if (input.dataset.orig && normTag(input.value)) kept.add(input.dataset.orig);
+  const removed = new Set(TAGS.slice(1).filter((t) => !kept.has(t)));
   const moved = [];
-  for (const p of (Object.keys(renames).length ? state.library : [])) {
-    if (!p || !Array.isArray(p.tags)) continue;
+  for (const p of (Object.keys(renames).length || removed.size ? state.library : [])) {
+    if (!p || !Array.isArray(p.tabs) || !p.tabs.length) continue;
     let hit = false;
-    const next = p.tags.map((t) => {
-      const to = renames[normTag(t)];
-      if (to) { hit = true; return to; }
-      return t;
-    });
-    if (hit) moved.push({ ...p, tags: [...new Set(next)] });
+    const next = [];
+    for (const t of p.tabs) {
+      const n = normTag(t);
+      if (removed.has(n)) { hit = true; continue; }
+      const to = renames[n];
+      if (to) { hit = true; next.push(to); } else next.push(t);
+    }
+    if (hit) moved.push({ ...p, tabs: [...new Set(next)] });
   }
   if (moved.length) {
     const r = await API.savePieces(moved, [], state.password);
     if (!r || !r.ok || r.local) {
       done();
-      err.textContent = `Could not rename the tab on your art (${(r && r.error) || 'the server could not be reached'}) — nothing was changed.`;
+      err.textContent = `Could not update the art for this change (${(r && r.error) || 'the server could not be reached'}) — nothing was changed.`;
       return;
     }
     const byId = new Map(moved.map((m) => [m.id, m]));
     state.library = state.library.map((p) => (p && byId.has(p.id) ? byId.get(p.id) : p));
     for (const m of moved) {
       rememberEdit(m, { persist: false });   // survive a late get-art read (even across a reload)…
-      syncDraftTags(m.id, m.tags);           // …and an old autosaved editor draft
+      syncDraftTabs(m.id, m.tabs);           // …and an old autosaved editor draft
     }
     persistRecentEdits();                    // once for the whole batch
   }
@@ -1321,7 +1332,7 @@ function editPieceNow(id, mutate) {
     editBursts.set(id, burst);
   }
   rememberEdit(piece, { confirmed: false, persist: false });   // shown at once; written down once the server confirms
-  syncDraftTags(id, piece.tags);
+  syncDraftTabs(id, piece.tabs);
   recomputeMerged();
   cacheNow();
   catDirty = true;
@@ -1358,22 +1369,22 @@ function revertEdit(id, burst, why) {
     // earlier saves of this burst that the server DID accept stay protected from a lagging read
     if (burst.baseOverlay) { recentEdits.set(id, burst.baseOverlay); persistRecentEdits(); }
     else forgetEdit(id);
-    syncDraftTags(id, burst.base.tags);
+    syncDraftTabs(id, burst.base.tabs);
     recomputeMerged();
     cacheNow();
     try { paintCatPicker(); render(); } catch { /* the message below still tells the truth */ }
   }
   showToast('Couldn’t save that — ' + why);
 }
-// An autosaved editor draft remembers the Tags text it was opened with. If the picker
-// (or a tab rename) changes the piece's tags afterwards, that draft would put the OLD
-// tags back the next time the piece is edited — keep it in step.
-function syncDraftTags(id, tags) {
+// An autosaved editor draft remembers the tabs it was opened with. If the picker (or a
+// tab rename / removal) changes the piece's tabs afterwards, that draft would put the
+// OLD ones back the next time the piece is edited — keep it in step.
+function syncDraftTabs(id, tabs) {
   try {
     const all = loadDrafts();
     const d = all['edit:' + id];
     if (!d) return;
-    d.tags = (Array.isArray(tags) ? tags : []).join(', ');
+    d.tabs = Array.isArray(tabs) ? tabs.slice() : [];
     try { localStorage.setItem(DRAFT_KEY, JSON.stringify(all)); }
     catch {
       // storage full: better to drop this one stale draft than to leave old tags behind
@@ -1395,7 +1406,7 @@ function paintCatPicker() {
   if (draftNote) draftNote.hidden = !p.draft;
   box.innerHTML = '';
   for (const t of TAGS.slice(1)) {
-    const on = pieceHasTag(p, t);
+    const on = pieceInTab(p, t);
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'cat-chip' + (on ? ' on' : '');
@@ -1404,8 +1415,8 @@ function paintCatPicker() {
     b.setAttribute('aria-pressed', String(on));
     b.addEventListener('click', () => {
       editPieceNow(catId, (q) => {
-        const cur = Array.isArray(q.tags) ? q.tags : [];
-        q.tags = pieceHasTag(q, t) ? cur.filter((x) => normTag(x) !== t) : [...cur, t];
+        const cur = Array.isArray(q.tabs) ? q.tabs : [];
+        q.tabs = pieceInTab(q, t) ? cur.filter((x) => normTag(x) !== t) : [...cur, t];
         return q;
       });
       paintCatPicker();
@@ -1447,9 +1458,8 @@ function closeCatPicker() {
 })();
 
 // ---- the tab chips in the save sheet ----
-// They are a view over the Tags text box (still the single source of truth, so
-// draft autosave / restore keep working): a chip is lit when its tab's name is
-// in the box, and tapping one adds or removes that name.
+// wos121: they hold the piece's OWN tabs (sheetTabs, saved as piece.tabs) — separate
+// from the "search words" box, so typing a word there never puts art in a tab.
 function syncSheetCats() {
   const field = document.getElementById('edit-cats-field');
   const box = document.getElementById('edit-cats');
@@ -1457,10 +1467,9 @@ function syncSheetCats() {
   const tabs = TAGS.slice(1);
   field.hidden = !state.editor || tabs.length === 0;
   if (field.hidden) return;
-  const cur = parseTags(els.editTagsInput.value);
   box.innerHTML = '';
   for (const t of tabs) {
-    const on = cur.includes(t);
+    const on = sheetTabs.includes(t);
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'cat-chip' + (on ? ' on' : '');
@@ -1468,17 +1477,15 @@ function syncSheetCats() {
     b.textContent = t;
     b.setAttribute('aria-pressed', String(on));
     b.addEventListener('click', () => {
-      const now = parseTags(els.editTagsInput.value);
-      const next = now.includes(t) ? now.filter((x) => x !== t) : [...now, t];
-      els.editTagsInput.value = next.join(', ');
-      els.editTagsInput.dispatchEvent(new Event('input', { bubbles: true }));   // autosave + resync
+      sheetTabs = sheetTabs.includes(t) ? sheetTabs.filter((x) => x !== t) : [...sheetTabs, t];
+      syncSheetCats();
+      debouncedAutosave();   // the draft remembers the choice too
     });
     box.appendChild(b);
   }
   const note = document.getElementById('edit-cats-draft');
   if (note) note.hidden = !(els.editDraftInput && els.editDraftInput.checked);
 }
-els.editTagsInput?.addEventListener('input', syncSheetCats);
 
 /* wos51: scroll a horizontal strip via click-drag, arrow buttons, mouse
    wheel, or touch swipe — no visible scrollbar (per user). Injects a wrapper
@@ -1789,13 +1796,13 @@ function filtered() {
     } else if (state.activeTag !== 'all') {
       // wos120: a tab holds every published piece tagged with its name (compared
       // lowercase / trimmed, the same way tabs and piece tags are saved).
-      list = list.filter((p) => pieceHasTag(p, state.activeTag));
+      list = list.filter((p) => pieceInTab(p, state.activeTag));
     }
   }
   const q = state.query.trim().toLowerCase();
   if (q) {
     list = list.filter((p) => {
-      const hay = (p.title + ' ' + (p.tags || []).join(' ')).toLowerCase();
+      const hay = (p.title + ' ' + (p.tags || []).join(' ') + ' ' + (p.tabs || []).join(' ')).toLowerCase();
       return hay.includes(q);
     });
   }
@@ -2026,8 +2033,10 @@ function renderCard(p) {
   // wos120: the editor gets a "🏷 tabs" pill FIRST in the row (the row clips on
   // the right, so the pill is always visible) — tap it to put this art in tabs.
   // It lives here rather than beside edit/delete so the title keeps its room.
-  const hasTags = Array.isArray(p.tags) && p.tags.length > 0;
-  if (hasTags || state.editor) {
+  // wos121: the row shows the CATEGORIES this art is in (its tabs) — never the old
+  // labels, which are now only invisible search words.
+  const cats = Array.isArray(p.tabs) ? p.tabs.filter((t) => typeof t === 'string' && t.trim()) : [];
+  if (cats.length || state.editor) {
     const chips = document.createElement('div');
     chips.className = 'chips';
     if (state.editor) {
@@ -2040,7 +2049,7 @@ function renderCard(p) {
       add.addEventListener('click', (e) => { e.stopPropagation(); openCatPicker(p); });
       chips.appendChild(add);
     }
-    for (const t of (hasTags ? p.tags : [])) {
+    for (const t of cats) {
       const c = document.createElement('span');
       c.className = 'chip';
       c.textContent = t;
@@ -2778,7 +2787,8 @@ function showPieceDrill(id) {
     const artText = displayArt(p.art || '');
     const lines = artText ? artText.split('\n').length : 0;
     body += anDrillRow('Size', lines + ' line' + (lines === 1 ? '' : 's') + (p.width ? ' × ' + p.width + ' wide' : ''));
-    if (p.tags && p.tags.length) body += anDrillRow('Tags', p.tags.join(', '));
+    if (p.tabs && p.tabs.length) body += anDrillRow('Tabs', p.tabs.join(', '));
+    if (p.tags && p.tags.length) body += anDrillRow('Search words', p.tags.join(', '));
     body += '<div class="an-drill-prev"><pre class="art-render"></pre></div>';
   } else {
     body += anDrillRow('Note', 'not in the current library (deleted or draft)');
@@ -2806,7 +2816,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos120';
+const APP_VERSION = 'wos121';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -3003,7 +3013,7 @@ function openLightbox(p) {
   const m = measure(artText);
   els.lbDim.textContent = `${m.width} × ${m.height} graphemes`;
   els.lbPills.innerHTML = '';
-  for (const t of (p.tags || [])) {
+  for (const t of (Array.isArray(p.tabs) ? p.tabs : [])) {   // wos121: categories, not old labels
     const c = document.createElement('span');
     c.className = 'chip';
     c.textContent = t;
@@ -3240,6 +3250,7 @@ function openAdd() {
   els.editTitle.textContent = 'Add new art';
   els.editTitleInput.value = '';
   els.editTagsInput.value = '';
+  sheetTabs = [];   // wos121: new art starts in no tab
   // wos35: new art defaults to Draft so the library only shows finished work
   // by default. Admin can untick to publish straight away.
   if (els.editDraftInput) els.editDraftInput.checked = true;
@@ -3289,6 +3300,7 @@ function openEdit(p) {
   els.editTitle.textContent = 'Edit art';
   els.editTitleInput.value = p.title || '';
   els.editTagsInput.value = (p.tags || []).join(', ');
+  sheetTabs = Array.isArray(p.tabs) ? [...new Set(p.tabs.map(normTag).filter(Boolean))] : [];   // wos121
   if (els.editDraftInput) els.editDraftInput.checked = !!p.draft;
   syncStatusToggle();
   els.editArtInput.value = p.art || '';
@@ -3341,6 +3353,7 @@ function writeDraft() {
   d[draftKey()] = {
     title: els.editTitleInput.value,
     tags: els.editTagsInput.value,
+    tabs: sheetTabs.slice(),   // wos121
     art: els.editArtInput.value,
     ts: Date.now(),
   };
@@ -3384,12 +3397,16 @@ function showRestoredIndicator() {
 function tryRestoreDraft() {
   const d = readDraft();
   if (!d) return false;
-  // Don't restore if the draft is identical to what's already loaded.
+  // Don't restore if the draft is identical to what's already loaded. (A draft saved
+  // before wos121 has no `tabs`: it then leaves the tab choice as it is.)
+  const draftTabs = Array.isArray(d.tabs) ? d.tabs : sheetTabs;
   if (d.title === els.editTitleInput.value &&
       d.tags === els.editTagsInput.value &&
+      sameList(draftTabs, sheetTabs) &&
       d.art === els.editArtInput.value) return false;
   els.editTitleInput.value = d.title || '';
   els.editTagsInput.value = d.tags || '';
+  sheetTabs = draftTabs.slice();
   els.editArtInput.value = d.art || '';
   resetEditHistory(d.art || '');
   runAudit();
@@ -5230,14 +5247,16 @@ async function commitSave() {
   // wos35: read Draft checkbox state. Default to true for new art (private
   // WIP), false for existing pieces (preserve their published state).
   const draft = els.editDraftInput ? !!els.editDraftInput.checked : false;
+  // wos121: the tabs chosen in the sheet (only ones that still exist)
+  const tabs = sheetTabs.filter((t) => TAGS.includes(t) && t !== 'all');
 
   let piece;
   if (editing) {
-    piece = { ...editing, title, tags, art, width, height, draft };
+    piece = { ...editing, title, tags, tabs, art, width, height, draft };
   } else {
     piece = {
       id: newId(),
-      title, tags, art, width, height,
+      title, tags, tabs, art, width, height,
       wosVerified: false,
       draft,
     };
@@ -5372,6 +5391,7 @@ els.btnExport.addEventListener('click', () => {
     out.push(`    id: ${JSON.stringify(p.id)},`);
     out.push(`    title: ${JSON.stringify(p.title)},`);
     out.push(`    tags: ${JSON.stringify(p.tags || [])},`);
+    if (Array.isArray(p.tabs) && p.tabs.length) out.push(`    tabs: ${JSON.stringify(p.tabs)},`);
     const m = measure(p.art);
     out.push(`    width: ${m.width}, height: ${m.height},`);
     // Use a normal JSON string (no template literals) to preserve special chars cleanly.
