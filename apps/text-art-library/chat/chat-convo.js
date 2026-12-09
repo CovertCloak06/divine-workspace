@@ -28,6 +28,9 @@ export function conversationScreen(app, { id }) {
   let openActions = null;
   let loaded = false;
   let savedScroll = null;        // where you were when you left this screen
+  let lastSeq = 0;               // every change up to this change number is on screen
+  let polling = false;
+  let pollAgain = false;
 
   const convo = () => app.convos.find((c) => c.id === id) || null;
   const list = h('div', { class: 'cm-list' });
@@ -59,15 +62,26 @@ export function conversationScreen(app, { id }) {
     people = new Map(rows.map((p) => [p.user_id, p]));
   }
 
-  /** Merge rows (any order) into msgs; true when anything visible changed. */
-  function merge(rows) {
+  const seqOf = (m) => (m.seq === undefined || m.seq === null ? -1 : Number(m.seq));
+
+  /** Merge rows (any order) into msgs; true when anything visible changed. A row with a
+   *  higher change number replaces the one shown. With `changesOnly`, older history that
+   *  is not on screen yet is ignored (it loads with "Show earlier messages"). */
+  function merge(rows, { changesOnly = false } = {}) {
     let changed = false;
     const byId = new Map(msgs.map((m) => [m.id, m]));
+    const oldest = msgs.length ? msgs[0].id : Number.POSITIVE_INFINITY;
     for (const r of rows) {
       const row = { ...r, id: Number(r.id) };
+      if (seqOf(row) > lastSeq) lastSeq = seqOf(row);
       const old = byId.get(row.id);
-      if (!old) { byId.set(row.id, row); changed = true; continue; }
-      if (!!old.deleted_at !== !!row.deleted_at) {
+      if (!old) {
+        if (changesOnly && row.id < oldest && hasMore) continue;
+        byId.set(row.id, row);
+        changed = true;
+        continue;
+      }
+      if (seqOf(row) > seqOf(old) || !!old.deleted_at !== !!row.deleted_at) {
         byId.set(row.id, { ...old, ...row, sender_username: row.sender_username ?? old.sender_username, sender_display_name: row.sender_display_name ?? old.sender_display_name });
         changed = true;
       }
@@ -258,47 +272,55 @@ export function conversationScreen(app, { id }) {
     });
   }
 
-  /** A new or changed message arrived live. */
-  s.onMessage = (row, isUpdate) => {
-    const wasNear = nearBottom();
-    if (!people.has(row.sender_id) && !isUpdate) api.people(id).then((p) => { setPeople(p); draw(); }).catch(() => {});
-    if (merge([row])) {
-      draw();
-      if (!isUpdate && (wasNear || row.sender_id === me)) toBottom();
-      if (row.sender_id !== me) markRead();   // seen as it arrived (markRead checks the chat is on screen)
-    }
-  };
+  /** Live signal: this chat changed up to change number `seq`. */
+  s.onSignal = (seq) => { if (!(seq <= lastSeq)) s.poll(); };
 
-  const minId = (rows) => rows.reduce((m, r) => Math.min(m, Number(r.id)), Number.POSITIVE_INFINITY);
-
-  /** Polling fallback (and safety net when live updates are on). Fetches what is new; if
-   *  more arrived than one page (a long time away), pages back until it meets what is shown. */
+  const CHANGE_PAGE = 200;
+  /** Catch up: fetch only what is new or changed since the last change number on screen.
+   *  Used for live signals, the polling fallback and coming back to the chat. Very far
+   *  behind (more than ~1,000 changes), it starts fresh from the newest page instead. */
   s.poll = async () => {
     if (!loaded) return;
+    if (polling) { pollAgain = true; return; }
+    polling = true;
     try {
-      const newest = msgs.length ? msgs[msgs.length - 1].id : 0;
-      let rows = await api.messages(id, { limit: PAGE });
-      for (let pages = 0; newest && rows.length && minId(rows) > newest && pages < 6; pages++) {
-        const older = await api.messages(id, { before: minId(rows), limit: 100 });
-        rows = rows.concat(older);
-        if (older.length < 100) break;
-      }
+      let rows = [];
+      let after = lastSeq;
       let restart = false;
-      if (newest && rows.length && minId(rows) > newest) {   // still a gap: show the newest stretch
-        msgs = [];
-        hasMore = true;
-        restart = true;
+      for (let pages = 0; ; pages++) {
+        const batch = await api.changes(id, after, CHANGE_PAGE);
+        rows = rows.concat(batch);
+        if (batch.length < CHANGE_PAGE) break;
+        after = Number(batch[batch.length - 1].seq);
+        if (pages >= 4) { restart = true; break; }
       }
       if (gone) { gone = false; updateNotice(); }            // added back to the chat
+      if (restart) {
+        const fresh = await api.messages(id, { limit: PAGE });
+        msgs = [];
+        hasMore = fresh.length === PAGE;
+        for (const r of rows) if (seqOf(r) > lastSeq) lastSeq = seqOf(r);
+        merge(fresh);
+        draw();
+        toBottom();
+        markRead();
+        return;
+      }
+      if (rows.some((r) => r.sender_id && !people.has(r.sender_id))) {
+        api.people(id).then((p) => { setPeople(p); draw(); }).catch(() => {});
+      }
       const wasNear = nearBottom();
       const before = msgs.length;
-      if (merge(rows) || restart) {
+      if (merge(rows, { changesOnly: true })) {
         draw();
-        if (wasNear || restart) toBottom();
+        if (wasNear || (msgs.length > before && msgs[msgs.length - 1].sender_id === me)) toBottom();
         if (msgs.length > before && msgs[msgs.length - 1].sender_id !== me) markRead();
       }
     } catch (e) {
       if (/not in this chat/i.test(String(e.message))) { gone = true; updateNotice(); }
+    } finally {
+      polling = false;
+      if (pollAgain) { pollAgain = false; s.poll(); }
     }
   };
 

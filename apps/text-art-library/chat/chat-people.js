@@ -244,6 +244,7 @@ export function settingsScreen(app) {
 
 /* ---------------- admin ---------------- */
 const INVITE_DAYS = [[1, '1 day'], [7, '7 days'], [14, '14 days'], [30, '30 days'], [0, 'Never']];
+const INVITE_USES = [[1, '1 person'], [5, 'up to 5 people'], [25, 'up to 25 people'], [100, 'up to 100 people']];
 const prettyCode = (c) => `${c.slice(0, 4)}-${c.slice(4)}`;
 
 export function inviteMessage(code) {
@@ -263,26 +264,28 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
   const paint = (t, ...nodes) => { if (t === ticket) clear(pane).append(...nodes); };
   function draw() {
     const t = ++ticket;
-    clear(tabs).append(tabBtn('invites', 'Invites'), tabBtn('members', 'Members'), tabBtn('reports', 'Reports'));
+    clear(tabs).append(tabBtn('invites', 'Invites'), tabBtn('members', 'Members'), tabBtn('reports', 'Reports'), tabBtn('room', 'Room'));
     clear(pane).append(h('p', { class: 'chat-dim', text: 'Loading…' }));
-    ({ invites: drawInvites, members: drawMembers, reports: drawReports })[tab](t).catch((e) => {
+    ({ invites: drawInvites, members: drawMembers, reports: drawReports, room: drawRoom })[tab](t).catch((e) => {
       paint(t, h('p', { class: 'chat-error', text: friendlyError(e) }));
     });
   }
 
   async function drawInvites(t) {
     const note = h('input', { class: 'chat-input', maxlength: 80, placeholder: 'Who is it for? (optional)' });
-    const days = h('select', { class: 'chat-input' }, INVITE_DAYS.map(([d, l]) => h('option', { value: String(d), text: `Expires: ${l}`, selected: d === 14 })));
+    const days = h('select', { class: 'chat-input', 'aria-label': 'Expires' }, INVITE_DAYS.map(([d, l]) => h('option', { value: String(d), text: `Expires: ${l}`, selected: d === 14 })));
+    const uses = h('select', { class: 'chat-input', 'aria-label': 'Who can use it' }, INVITE_USES.map(([n, l]) => h('option', { value: String(n), text: `For ${l}`, selected: n === 1 })));
     const make = h('button', { class: 'chat-btn primary wide', type: 'button', text: 'Make an invite code' });
     const result = h('div');
     make.addEventListener('click', () => busy(make, async () => {
       try {
-        const code = await api.createInvite(note.value.trim(), Number(days.value));
+        const n = Number(uses.value);
+        const code = await api.createInvite(note.value.trim(), Number(days.value), n);
         note.value = '';
         const copyBtn = h('button', { class: 'chat-btn primary', type: 'button', text: 'Copy invite message' });
         copyBtn.addEventListener('click', async () => { await copyText(inviteMessage(code)); app.toast('Invite copied — paste it to your friend'); });
         clear(result).append(h('div', { class: 'chat-invite-card' },
-          h('div', { class: 'chat-dim', text: 'New invite code (works once):' }),
+          h('div', { class: 'chat-dim', text: n === 1 ? 'New invite code (works once):' : `New invite code (works for up to ${n} people):` }),
           h('div', { class: 'chat-invite-code', text: prettyCode(code) }),
           copyBtn));
         await listInvites();
@@ -296,10 +299,16 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
       const now = Date.now();
       for (const r of rows) {
         const expired = r.expires_at && Date.parse(r.expires_at) < now;
-        const status = r.used_at ? `used by @${r.used_by_username || 'removed member'}`
-          : r.revoked_at ? 'cancelled' : expired ? 'expired'
-            : r.expires_at ? `unused · expires ${shortTime(r.expires_at)}` : 'unused · never expires';
-        const open = !r.used_at && !r.revoked_at && !expired;
+        const max = Number(r.max_uses || 1);
+        const used = Number(r.use_count || 0);
+        const usedUp = used >= max;
+        const usage = max === 1
+          ? (usedUp ? `used by @${r.used_by_username || 'removed member'}` : 'unused')
+          : `used ${used} of ${max}${usedUp ? ' (full)' : ''}`;
+        const status = r.revoked_at ? `cancelled · ${usage}` : expired ? `expired · ${usage}`
+          : usedUp ? usage
+            : r.expires_at ? `${usage} · expires ${shortTime(r.expires_at)}` : `${usage} · never expires`;
+        const open = !usedUp && !r.revoked_at && !expired;
         listEl.append(h('div', { class: 'chat-person' },
           h('span', { class: 'chat-person-main' },
             h('span', { class: 'chat-person-name chat-mono', text: prettyCode(r.code) }),
@@ -317,8 +326,43 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
     }
     await listInvites();
     paint(t,
-      h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: 'Invite someone' }), field('Note', note), days, make, result),
+      h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: 'Invite someone' }), field('Note', note), days, uses, make, result),
       h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: 'Invite codes' }), listEl));
+  }
+
+  /** How much of the free Supabase plan is used, in plain words. */
+  async function drawRoom(t) {
+    const c = await api.capacity();
+    if (!c) { paint(t, h('p', { class: 'chat-dim', text: 'No numbers yet.' })); return; }
+    const mb = (b) => Math.round(Number(b) / 1048576);
+    const pct = (a, b) => Math.min(100, Math.round((Number(a) / Math.max(1, Number(b))) * 100));
+    const meter = (label, used, limit, words) => {
+      const p = pct(used, limit);
+      return h('div', { class: 'chat-meter' },
+        h('div', { class: 'chat-meter-head' }, h('span', { text: label }), h('span', { class: p >= 80 ? 'chat-meter-hot' : 'chat-dim', text: `${p}%` })),
+        h('div', { class: 'chat-meter-bar', role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(p), 'aria-label': label },
+          h('span', { style: `width:${Math.max(2, p)}%`, class: p >= 80 ? 'is-hot' : '' })),
+        h('div', { class: 'chat-hint', text: words }));
+    };
+    const db = pct(c.db_bytes, c.db_limit_bytes);
+    const live = pct(c.deliveries_30d, c.deliveries_limit);
+    const worst = Math.max(db, live);
+    const verdict = worst < 50 ? 'Plenty of room. The free plan is comfortable.'
+      : worst < 80 ? 'Getting fuller — fine for now, keep an eye on it.'
+        : 'Close to the free plan’s limit. Ask Claude about options before adding another alliance.';
+    const ping = c.last_ping ? shortTime(c.last_ping) : 'not yet (starts once the site is live)';
+    paint(t,
+      h('section', { class: 'chat-section' },
+        h('h3', { class: 'chat-section-title', text: 'Room left on the free plan' }),
+        h('p', { class: worst >= 80 ? 'chat-error' : 'chat-note', text: verdict }),
+        meter('Storage', c.db_bytes, c.db_limit_bytes, `${mb(c.db_bytes)} MB of ${mb(c.db_limit_bytes)} MB (about 50 MB of it is Supabase's own setup)`),
+        meter('Live updates (last 30 days)', c.deliveries_30d, c.deliveries_limit,
+          `about ${Number(c.deliveries_30d).toLocaleString()} of ${Number(c.deliveries_limit).toLocaleString()} a month — at most one per message per chat member`)),
+      h('section', { class: 'chat-section' },
+        h('h3', { class: 'chat-section-title', text: 'Chat in numbers' }),
+        h('p', { text: `${c.members} members · ${c.groups} groups · ${c.chats} chats in all · biggest group ${c.largest_group} people` }),
+        h('p', { class: 'chat-dim', text: `${Number(c.messages_30d).toLocaleString()} messages in the last 30 days.` }),
+        h('p', { class: 'chat-dim', text: `Daily keep-awake check (stops the free plan pausing): last ${ping}.` })));
   }
 
   async function drawMembers(t) {

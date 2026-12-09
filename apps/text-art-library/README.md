@@ -193,10 +193,25 @@ the menu (☰), for everyone; the ☰ button shows a red count for unread messag
     (or username look-ups) and 20 new groups an hour; 20 reports an hour; 50 unused invites at a time.
   - A report keeps a copy of the reported message, so deleting it afterwards doesn't hide it from admins.
   - Someone added to a group can read the group's earlier messages.
-- **Database updates:** `supabase/migrations/20261209000000_chat.sql` (the chat) and
+- **Database updates:** `supabase/migrations/20261209000000_chat.sql` (the chat),
   `20261209010000_chat_hardening.sql` (the review fixes: limits that can't be dodged, report copies,
-  strong random invite codes, admin flag hidden, one-time admin bootstrap, a capped live-update feed).
-  Both are applied to the project; apply new files in order (Supabase dashboard → SQL, or the CLI).
+  strong random invite codes, admin flag hidden, one-time admin bootstrap, a capped live-update feed)
+  and `20261209020000_chat_foundations.sql` (Wave 0, below). Apply them in order (Supabase
+  dashboard → SQL, or the CLI).
+- **Wave 0 foundations** (`20261209020000_chat_foundations.sql`):
+  - Every message has a *change number* (`seq`) that is renewed whenever it changes. Phones catch
+    up with "everything after change N" (`get_message_changes`) instead of re-downloading pages.
+  - Live updates carry only a tiny per-chat signal (`chat_signals`: chat + latest change number),
+    never whole messages (art can be 20 KB); the phone then fetches just what changed.
+  - Groundwork for alliances: members can be owner (R5), leader (R4) or member; a leaving owner
+    hands over to a leader first; groups hold up to 200 people (`chat_group_cap()`).
+  - Invite codes can be for several people (`max_uses`, shown as "used 3 of 25") and can drop the
+    new member straight into a group (`group_id`; group owners/leaders only, wired up in Wave 2).
+  - Members can no longer see when other members last read a chat.
+  - Daily keep-awake: `netlify/functions/chat-keepalive.js`, scheduled `@daily` in `netlify.toml`,
+    calls the public `keepalive()` function (it only stamps the time, at most once an hour). It runs
+    on the live site only.
+  - Admin → **Room**: storage and live-update use against the free plan's limits, in plain words.
 - **Live updates:** messages arrive instantly over a WebSocket where the network allows it; if that
   can't connect, the chat checks every 4 seconds in an open conversation (every 12 s on the lists,
   every 60 s in the background) — still works, just a little slower.

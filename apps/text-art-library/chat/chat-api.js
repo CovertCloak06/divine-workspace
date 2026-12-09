@@ -188,6 +188,10 @@ export class ChatApi extends EventTarget {
   friends() { return this.rpc('my_friends').then((r) => r || []); }
   blocked() { return this.rpc('my_blocked').then((r) => r || []); }
   people(conversationId) { return this.rpc('conversation_people', { p_conversation: conversationId }).then((r) => r || []); }
+  /** Everything new or changed in a chat since change number `afterSeq` (oldest change first). */
+  changes(conversationId, afterSeq, limit = 200) {
+    return this.rpc('get_message_changes', { p_conversation: conversationId, p_after_seq: afterSeq || 0, p_limit: limit }).then((r) => r || []);
+  }
   messages(conversationId, { before = null, limit = 50 } = {}) {
     return this.rpc('get_messages', { p_conversation: conversationId, p_before: before, p_limit: limit }).then((r) => r || []);
   }
@@ -223,7 +227,11 @@ export class ChatApi extends EventTarget {
   setDisplayName(name) { return this.rpc('set_display_name', { p_name: name }); }
 
   // ---- admin ----
-  createInvite(note, days) { return this.rpc('admin_create_invite', { p_note: note || null, p_days: days }); }
+  createInvite(note, days, maxUses = 1, groupId = null) {
+    return this.rpc('admin_create_invite', { p_note: note || null, p_days: days, p_max_uses: maxUses, p_group: groupId });
+  }
+  /** How much of the free plan is used (admins only). */
+  capacity() { return this.rpc('admin_capacity').then((r) => (Array.isArray(r) ? r[0] : r) || null); }
   revokeInvite(code) { return this.rpc('admin_revoke_invite', { p_code: code }); }
   invites() { return this.rpc('admin_list_invites').then((r) => r || []); }
   members() { return this.rpc('admin_list_members').then((r) => r || []); }
@@ -249,14 +257,18 @@ export class ChatApi extends EventTarget {
   }
 
   // ---- live updates ----
-  /** Subscribe to new/changed messages and "refresh your lists" events. The database's
+  /** Subscribe to chat change signals and "refresh your lists" events. The database's
    *  read rules decide what arrives, so a member only ever hears about their own chats. */
   startLive() {
     if (this.channel || !this.user) return;
     const uid = this.user.id;
     const ch = this.sb.channel(`frostline-chat-${uid}`);
-    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (p) => this.emit('message', p.new))
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'messages' }, (p) => this.emit('message-update', p.new))
+    // Small "chat X changed (latest change number N)" signals — never whole messages.
+    // The phone then fetches only what changed. The database's read rules decide which
+    // chats' signals reach whom.
+    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'chat_signals' }, (p) => {
+      if (p.new && p.new.conversation_id) this.emit('signal', p.new);
+    })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'events', filter: `user_id=eq.${uid}` },
         (p) => this.emit('event', p.new))
       .subscribe((status) => {

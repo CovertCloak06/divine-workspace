@@ -21,7 +21,7 @@
   const db = {
     users: new Map(), profiles: new Map(), invites: new Map(),
     friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
-    nextId: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
+    nextId: 1, nextSeq: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
     revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply
   };
   window.__fakeChat = db;
@@ -42,6 +42,13 @@
   const dmPartner = (key, me) => { const [x, y] = key.split(':'); return x === me ? y : x; };
 
   function emit(table, type, row) { for (const ch of db.channels) ch._deliver(table, type, row); }
+  /** A message was added or changed: give it a fresh change number and signal its chat
+   *  (only the small signal goes out live, never the message itself). */
+  function touch(m) {
+    m.seq = db.nextSeq++;
+    emit('chat_signals', 'UPDATE', { conversation_id: m.conversation_id, seq: m.seq, changed_at: iso() });
+  }
+  const withNames = (m) => { const p = db.profiles.get(m.sender_id); return { ...m, sender_username: p ? p.username : null, sender_display_name: p ? p.display_name : null }; };
   function notify(uid, kind) {
     const ev = { id: db.events.length + 1, user_id: uid, kind, created_at: iso() };
     db.events.push(ev);
@@ -148,6 +155,7 @@
       if (!name || name.length > 40) throw fail('Give the group a name (up to 40 characters)', '22023');
       const people = [...new Set((p_members || []).filter((x) => x && x !== me))];
       if (!people.length) throw fail('Add at least one friend', '22023');
+      if (people.length + 1 > 200) throw fail('A group can have up to 200 people', '22023');
       for (const u of people) if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
       const c = { id: uuid(), is_group: true, name, dm_key: null, created_by: me, created_at: iso(), last_message_at: null };
       db.convos.set(c.id, c);
@@ -228,8 +236,13 @@
         db.members.push({ conversation_id: p_conversation, user_id: other, role: 'member', joined_at: iso(), last_read_at: new Date(Date.parse(row.created_at) - 1).toISOString() });
         notify(other, 'conversations');
       }
-      emit('messages', 'INSERT', { ...row });
+      touch(row);
       return row.id;
+    },
+    get_message_changes(me, { p_conversation, p_after_seq = 0, p_limit = 100 }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return db.messages.filter((m) => m.conversation_id === p_conversation && m.seq > (p_after_seq || 0))
+        .sort((a, b) => a.seq - b.seq).slice(0, Math.max(1, Math.min(p_limit || 100, 200))).map(withNames);
     },
     get_messages(me, { p_conversation, p_before = null, p_limit = 50 }) {
       if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
@@ -242,7 +255,7 @@
       const m = db.messages.find((x) => x.id === p_message && x.sender_id === me && !x.deleted_at);
       if (!m) throw fail('You can only delete your own messages', '42501');
       Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null });
-      emit('messages', 'UPDATE', { ...m });
+      touch(m);
     },
     mark_read(me, { p_conversation }) {
       requireMember(me);
@@ -257,18 +270,30 @@
       db.reports.push({ id: db.reports.length + 1, reporter: me, message_id: p_message, reported_user: p_user || (msg?.sender_id), reason: String(p_reason ?? '').trim() || null, created_at: iso(), resolved_at: null,
         message_body: msg ? msg.body : null, message_art_title: msg ? msg.art_title : null });   // a copy, like the database keeps
     },
-    admin_create_invite(me, { p_note = null, p_days = 14 }) {
+    admin_create_invite(me, { p_note = null, p_days = 14, p_max_uses = 1, p_group = null }) {
       requireAdmin(me);
       const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       let code;
       do { code = Array.from({ length: 8 }, () => abc[Math.floor(Math.random() * abc.length)]).join(''); } while (db.invites.has(code));
-      db.invites.set(code, { code, note: p_note || null, created_by: me, created_at: iso(), expires_at: p_days > 0 ? new Date(Date.now() + p_days * 86400000).toISOString() : null, used_by: null, used_at: null, revoked_at: null });
+      if (!(p_max_uses >= 1 && p_max_uses <= 500)) throw fail('An invite can be used 1 to 500 times', '22023');
+      db.invites.set(code, { code, note: p_note || null, created_by: me, created_at: iso(), expires_at: p_days > 0 ? new Date(Date.now() + p_days * 86400000).toISOString() : null, used_by: null, used_at: null, revoked_at: null, max_uses: p_max_uses || 1, use_count: 0, group_id: p_group });
       return code;
     },
-    admin_revoke_invite(me, { p_code }) { requireAdmin(me); const i = db.invites.get(String(p_code).toUpperCase()); if (i && !i.used_at && !i.revoked_at) i.revoked_at = iso(); },
+    admin_revoke_invite(me, { p_code }) { requireAdmin(me); const i = db.invites.get(String(p_code).toUpperCase()); if (i && i.use_count < i.max_uses && !i.revoked_at) i.revoked_at = iso(); },
     admin_list_invites(me) {
       requireAdmin(me);
-      return [...db.invites.values()].reverse().map((i) => ({ code: i.code, note: i.note, created_at: i.created_at, expires_at: i.expires_at, used_at: i.used_at, used_by_username: i.used_by ? db.profiles.get(i.used_by)?.username ?? null : null, revoked_at: i.revoked_at }));
+      return [...db.invites.values()].reverse().map((i) => ({ code: i.code, note: i.note, created_at: i.created_at, expires_at: i.expires_at, used_at: i.used_at, used_by_username: i.used_by ? db.profiles.get(i.used_by)?.username ?? null : null, revoked_at: i.revoked_at, max_uses: i.max_uses, use_count: i.use_count, group_name: i.group_id ? db.convos.get(i.group_id)?.name ?? null : null }));
+    },
+    admin_capacity(me) {
+      requireAdmin(me);
+      const sizes = [...db.convos.values()].filter((c) => c.is_group).map((c) => membersOf(c.id).length);
+      const recent = db.messages.filter((m) => Date.parse(m.created_at) > Date.now() - 30 * 86400000);
+      return [{
+        db_bytes: 52 * 1048576 + db.messages.length * 400, db_limit_bytes: 500 * 1048576,
+        members: db.profiles.size, groups: sizes.length, chats: db.convos.size, messages_30d: recent.length,
+        deliveries_30d: recent.reduce((n, m) => n + membersOf(m.conversation_id).length, 0), deliveries_limit: 2000000,
+        largest_group: sizes.length ? Math.max(...sizes) : 0, last_ping: db.lastPing || null,
+      }];
     },
     admin_list_members(me) { requireAdmin(me); return [...db.profiles.values()].map((p) => ({ ...p })); },
     admin_set_admin(me, { p_user, p_on }) {
@@ -289,7 +314,7 @@
     admin_delete_message(me, { p_message }) {
       requireAdmin(me);
       const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
-      if (m) { Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null }); emit('messages', 'UPDATE', { ...m }); }
+      if (m) { Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null }); touch(m); }
     },
   };
 
@@ -310,7 +335,7 @@
     return { id: p.id, rpc: (name, args) => runRpc(p.id, name, args) };
   };
   db.addUser = addUser;
-  db.addInvite = (code, extra = {}) => db.invites.set(code, { code, note: null, created_by: null, created_at: iso(), expires_at: null, used_by: null, used_at: null, revoked_at: null, ...extra });
+  db.addInvite = (code, extra = {}) => db.invites.set(code, { code, note: null, created_by: null, created_at: iso(), expires_at: null, used_by: null, used_at: null, revoked_at: null, max_uses: 1, use_count: 0, group_id: null, ...extra });
   db.befriend = (u1, u2) => { const a = db.as(u1); const b = db.as(u2); a.rpc('send_friend_request', { p_username: u2 }); b.rpc('respond_friend_request', { p_user: a.id, p_accept: true }); };
   db.setLive = (on) => { db.live = !!on; for (const ch of db.channels) ch._status(); };
   db.idOf = (username) => profileByName(username)?.id ?? null;
@@ -392,7 +417,7 @@
           _deliver: (table, type, row) => {
             const uid = currentUid();
             if (!subscribed || !db.live || !uid) return;
-            if (table === 'messages' && !isMember(row.conversation_id, uid)) return;   // the read rules
+            if (table === 'chat_signals' && !isMember(row.conversation_id, uid)) return;   // the read rules
             if (table === 'events' && row.user_id !== uid) return;
             for (const h of handlers) {
               if (h.filter.table !== table || (h.filter.event !== '*' && h.filter.event !== type)) continue;
@@ -426,10 +451,13 @@
       if (!/^[a-z0-9_]{3,20}$/.test(username)) return reply(400, { error: 'Usernames are 3–20 characters: lowercase letters, numbers or _', field: 'username' });
       if (String(body.password || '').length < 8) return reply(400, { error: 'Passwords need at least 8 characters', field: 'password' });
       const inv = db.invites.get(invite);
-      if (!inv || inv.used_at || inv.revoked_at || (inv.expires_at && Date.parse(inv.expires_at) < Date.now())) return reply(400, { error: 'That invite code is not valid — it may be used, expired or cancelled', field: 'invite' });
+      if (!inv || inv.use_count >= inv.max_uses || inv.revoked_at || (inv.expires_at && Date.parse(inv.expires_at) < Date.now())) return reply(400, { error: 'That invite code is not valid — it may be used, expired or cancelled', field: 'invite' });
       if (profileByName(username)) return reply(409, { error: 'That username is taken', field: 'username' });
       const id = addUser({ username, password: body.password, display_name: String(body.displayName || '').trim() || null });
-      Object.assign(inv, { used_by: id, used_at: iso() });
+      Object.assign(inv, { used_by: id, used_at: iso(), use_count: inv.use_count + 1 });
+      if (inv.group_id && db.convos.get(inv.group_id)?.is_group && !isMember(inv.group_id, id)) {
+        db.members.push({ conversation_id: inv.group_id, user_id: id, role: 'member', joined_at: iso(), last_read_at: iso() });
+      }
       return reply(200, { ok: true, username });
     }
     const token = String(init.headers?.Authorization || '').replace('Bearer ', '');

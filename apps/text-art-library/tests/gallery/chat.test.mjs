@@ -115,7 +115,7 @@ siteSuite('chat', (env) => {
 
   test('joining with an invite code: checks first, explains a bad code, then signs straight in', async () => {
     const { page, errors } = await chatApp(env, { seed: { invites: ['JOINME23', 'USEDUP99'] } });
-    await backend(page, () => { window.__fakeChat.invites.get('USEDUP99').used_at = new Date().toISOString(); });
+    await backend(page, () => { window.__fakeChat.invites.get('USEDUP99').use_count = 1; });
     await openChat(page);
     await page.click('.chat-seg-btn >> text=I have an invite');
     const fnCalls = () => backend(page, () => window.__fakeChat.calls.filter((c) => c.name === 'fn.signup').length);
@@ -575,6 +575,67 @@ siteSuite('chat', (env) => {
     await page.click('.chat-dialog-buttons button:text-is("Remove member")');
     await toast(page, /remove their admin rights first/);
     assert.ok(await backend(page, () => !!window.__fakeChat.idOf('dave')), 'dave is still a member');
+    assert.deepEqual(errors, []);
+  });
+
+  test('checking for new messages fetches only what changed (not the whole page again)', async () => {
+    const { page, errors } = await chatApp(env, { seed: { live: false } });
+    await signIn(page);
+    const cid = await bobWrites(page, 'start');
+    await page.waitForSelector('.chat-row', { timeout: 15000 });
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=start');
+    await backend(page, (c) => window.__fakeChat.as('bob').rpc('send_message', { p_conversation: c, p_body: 'one more' }), cid);
+    await page.waitForSelector('.cm-msg >> text=one more', { timeout: 8000 });
+    await page.waitForTimeout(4500);   // another quiet check
+    const calls = await backend(page, () => window.__fakeChat.calls.reduce((n, c) => { n[c.name] = (n[c.name] || 0) + 1; return n; }, {}));
+    assert.equal(calls.get_messages, 1, 'the page of messages is loaded once');
+    assert.ok(calls.get_message_changes >= 2, 'after that, only changes are fetched');
+    const sent = await backend(page, () => window.__fakeChat.calls.filter((c) => c.name === 'get_message_changes').map((c) => c.args.p_after_seq));
+    assert.ok(sent.every((n) => n > 0), 'always "changes after the last one I have"');
+    assert.deepEqual(errors, []);
+  });
+
+  test('a deleted message disappears live through the small change signal', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await bobWrites(page, 'oops wrong chat');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg.theirs >> text=oops wrong chat');
+    await backend(page, () => {
+      const f = window.__fakeChat;
+      const m = f.messages.find((x) => x.body === 'oops wrong chat');
+      f.as('bob').rpc('delete_message', { p_message: m.id });
+    });
+    await page.waitForSelector('.cm-msg.theirs .cm-deleted >> text=Message deleted', { timeout: 4000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('admin: one invite code for several people, and the "Room" numbers for the free plan', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await page.click('.chat-settings-btn');
+    await inPanel(page, 'Open admin');
+    await page.waitForSelector('.chat-panel[data-screen=admin]');
+    await page.selectOption('.chat-admin-pane select[aria-label="Who can use it"]', '5');
+    await inPanel(page, 'Make an invite code');
+    await page.waitForSelector('.chat-invite-card >> text=works for up to 5 people');
+    const code = (await page.textContent('.chat-invite-code')).replace('-', '');
+    for (const u of ['ana', 'ben']) {
+      const r = await page.evaluate(async ([c, name]) => (await fetch('https://rqfmlniwobkvlenrqfjr.supabase.co/functions/v1/chat-account', {
+        method: 'POST', body: JSON.stringify({ action: 'signup', invite: c, username: name, password: 'longenough1' }) })).status, [code, u]);
+      assert.equal(r, 200, `${u} joined with the shared code`);
+    }
+    await page.click('.chat-seg-btn >> text=Members');
+    await page.click('.chat-seg-btn >> text=Invites');
+    await page.waitForSelector(`.chat-person:has-text("${code.slice(0, 4)}-${code.slice(4)}") >> text=used 2 of 5`);
+    await page.click('.chat-seg-btn >> text=Room');
+    await page.waitForSelector('.chat-meter');
+    const room = await page.textContent('.chat-admin-pane');
+    assert.match(room, /Plenty of room/);
+    assert.match(room, /MB of 500 MB/);
+    assert.match(room, /6 members/);
+    assert.equal(await page.locator('.chat-meter-bar').count(), 2);
     assert.deepEqual(errors, []);
   });
 

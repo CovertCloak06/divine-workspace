@@ -15,10 +15,12 @@ const MEMBER = '00000000-0000-4000-8000-00000000000b';
 function fakeSupabase({ key = SECRET } = {}) {
   const db = {
     invites: new Map([
-      ['GOODCODE', { used_at: null, revoked_at: null, expires_at: null }],
-      ['USEDCODE', { used_at: '2026-01-01T00:00:00Z', revoked_at: null, expires_at: null }],
-      ['REVOKED1', { used_at: null, revoked_at: '2026-01-01T00:00:00Z', expires_at: null }],
-      ['EXPIRED1', { used_at: null, revoked_at: null, expires_at: '2020-01-01T00:00:00Z' }],
+      ['GOODCODE', { use_count: 0, max_uses: 1, revoked_at: null, expires_at: null }],
+      ['USEDCODE', { use_count: 1, max_uses: 1, revoked_at: null, expires_at: null }],
+      ['REVOKED1', { use_count: 0, max_uses: 1, revoked_at: '2026-01-01T00:00:00Z', expires_at: null }],
+      ['EXPIRED1', { use_count: 0, max_uses: 1, revoked_at: null, expires_at: '2020-01-01T00:00:00Z' }],
+      ['TEAMCODE', { use_count: 3, max_uses: 25, revoked_at: null, expires_at: null }],
+      ['TEAMFULL', { use_count: 25, max_uses: 25, revoked_at: null, expires_at: null }],
     ]),
     profiles: new Map([
       [ADMIN, { id: ADMIN, username: 'alice', is_admin: true }],
@@ -62,9 +64,9 @@ function fakeSupabase({ key = SECRET } = {}) {
       const b = JSON.parse(init.body);
       if ([...db.users.values()].some((x) => x.email === b.email)) return reply(422, { code: 422, error_code: 'email_exists', msg: 'A user with this email address has already been registered' });
       const inv = db.invites.get(b.user_metadata?.invite);
-      if (!inv || inv.used_at) return reply(500, { code: 500, error_code: 'unexpected_failure', msg: 'Database error creating new user' });
+      if (!inv || inv.use_count >= inv.max_uses) return reply(500, { code: 500, error_code: 'unexpected_failure', msg: 'Database error creating new user' });
       const id = crypto.randomUUID();
-      inv.used_at = new Date().toISOString();
+      inv.use_count += 1;
       db.users.set(id, { id, email: b.email, password: b.password, confirmed: b.email_confirm, meta: b.user_metadata });
       db.profiles.set(id, { id, username: b.email.split('@')[0], is_admin: false });
       return reply(200, { id, email: b.email });
@@ -108,7 +110,7 @@ test('sign-up with a valid invite makes a confirmed username account', async () 
   assert.ok(user, 'login created with the placeholder address');
   assert.equal(user.confirmed, true, 'no confirmation email needed');
   assert.deepEqual(user.meta, { invite: 'GOODCODE', display_name: 'Carol W' });
-  assert.ok(sb.db.invites.get('GOODCODE').used_at, 'invite used up');
+  assert.equal(sb.db.invites.get('GOODCODE').use_count, 1, 'invite used up');
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
 });
 
@@ -125,6 +127,16 @@ test('sign-up refuses bad input before asking Supabase', async () => {
     assert.equal(data.field, field);
     assert.equal(sb.db.calls.length, 0, 'no Supabase call for bad input');
   }
+});
+
+test('a code for several people keeps working until its last use', async () => {
+  const sb = fakeSupabase();
+  const { res } = await call({ action: 'signup', invite: 'TEAMCODE', username: 'teammate', password: 'longenough' }, { sb });
+  assert.equal(res.status, 200);
+  assert.equal(sb.db.invites.get('TEAMCODE').use_count, 4);
+  const full = await call({ action: 'signup', invite: 'TEAMFULL', username: 'toolate', password: 'longenough' });
+  assert.equal(full.res.status, 400);
+  assert.equal(full.data.field, 'invite');
 });
 
 test('sign-up explains used, cancelled and expired invites', async () => {
@@ -155,7 +167,7 @@ test('sign-up turns a refused account (the database gate) into a plain message',
   let first = true;
   const racing = async (url, init) => {
     // the invite looks fine when checked, but is used by someone else a moment later
-    if (String(url).includes('/auth/v1/admin/users') && first) { first = false; sb.db.invites.get('GOODCODE').used_at = 'now'; }
+    if (String(url).includes('/auth/v1/admin/users') && first) { first = false; sb.db.invites.get('GOODCODE').use_count = 1; }
     return orig(url, init);
   };
   const res = await handle(post({ action: 'signup', invite: 'GOODCODE', username: 'erin', password: 'longenough' }), ENV, racing);

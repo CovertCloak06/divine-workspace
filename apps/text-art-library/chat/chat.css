@@ -344,6 +344,14 @@ select.chat-input { appearance: auto; }
 .chat-report-reason { font-style: italic; }
 .chat-report-msg { padding: 8px 10px; border-radius: 8px; background: #0a1628; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; }
 
+/* ---------- admin: room left ---------- */
+.chat-meter { display: flex; flex-direction: column; gap: 5px; margin: 6px 0 4px; }
+.chat-meter-head { display: flex; justify-content: space-between; font-weight: 800; }
+.chat-meter-hot { color: #ffb3b5; font-weight: 800; }
+.chat-meter-bar { height: 10px; border-radius: 5px; background: #0a1628; border: 1px solid var(--c-line); overflow: hidden; }
+.chat-meter-bar span { display: block; height: 100%; border-radius: 5px; background: linear-gradient(90deg, var(--c-accent), var(--c-accent-2)); }
+.chat-meter-bar span.is-hot { background: linear-gradient(90deg, #e5484d, #ff8a8d); }
+
 /* ---------- conversation ---------- */
 .cm-wrap { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 .cm-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px 10px 6px; -webkit-overflow-scrolling: touch; }

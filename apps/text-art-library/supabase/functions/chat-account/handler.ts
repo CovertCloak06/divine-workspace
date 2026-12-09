@@ -80,11 +80,13 @@ async function signup(body: any, base: string, key: string, fetchFn: FetchFn): P
   if (pw) return fail(400, pw, 'password');
 
   const rest = { headers: { ...keyHeaders(key), Accept: 'application/json' } };
-  const invRes = await fetchFn(`${base}/rest/v1/invites?code=eq.${invite}&select=used_at,revoked_at,expires_at`, rest);
+  const invRes = await fetchFn(`${base}/rest/v1/invites?code=eq.${invite}&select=use_count,max_uses,revoked_at,expires_at`, rest);
   if (!invRes.ok) return fail(503, 'Chat sign-up is not available right now — try again soon');
   const inv = (await readJson(invRes)) ?? [];
   const row = inv[0];
-  if (!row || row.used_at || row.revoked_at || (row.expires_at && Date.parse(row.expires_at) < Date.now())) {
+  // a code can be for one person or several (max_uses); the database re-checks all of this
+  const usedUp = !row || Number(row.use_count ?? 0) >= Number(row.max_uses ?? 1);
+  if (usedUp || row.revoked_at || (row.expires_at && Date.parse(row.expires_at) < Date.now())) {
     return fail(400, 'That invite code is not valid — it may be used, expired or cancelled', 'invite');
   }
   const nameRes = await fetchFn(`${base}/rest/v1/profiles?username=eq.${username}&select=id`, rest);

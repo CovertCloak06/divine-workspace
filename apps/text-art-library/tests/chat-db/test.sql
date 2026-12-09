@@ -425,8 +425,119 @@ reset role;
 select t.ok(not has_table_privilege('authenticated', 'public.action_log', 'select'), 'members cannot see the action log');
 select t.ok(not has_table_privilege('authenticated', 'public.chat_meta', 'select'), 'members cannot see chat settings');
 
+\echo '# foundations: change numbers, slim live signals, ranks, bigger groups, multi-use invites, privacy, keep-alive, room meter'
+insert into public.invites (code, max_uses) values ('MULTI300', 300), ('THREEUSE', 3);
+set role supabase_auth_admin;
+select t.signup(gen_random_uuid(), 'tri_' || g, 'THREEUSE') from generate_series(1, 3) g;
+select t.raises($$select t.signup(gen_random_uuid(), 'tri_4', 'THREEUSE')$$, 'not valid', 'a 3-use invite stops after 3 people');
+select t.signup(gen_random_uuid(), 'm_' || lpad(g::text, 3, '0'), 'MULTI300') from generate_series(1, 201) g;
+reset role;
+select t.ok((select use_count = 3 from public.invites where code = 'THREEUSE'), 'the invite counted its 3 uses');
+select t.ok((select count(*) = 3 from public.invite_uses where code = 'THREEUSE'), 'and remembers who used it');
+select t.ok((select use_count = 201 from public.invites where code = 'MULTI300'), 'one code brought in 201 people');
+
+-- a whole alliance: 200 people in one group, and not one more
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(a.id, b.id), greatest(a.id, b.id), a.id, 'accepted'
+  from public.profiles a, public.profiles b
+ where a.username = 'm_001' and b.username like 'm\_%' and b.username <> 'm_001';
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'm_001'), false);
+set role authenticated;
+select public.create_group('Alliance', (select array_agg(id) from public.profiles
+                                          where username like 'm\_%' and username not in ('m_001', 'm_201'))) as big \gset
+select t.ok((select count(*) from public.conversation_people(:'big')) = 200, 'a group can hold 200 people');
+select t.raises(format('select public.add_group_members(%L, array[(select id from public.profiles where username = %L)])', :'big', 'm_201'),
+                'up to 200 people', 'but not 201');
+select public.create_group('Small', array[(select id from public.profiles where username = 'm_002')]) as small \gset
+reset role;
+insert into public.invites (code, max_uses, group_id) values ('FULLGRP1', 5, :'big'), ('JOINGRP1', 5, :'small');
+set role supabase_auth_admin;
+select t.raises($$select t.signup(gen_random_uuid(), 'latecomer', 'FULLGRP1')$$, 'group is full', 'an invite into a full group is refused');
+select t.signup(gen_random_uuid(), 'joiner', 'JOINGRP1');
+reset role;
+select t.ok((select m.role = 'member' from public.conversation_members m join public.profiles p on p.id = m.user_id
+              where m.conversation_id = :'small' and p.username = 'joiner'), 'a group invite drops the new member straight into the group');
+
+-- ranks groundwork: a leaving owner hands over to a leader before an older plain member
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'm_001'), false);
+set role authenticated;
+select public.add_group_members(:'small', array[(select id from public.profiles where username = 'm_003')]);
+reset role;
+update public.conversation_members set role = 'leader'
+ where conversation_id = :'small' and user_id = (select id from public.profiles where username = 'm_003');
+select t.raises($$update public.conversation_members set role = 'boss'$$, 'violates check constraint', 'only owner, leader or member');
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'm_001'), false);
+set role authenticated;
+select public.leave_conversation(:'small');
+reset role;
+select t.ok((select p.username from public.conversation_members m join public.profiles p on p.id = m.user_id
+              where m.conversation_id = :'small' and m.role = 'owner') = 'm_003', 'the group passed to its leader, not the longest-standing member');
+
+-- multi-use, group invites from the app: only the group's owner/leaders, and only admins
+update public.profiles set is_admin = true where username = 'm_003';
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'newcomer'), false);
+set role authenticated;
+select t.raises(format('select public.admin_create_invite(%L, 7, 5, %L)', 'x', :'small'), 'owner or leaders', 'an admin outside the group cannot invite into it');
+select t.raises($$select public.admin_create_invite('x', 7, 0)$$, '1 to 500', 'an invite needs 1 to 500 uses');
+reset role;
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'm_003'), false);
+set role authenticated;
+select public.admin_create_invite('alliance', 7, 25, :'small') as gcode \gset
+select t.ok((select max_uses = 25 and use_count = 0 and group_name = 'Small' from public.admin_list_invites() where code = :'gcode'),
+            'the admin list shows uses and the group');
+reset role;
+select t.ok((select group_id = :'small'::uuid from public.invites where code = :'gcode'), 'the invite points at the group');
+
+-- change numbers and small live signals
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'm_003'), false);
+set role authenticated;
+select public.send_message(:'small', 'hello small') as sm \gset
+select seq as sm_seq from public.get_messages(:'small') where id = :sm \gset
+select t.ok((select seq from public.chat_signals where conversation_id = :'small'::uuid) = :sm_seq, 'the chat''s signal carries the new change number');
+select public.delete_message(:sm);
+select t.ok((select seq > :sm_seq from public.get_messages(:'small') where id = :sm), 'a change gives the message a higher change number');
+select t.ok((select count(*) = 1 and bool_and(deleted_at is not null) from public.get_message_changes(:'small', :sm_seq)),
+            'catching up after N returns only what changed since');
+select t.ok((select count(*) from public.get_message_changes(:'small', 0)) >= 1, 'and from zero returns everything');
+select t.ok((select count(*) > 0 from public.conversation_members where conversation_id = :'small'::uuid), 'members can still see who is in the chat');
+select t.raises($$select last_read_at from public.conversation_members$$, 'permission denied', 'but not when others last read it');
+reset role;
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'newcomer'), false);
+set role authenticated;
+select t.ok((select count(*) from public.chat_signals where conversation_id = :'small'::uuid) = 0, 'outsiders do not get the chat''s signals');
+select t.raises(format('select public.get_message_changes(%L, 0)', :'small'), 'not in this chat', 'or its changes');
+reset role;
+
+-- keep-alive: public, harmless, writes at most once an hour
+set role anon;
+select t.ok(public.keepalive() = 'ok', 'anyone can call keep-alive');
+reset role;
+select updated_at as ping1 from public.chat_meta where key = 'last_ping' \gset
+set role anon;
+select public.keepalive();
+reset role;
+select t.ok((select updated_at from public.chat_meta where key = 'last_ping') = :'ping1'::timestamptz, 'a second call within the hour writes nothing');
+set role anon;
+select t.raises('select * from public.chat_meta', 'permission denied', 'and it reveals nothing');
+reset role;
+
+-- room meter
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'm_003'), false);
+set role authenticated;
+select t.ok((select members >= 205 and db_bytes > 0 and deliveries_limit = 2000000 and largest_group = 200 and last_ping is not null
+               from public.admin_capacity()), 'the admin sees the room left on the free plan');
+reset role;
+select set_config('request.jwt.claim.sub', (select id::text from public.profiles where username = 'm_002'), false);
+set role authenticated;
+select t.raises('select * from public.admin_capacity()', 'admins only', 'members do not');
+reset role;
+
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text)', 'execute'), 'anon cannot call send_message');
+select t.ok(not has_function_privilege('anon', 'public.get_message_changes(uuid,bigint,integer)', 'execute'), 'anon cannot read changes');
+select t.ok(has_function_privilege('anon', 'public.keepalive()', 'execute'), 'anon can call keep-alive (and only that)');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('anon', p.oid, 'execute')) = 1, 'keep-alive is the only function open to signed-out visitors');
 select t.ok(has_function_privilege('authenticated', 'public.send_message(uuid,text,text,text,text)', 'execute'), 'members can call send_message');
 select t.ok(not has_function_privilege('authenticated', 'public.are_friends(uuid,uuid)', 'execute'), 'members cannot probe other people''s friendships');
 select t.ok(not has_function_privilege('authenticated', 'public.is_blocked_between(uuid,uuid)', 'execute'), 'members cannot probe other people''s blocks');
@@ -436,7 +547,9 @@ select t.ok(not has_table_privilege('authenticated', 'public.messages', 'insert'
 select t.ok(not has_table_privilege('authenticated', 'public.profiles', 'update'), 'no direct updates');
 select t.ok(not has_table_privilege('anon', 'public.profiles', 'select'), 'anon reads nothing');
 select t.ok((select count(*) from pg_publication_tables where pubname = 'supabase_realtime'
-              and tablename in ('messages', 'events')) = 2, 'messages and events are live');
+              and tablename in ('chat_signals', 'events')) = 2, 'chat signals and events are live');
+select t.ok((select count(*) from pg_publication_tables where pubname = 'supabase_realtime'
+              and tablename = 'messages') = 0, 'whole messages are no longer broadcast (only small signals)');
 select t.ok((select count(*) from pg_publication_tables where pubname = 'supabase_realtime'
               and tablename in ('friendships', 'conversation_members')) = 0, 'friendships are not broadcast');
 select t.ok((select bool_and(relrowsecurity) from pg_class where relnamespace = 'public'::regnamespace and relkind = 'r'),

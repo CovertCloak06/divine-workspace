@@ -51,8 +51,7 @@ export class ChatApp {
     if (!this.apiPromise) {
       this.apiPromise = loadLibrary().then((lib) => {
         const api = new ChatApi({ lib });
-        api.addEventListener('message', (e) => this.onLiveMessage(e.detail, false));
-        api.addEventListener('message-update', (e) => this.onLiveMessage(e.detail, true));
+        api.addEventListener('signal', (e) => this.onSignal(e.detail));
         api.addEventListener('event', (e) => this.onLiveEvent(e.detail));
         api.addEventListener('live', () => this.schedulePolls());
         api.addEventListener('signed-out', () => this.onSignedOut({ note: 'You were signed out. Sign in again to keep chatting.' }));
@@ -359,10 +358,12 @@ export class ChatApp {
   }
 
   /* ---------- live updates + polling fallback ---------- */
-  onLiveMessage(row, isUpdate) {
-    if (!row || !this.me) return;
+  /** A chat changed (new, deleted or edited messages): the open conversation fetches just
+   *  the changes; the chats list refreshes shortly after. */
+  onSignal(sig) {
+    if (!sig || !this.me) return;
     const s = this.top();
-    if (s && s.convoId === row.conversation_id && s.onMessage) s.onMessage(row, isUpdate);
+    if (s && s.convoId === sig.conversation_id && s.onSignal) s.onSignal(Number(sig.seq));
     this.debounce('convos', () => this.refreshConvos(), 400);
   }
 
