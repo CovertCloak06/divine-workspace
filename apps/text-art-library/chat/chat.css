@@ -2,43 +2,56 @@
    picture view, and the chat panel. Loaded with the gallery (small); everything is
    scoped under .chat-* / .cm-* so nothing here touches the gallery's own styles. */
 
-/* ---------- header button (mirrors the menu button on the left) ---------- */
-.chat-btn-header {
-  position: absolute;
-  right: 12px;
-  top: 14px;
-  width: 40px;
-  height: 40px;
-  display: inline-flex;
+/* ---------- Chat in the menu (☰), and its counts ---------- */
+.drawer-chat-cta {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 0;
-  padding: 0;
+  justify-content: space-between;
+  gap: 10px;
+  width: calc(100% - 24px);
+  margin: 12px 12px 4px;
+  padding: 13px 16px;
+  background: linear-gradient(180deg, rgba(74, 159, 212, 0.26), rgba(74, 159, 212, 0.12));
+  border: 1.5px solid rgba(124, 196, 240, 0.6);
+  border-radius: 12px;
+  color: #dff2ff;
+  font: 800 15px/1 'Fredoka', 'Nunito', sans-serif;
+  letter-spacing: 0.04em;
+  text-align: left;
   cursor: pointer;
-  color: #fff;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
   -webkit-tap-highlight-color: transparent;
-  z-index: 5;
 }
-.chat-btn-header svg { width: 26px; height: 26px; display: block; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45)); }
-.chat-btn-header:focus-visible { outline: 2px solid #a3e5f8; outline-offset: 2px; border-radius: 10px; }
-.chat-btn-header.is-loading svg { animation: chat-pulse 0.9s ease-in-out infinite; }
+.drawer-chat-cta:hover { background: rgba(74, 159, 212, 0.32); color: #fff; }
+.drawer-chat-cta:focus-visible { outline: 2px solid #a3e5f8; outline-offset: 2px; }
+.drawer-chat-cta.is-loading .drawer-chat-ico { animation: chat-pulse 0.9s ease-in-out infinite; }
+.drawer-chat-label { display: inline-flex; align-items: center; gap: 10px; }
+.drawer-chat-ico { width: 22px; height: 22px; flex: 0 0 auto; }
 .chat-badge {
-  position: absolute;
-  top: 2px;
-  right: 0;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 9px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
   background: #e5484d;
   color: #fff;
-  font: 800 11px/18px 'Nunito', system-ui, sans-serif;
+  font: 800 12px/20px 'Nunito', system-ui, sans-serif;
+  letter-spacing: 0;
   text-align: center;
-  box-shadow: 0 0 0 2px #0d1a2e;
   pointer-events: none;
 }
 .chat-badge[hidden] { display: none; }
+/* on the ☰ button: a small count in its top-right corner */
+.chat-badge-burger {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 18px;
+  box-shadow: 0 0 0 2px #0d1a2e;
+}
 @keyframes chat-pulse { 50% { opacity: 0.45; } }
 
 /* ---------- picture view: send to a friend ---------- */

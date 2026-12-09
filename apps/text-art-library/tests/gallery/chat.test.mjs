@@ -36,7 +36,10 @@ function chatApp(env, { seed = {}, signedInAs = null, ...opts } = {}) {
   });
 }
 
+/** Chat lives in the menu (☰): open the menu, tap Chat. */
 async function openChat(page) {
+  await page.click('#hamburger');
+  await page.waitForSelector('#themes-drawer.open');
   await page.click('#btn-chat');
   await page.waitForSelector('#chat-overlay.open');
 }
@@ -52,7 +55,8 @@ const screen = (page) => page.getAttribute('.chat-panel', 'data-screen');
 const title = (page) => page.textContent('.chat-title');
 const inPanel = (page, text) => page.click(`.chat-panel button:has-text("${text}")`);
 const toast = (page, re) => page.waitForFunction((src) => new RegExp(src).test(document.querySelector('.chat-toast.show')?.textContent || ''), re.source);
-const headerBadge = (page) => page.$eval('#btn-chat .chat-badge', (b) => (b.hidden ? null : b.textContent));
+/** The red count on the menu button (☰) — what you see without opening anything. */
+const headerBadge = (page) => page.$eval('#hamburger .chat-badge', (b) => (b.hidden ? null : b.textContent));
 /** Run something in the fake backend (e.g. as another member). */
 const backend = (page, fn, arg) => page.evaluate(fn, arg);
 const bobWrites = (page, text) => backend(page, (t) => {
@@ -64,18 +68,31 @@ const bobWrites = (page, text) => backend(page, (t) => {
 }, text);
 
 siteSuite('chat', (env) => {
-  test('the chat button sits in the header; nothing heavy loads until someone opens chat', async () => {
+  test('Chat is the first thing in the menu (for everyone, not just editors); nothing heavy loads until it is opened', async () => {
     const { page, errors } = await chatApp(env);
-    const where = await page.$eval('#btn-chat', (b) => ({ inHeader: !!b.closest('.header'), label: b.getAttribute('aria-label'), badgeHidden: b.querySelector('.chat-badge').hidden }));
-    assert.deepEqual(where, { inHeader: true, label: 'Open chat', badgeHidden: true });
-    const box = await page.locator('#btn-chat').boundingBox();
-    assert.ok(box.x > 390 / 2 && box.y < 80, 'top-right of the header');
+    assert.equal(await page.locator('.header .chat-btn-header, .header #btn-chat').count(), 0, 'no chat bubble in the header');
+    assert.equal(await page.locator('body.editor').count(), 0, 'a regular visitor, not the editor');
+    await page.click('#hamburger');
+    await page.waitForSelector('#themes-drawer.open');
+    const where = await page.$eval('#btn-chat', (b) => ({
+      inMenu: !!b.closest('#themes-drawer'),
+      first: b === b.closest('#drawer-sections').querySelector('button, section'),
+      text: b.textContent.replace(/\s+/g, ' ').trim(),
+      label: b.getAttribute('aria-label'),
+      badgeHidden: b.querySelector('.chat-badge').hidden,
+    }));
+    assert.deepEqual(where, { inMenu: true, first: true, text: 'Chat 0', label: 'Open chat', badgeHidden: true });
+    assert.equal(await page.isVisible('#btn-chat'), true);
+    const menuItems = await page.$$eval('#drawer-sections > button:not([hidden]), #drawer-sections > section', (els) => els.filter((e) => getComputedStyle(e).display !== 'none').map((e) => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 14).trim()));
+    assert.deepEqual(menuItems, ['Chat 0', 'Send Feedback'], 'a visitor\'s menu: Chat, then Send Feedback');
+    await page.click('#drawer-close');
     const loaded = () => env.server.hits.filter((h) => /chat-ui|chat-convo|chat-people|vendor\/supabase/.test(h));
     assert.deepEqual(loaded(), [], 'the chat screens and the Supabase library are not downloaded with the gallery');
     await openChat(page);
     await page.waitForSelector('.chat-auth');
     assert.ok(loaded().some((h) => h.includes('chat-ui.js')), 'the chat screens load on first open');
     assert.equal(await title(page), 'Frostline Chat');
+    await page.waitForSelector('#themes-drawer', { state: 'hidden' });   // the menu got out of the way
     assert.deepEqual(errors, []);
   });
 
@@ -144,8 +161,10 @@ siteSuite('chat', (env) => {
     await page.waitForFunction(() => /No member with that username/.test(document.querySelector('.chat-page > .chat-section .chat-error').textContent));
     await page.click('.chat-close');
     await backend(page, () => window.__fakeChat.as('carol').rpc('send_friend_request', { p_username: 'alice' }));
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1' && !document.querySelector('#btn-chat .chat-badge').hidden);
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '1' && !document.querySelector('#hamburger .chat-badge').hidden);
     assert.match(await page.getAttribute('#btn-chat', 'aria-label'), /1 new/);
+    assert.match(await page.getAttribute('#hamburger', 'aria-label'), /1 new in chat/, 'the menu button says so too');
+    assert.equal(await page.$eval('#btn-chat .chat-badge', (b) => (b.hidden ? null : b.textContent)), '1', 'and Chat inside the menu shows the count');
     await openChat(page);
     assert.equal(await screen(page), 'friends', 'chat reopens where you left it');
     await page.click('.chat-back');
@@ -184,13 +203,13 @@ siteSuite('chat', (env) => {
     await page.click('.chat-back');
     await page.click('.chat-close');
     await bobWrites(page, 'you there?');
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1');
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '1');
     await openChat(page);
     await page.waitForSelector('.chat-row.has-unread .chat-unread >> text=1');
     assert.match(await page.textContent('.chat-row .chat-row-preview'), /you there\?/);
     await page.click('.chat-row');
     await page.waitForSelector('.cm-msg.theirs >> text=you there?');
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 4000 });
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').hidden, null, { timeout: 4000 });
     assert.deepEqual(errors, []);
   });
 
@@ -362,7 +381,7 @@ siteSuite('chat', (env) => {
     const { page, errors } = await chatApp(env, { signedInAs: 'alice' });
     await page.waitForFunction(() => window.__fakeChat.channels.size > 0, null, { timeout: 10000 });
     await bobWrites(page, 'ping');
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1' && !document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '1' && !document.querySelector('#hamburger .chat-badge').hidden, null, { timeout: 10000 });
     await openChat(page);
     await page.waitForSelector('.chat-panel[data-screen=home] .chat-row');
     assert.deepEqual(errors, []);
@@ -453,11 +472,11 @@ siteSuite('chat', (env) => {
     await page.waitForSelector('.cm-msg >> text=first');
     await page.click('.chat-close');
     await bobWrites(page, 'while you were away');
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1');
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '1');
     await openChat(page);
     assert.equal(await screen(page), 'conversation', 'chat reopens on the conversation you left');
     await page.waitForSelector('.cm-msg >> text=while you were away', { timeout: 2500 });
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').hidden, null, { timeout: 3000 });
     assert.deepEqual(errors, []);
   });
 
@@ -475,9 +494,9 @@ siteSuite('chat', (env) => {
     await setHidden(true);
     await bobWrites(page, 'are you there');
     await page.waitForSelector('.cm-msg >> text=are you there');
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').textContent === '1', null, { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '1', null, { timeout: 3000 });
     await setHidden(false);
-    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').hidden, null, { timeout: 3000 });
     assert.deepEqual(errors, []);
   });
 

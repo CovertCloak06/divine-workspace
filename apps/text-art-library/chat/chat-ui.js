@@ -153,6 +153,8 @@ export class ChatApp {
   show() {
     if (this.isOpen()) return;
     this.lastFocus = document.activeElement;
+    // opened from the menu, which closes: give focus back to the menu button afterwards
+    if (this.lastFocus?.closest?.('#themes-drawer')) this.lastFocus = document.getElementById('hamburger');
     this.el.hidden = false;
     document.documentElement.classList.add('chat-open');
     requestAnimationFrame(() => this.el.classList.add('open'));
@@ -336,15 +338,17 @@ export class ChatApp {
   incomingCount() { return this.friends.filter((f) => f.status === 'pending' && f.incoming).length; }
   unreadCount() { return this.convos.reduce((n, c) => n + (c.unread || 0), 0); }
 
+  /** The red counts: on the menu button (☰) and on Chat inside the menu. */
   updateBadge() {
     const total = this.me ? this.unreadCount() + this.incomingCount() : 0;
-    const btn = document.getElementById('btn-chat');
-    const badge = btn?.querySelector('.chat-badge');
-    if (badge) {
+    for (const badge of document.querySelectorAll('[data-chat-badge]')) {
       badge.textContent = total > 99 ? '99+' : String(total);
       badge.hidden = total === 0;
     }
+    const btn = document.getElementById('btn-chat');
     if (btn) btn.setAttribute('aria-label', total ? `Open chat — ${total} new` : 'Open chat');
+    const burger = document.getElementById('hamburger');
+    if (burger) burger.setAttribute('aria-label', total ? `Open menu — ${total} new in chat` : 'Open menu');
     const friendsDot = this.actionsEl?.querySelector('.chat-friends-btn .chat-dot');
     if (friendsDot) friendsDot.hidden = this.incomingCount() === 0;
   }

@@ -3129,6 +3129,7 @@ async function copyArt(text, btn, isLightbox, id) {
 /* wos123: the small set of gallery helpers the chat (chat/*.js) may use. */
 window.FrostlineHost = {
   toast: (msg, ms) => showToast(msg, ms),
+  closeMenu: () => closeDrawer(),       // chat opens from the menu (☰), which then closes
   copyArt: (text, btn) => copyArt(text, btn, true),
   hasPiece: (id) => state.merged.some((p) => p.id === id && !p.draft),
   openPiece: (id) => {

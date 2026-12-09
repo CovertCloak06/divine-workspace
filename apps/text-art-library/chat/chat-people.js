@@ -247,7 +247,7 @@ const INVITE_DAYS = [[1, '1 day'], [7, '7 days'], [14, '14 days'], [30, '30 days
 const prettyCode = (c) => `${c.slice(0, 4)}-${c.slice(4)}`;
 
 export function inviteMessage(code) {
-  return `You're invited to Frostline chat! Open https://frostline-art.netlify.app, tap the chat bubble at the top, choose "I have an invite" and enter this code: ${prettyCode(code)}`;
+  return `You're invited to Frostline chat! Open https://frostline-art.netlify.app, open the menu (☰ top left), tap Chat, choose "I have an invite" and enter this code: ${prettyCode(code)}`;
 }
 
 export function adminScreen(app, { tab = 'invites' } = {}) {

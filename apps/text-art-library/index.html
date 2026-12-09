@@ -1251,6 +1251,20 @@
       <button class="drawer-close" id="drawer-close" type="button" aria-label="Close menu">×</button>
     </div>
     <div class="drawer-sections" id="drawer-sections">
+      <!-- wos123: Frostline chat (invite-only messaging) — for everyone, so it sits at the
+           top of the menu. chat/boot.js opens it; the count is kept up to date by chat-ui.js. -->
+      <button type="button" id="btn-chat" class="drawer-chat-cta" aria-haspopup="dialog" aria-expanded="false" aria-label="Open chat">
+        <span class="drawer-chat-label">
+          <svg class="drawer-chat-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" d="M4.2 4.8h15.6a1.7 1.7 0 0 1 1.7 1.7v9.2a1.7 1.7 0 0 1-1.7 1.7H10.6L5.8 21v-3.6H4.2a1.7 1.7 0 0 1-1.7-1.7V6.5a1.7 1.7 0 0 1 1.7-1.7z"/>
+            <circle cx="8" cy="11.1" r="1.35" fill="currentColor"/>
+            <circle cx="12" cy="11.1" r="1.35" fill="currentColor"/>
+            <circle cx="16" cy="11.1" r="1.35" fill="currentColor"/>
+          </svg>
+          Chat
+        </span>
+        <span class="chat-badge chat-menu-count" data-chat-badge hidden>0</span>
+      </button>
       <!-- wos38: Admin-only dedicated Drafts destination. Pinned at the top of
            the drawer (above Themes) as a flat, prominent button. NOT a tag in
            the tag strip — drafts are a separate section, not a topical filter. -->
@@ -1403,16 +1417,8 @@
         <span></span>
         <span></span>
       </span>
-    </button>
-    <!-- wos123: Frostline chat (invite-only messaging). chat/boot.js wires it up. -->
-    <button class="chat-btn-header" id="btn-chat" type="button" aria-label="Open chat" aria-haspopup="dialog" aria-expanded="false">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" d="M4.2 4.8h15.6a1.7 1.7 0 0 1 1.7 1.7v9.2a1.7 1.7 0 0 1-1.7 1.7H10.6L5.8 21v-3.6H4.2a1.7 1.7 0 0 1-1.7-1.7V6.5a1.7 1.7 0 0 1 1.7-1.7z"/>
-        <circle cx="8" cy="11.1" r="1.35" fill="currentColor"/>
-        <circle cx="12" cy="11.1" r="1.35" fill="currentColor"/>
-        <circle cx="16" cy="11.1" r="1.35" fill="currentColor"/>
-      </svg>
-      <span class="chat-badge" hidden>0</span>
+      <!-- wos123: new chat messages / friend requests (chat/chat-ui.js keeps it up to date) -->
+      <span class="chat-badge chat-badge-burger" data-chat-badge hidden>0</span>
     </button>
     <div class="header-inner">
       <div class="title-row">

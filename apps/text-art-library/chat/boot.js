@@ -1,5 +1,5 @@
-// Frostline chat — the tiny part that loads with the gallery. It wires the chat button
-// in the header (and "Send to a friend" in the picture view). The chat itself and the
+// Frostline chat — the tiny part that loads with the gallery. It wires the Chat button
+// in the menu (☰) (and "Send to a friend" in the picture view). The chat itself and the
 // Supabase library load only when someone opens chat — or quietly in the background
 // for a member already signed in on this device, so the unread badge can show.
 import { hasSavedSession } from './chat-api.js';
@@ -35,7 +35,12 @@ window.FrostlineChat = {
   shareArt: (art) => open({ share: art }),
 };
 
-if (btn) btn.addEventListener('click', () => open({}));
+if (btn) {
+  btn.addEventListener('click', () => {
+    window.FrostlineHost?.closeMenu?.();   // the menu slides away, chat opens over the gallery
+    open({});
+  });
+}
 
 if (hasSavedSession()) {
   const start = () => loadUi().then((chat) => chat.startBackground()).catch(() => {});

@@ -157,8 +157,9 @@ You can ship with either or both backends in the folder — the client picks whi
 ## Chat (wos123)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
-gallery piece to a friend ("💬 Send to a friend" in the picture view). The chat bubble at the top
-right of the header opens it; it shows a red count for unread messages and friend requests.
+gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
+the menu (☰), for everyone; the ☰ button shows a red count for unread messages and friend requests
+(and so does Chat inside the menu).
 
 - **Backend:** a free Supabase project, `frostline-chat` (ref `rqfmlniwobkvlenrqfjr`). Postgres holds
   the data, Supabase Auth the logins, Realtime pushes new messages live.
@@ -173,7 +174,7 @@ right of the header opens it; it shows a red count for unread messages and frien
 - **Edge Function** `chat-account` (`supabase/functions/chat-account/`): sign-up with an invite, and the
   admin actions that need the server key (reset a member's password — they get signed out —
   and remove a member). Deployed with JWT verification off; it checks callers itself.
-- **Browser code** (`chat/`): `boot.js` (loads with the page: the button, the lazy loader),
+- **Browser code** (`chat/`): `boot.js` (loads with the page: the menu's Chat button, the lazy loader),
   `chat-api.js` (data layer; holds the project URL and the *publishable* key, which is meant to be
   public), `chat-ui.js` (panel, navigation, sign-in/join, chats list, live updates + polling fallback,
   unread badge, phone Back button), `chat-convo.js` (a conversation, chat info, adding people),
