@@ -473,3 +473,201 @@ select.chat-input { appearance: auto; }
   z-index: 4;
 }
 .chat-toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* =====================================================================
+   wos124 — Wave 1: replies, reactions, @mentions, pins, art drawer,
+   WoS-bubble art, outbox, "new messages" line and pill, calm badge
+   ===================================================================== */
+
+/* ---------- the calm badge ---------- */
+.chat-badge.is-dot { min-width: 10px; width: 10px; height: 10px; padding: 0; border-radius: 50%; background: var(--c-accent-2, #7cc4f0); }
+.chat-row.is-quiet .chat-row-preview { color: #c9dcef; }
+.chat-unread.is-mention { background: #e5484d; }
+.chat-unread-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--c-accent-2); opacity: 0.85; }
+
+/* ---------- conversation layout ---------- */
+.cm-scroll-wrap { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.cm-scroll-wrap > .cm-scroll { flex: 1 1 auto; }
+.cm-compose-wrap { flex: 0 0 auto; position: relative; }
+.cm-compose-wrap[hidden] { display: none; }
+
+/* pin bar at the top of a chat */
+.cm-pinbar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 12px; border: 0; border-bottom: 1px solid var(--c-line);
+  background: #11233b; color: var(--c-ink, #e8f4ff); font: inherit; text-align: left; cursor: pointer;
+}
+.cm-pinbar[hidden] { display: none; }
+.cm-pinbar:hover { background: #15294a; }
+.cm-pinbar:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: -2px; }
+.cm-pinbar-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-pinbar-n { flex: 0 0 auto; font-size: 12px; font-weight: 800; color: var(--c-accent-2); }
+
+/* "New messages" line and the "3 new ↓" pill */
+.cm-new-divider {
+  display: flex; align-items: center; gap: 10px; margin: 10px 4px 6px;
+  color: #ffb3b5; font-size: 12px; font-weight: 800; letter-spacing: 0.03em; text-transform: uppercase;
+}
+.cm-new-divider::before, .cm-new-divider::after { content: ''; flex: 1 1 auto; height: 1px; background: rgba(255, 138, 141, 0.45); }
+.cm-new-pill {
+  position: absolute; right: 12px; bottom: 10px; z-index: 2;
+  min-width: 40px; height: 36px; padding: 0 14px; border-radius: 18px; border: 0;
+  background: var(--c-accent); color: #fff; font: 800 14px/36px 'Nunito', system-ui, sans-serif;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45); cursor: pointer;
+}
+.cm-new-pill[hidden] { display: none; }
+.cm-new-pill:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* ---------- messages ---------- */
+.cm-msg { transition: transform 0.12s ease; }
+.cm-msg.same-run { margin-top: -1px; }
+.cm-msg.is-flash .cm-bubble { animation: cm-flash 1.4s ease; }
+@keyframes cm-flash { 0%, 40% { box-shadow: 0 0 0 3px #ffd166; } 100% { box-shadow: 0 0 0 0 transparent; } }
+.cm-msg.is-swiping .cm-bubble { box-shadow: -6px 0 0 -2px var(--c-accent-2); }
+.cm-msg.for-me .cm-bubble { box-shadow: inset 3px 0 0 #ffd166; }
+.cm-bubble { touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.cm-mention { color: #a8dcff; font-weight: 800; }
+.cm-mention.is-me { color: #1a1300; background: #ffd166; border-radius: 4px; padding: 0 3px; }
+.cm-msg.mine .cm-mention { color: #e8f6ff; text-decoration: underline; text-underline-offset: 2px; }
+.cm-pin-mark { font-size: 10px; }
+
+/* the message being replied to, inside a bubble */
+.cm-quote {
+  display: flex; flex-direction: column; gap: 1px; width: 100%; margin: 0 0 6px;
+  padding: 5px 9px; border: 0; border-left: 3px solid var(--c-accent-2); border-radius: 8px;
+  background: rgba(0, 0, 0, 0.22); color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.cm-quote.is-static { cursor: default; }
+.cm-quote.is-gone .cm-quote-text { font-style: italic; color: var(--c-dim); }
+.cm-quote-name { font-size: 12px; font-weight: 800; color: var(--c-accent-2); }
+.cm-quote-text { font-size: 13px; font-weight: 600; opacity: 0.9; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+
+/* reactions under a bubble */
+.cm-reactions { display: flex; flex-wrap: wrap; gap: 4px; margin: -6px 8px 0; position: relative; z-index: 1; }
+.cm-react-chip {
+  display: inline-flex; align-items: center; gap: 3px; height: 26px; padding: 0 8px; border-radius: 13px;
+  border: 1px solid var(--c-line); background: #13243d; color: #e8f4ff; font: 800 12px/1 'Nunito', system-ui, sans-serif; cursor: pointer;
+}
+.cm-react-chip.is-mine { border-color: var(--c-accent-2); background: rgba(74, 159, 212, 0.3); }
+.cm-react-chip:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: 1px; }
+
+/* shared art, the way WoS chat shows it */
+.cm-wos {
+  container-type: inline-size;
+  padding: 12px 10px; border-radius: 12px; background: var(--wos-bubble, #c5ffc5);
+  border: 1px solid rgba(0, 0, 0, 0.12); cursor: auto;
+}
+.cm-wos-pre {
+  margin: 0 auto; width: calc(var(--wos-cols, 17.5) * 1em); max-width: 100%;
+  font-family: var(--art-font, 'Frostline Art', 'Noto Sans', system-ui, sans-serif); font-weight: 700;
+  font-size: 13px; font-size: min(18px, calc(100cqi / var(--wos-cols, 17.5)));
+  line-height: var(--art-line-height, 1.3); color: var(--wos-ink, #1a6614);
+  white-space: pre-wrap; overflow-wrap: anywhere; text-align: left;
+  max-height: 420px; overflow-y: auto; -webkit-user-select: text; user-select: text;
+}
+.cm-wos.is-big .cm-wos-pre { max-height: none; }
+.cm-msg.has-art { width: min(94%, 360px); }
+.cm-msg.has-art .cm-bubble { width: 100%; }
+
+/* outbox */
+.cm-msg.is-pending .cm-bubble { opacity: 0.75; cursor: default; }
+.cm-msg.is-failed .cm-bubble { opacity: 1; box-shadow: 0 0 0 1.5px #e5484d; }
+.cm-pending-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 10px; }
+.cm-msg.is-failed .cm-pending-meta { color: #ffb3b5; }
+.cm-link-btn { border: 0; background: none; padding: 4px 2px; color: var(--c-accent-2); font: 800 12px/1 'Nunito', system-ui, sans-serif; text-decoration: underline; cursor: pointer; }
+
+/* ---------- message box ---------- */
+.cm-art-btn {
+  flex: 0 0 auto; width: 44px; height: 44px; border-radius: 50%; border: 1.5px solid rgba(124, 196, 240, 0.3);
+  background: #0a1628; font-size: 20px; cursor: pointer;
+}
+.cm-art-btn[hidden] { display: none; }
+.cm-art-btn:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: 2px; }
+.cm-reply-bar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px;
+  border-top: 1px solid var(--c-line); background: #0f1f36;
+}
+.cm-reply-bar[hidden] { display: none; }
+.cm-reply-icon { color: var(--c-accent-2); font-weight: 800; }
+.cm-reply-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; border-left: 3px solid var(--c-accent-2); padding-left: 8px; }
+.cm-reply-name { font-size: 12px; font-weight: 800; color: var(--c-accent-2); }
+.cm-reply-text { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #cfe2f5; }
+.cm-mentions {
+  position: absolute; left: 8px; right: 8px; bottom: 100%; z-index: 3; margin-bottom: 4px;
+  display: flex; flex-direction: column; max-height: 230px; overflow-y: auto;
+  border-radius: 12px; border: 1px solid var(--c-line); background: #13243d; box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.4);
+}
+.cm-mentions[hidden] { display: none; }
+.cm-mention-pick { display: flex; align-items: baseline; gap: 2px; padding: 10px 12px; border: 0; background: none; color: #fff; font: inherit; text-align: left; cursor: pointer; }
+.cm-mention-pick.is-on, .cm-mention-pick:hover { background: rgba(74, 159, 212, 0.22); }
+.cm-mention-name { font-weight: 800; }
+
+/* ---------- sheets (message menu, reactions, pins, art drawer) ---------- */
+.chat-sheet-wrap {
+  position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; justify-content: flex-end;
+  background: rgba(3, 8, 16, 0); transition: background 0.16s ease;
+}
+.chat-sheet-wrap.open { background: rgba(3, 8, 16, 0.6); }
+.chat-sheet {
+  display: flex; flex-direction: column; gap: 10px; max-height: 82%;
+  padding: 6px 14px max(14px, env(safe-area-inset-bottom));
+  border-radius: 18px 18px 0 0; background: #13243d; border-top: 1px solid var(--c-line);
+  box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.5); overflow-y: auto;
+  transform: translateY(16px); transition: transform 0.16s ease;
+}
+.chat-sheet-wrap.open .chat-sheet { transform: none; }
+.chat-sheet.is-tall { height: 86%; max-height: 86%; }
+@media (prefers-reduced-motion: reduce) { .chat-sheet-wrap, .chat-sheet { transition: none; } }
+.chat-sheet-grip { align-self: center; width: 40px; height: 4px; border-radius: 2px; background: rgba(157, 180, 204, 0.5); margin: 2px 0 2px; }
+.chat-sheet-head { display: flex; align-items: center; gap: 8px; }
+.chat-sheet-title { flex: 1 1 auto; margin: 0; font: 700 18px/1.2 'Fredoka', 'Nunito', system-ui, sans-serif; color: #fff; }
+.chat-sheet-preview { margin: 4px 2px 0; color: var(--c-dim); font-size: 14px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.cm-react-bar { display: flex; justify-content: space-between; gap: 4px; padding: 6px; border-radius: 30px; background: #0a1628; }
+.cm-react-pick { flex: 1 1 0; height: 46px; min-width: 0; border: 0; border-radius: 23px; background: none; font-size: 26px; line-height: 46px; cursor: pointer; transition: transform 0.1s ease; }
+.cm-react-pick:active { transform: scale(1.18); }
+.cm-react-pick.is-mine { background: rgba(74, 159, 212, 0.35); }
+.cm-react-pick:focus-visible { outline: 2px solid var(--c-accent-2); }
+.chat-sheet-list { display: flex; flex-direction: column; }
+.chat-sheet-item {
+  display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 8px; border: 0; border-radius: 10px;
+  background: none; color: #f2f8ff; font: 700 16px/1.2 'Nunito', system-ui, sans-serif; text-align: left; cursor: pointer;
+}
+.chat-sheet-item:hover, .chat-sheet-item:focus-visible { background: rgba(124, 196, 240, 0.1); outline: none; }
+.chat-sheet-item.danger { color: #ffb3b5; }
+.chat-sheet-icon { width: 26px; text-align: center; font-size: 18px; }
+.chat-reactors-row { display: flex; align-items: center; gap: 10px; padding: 10px 4px; border-bottom: 1px solid var(--c-line); }
+.chat-reactors-emoji { font-size: 22px; }
+.chat-reactors-names { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.chat-reactors-n { font-weight: 800; color: var(--c-accent-2); }
+.chat-pins { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+.chat-pins-hint { margin: 0; font-size: 13px; }
+.chat-pin { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 12px; background: var(--c-raise, #172b47); border: 1px solid var(--c-line); }
+.chat-pin-who { font-weight: 800; }
+.chat-pin-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* the 🎨 art drawer */
+.cm-drawer-search { flex: 0 0 auto; }
+.cm-drawer-tabs { flex: 0 0 auto; display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.cm-drawer-tab {
+  flex: 0 0 auto; height: 32px; padding: 0 12px; border-radius: 16px; border: 1px solid var(--c-line);
+  background: #0a1628; color: #dcefff; font: 800 13px/30px 'Nunito', system-ui, sans-serif; white-space: nowrap; cursor: pointer;
+}
+.cm-drawer-tab.is-on { background: var(--c-accent); border-color: var(--c-accent); color: #fff; }
+.cm-drawer-grid {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 8px; align-content: start; padding: 2px;
+}
+.cm-drawer-grid > .chat-dim { grid-column: 1 / -1; }
+.cm-drawer-tile {
+  display: flex; flex-direction: column; gap: 4px; padding: 6px; border-radius: 12px;
+  border: 2px solid transparent; background: var(--wos-bubble, #c5ffc5); cursor: pointer; text-align: left; overflow: hidden;
+}
+.cm-drawer-tile.is-on { border-color: #ffd166; box-shadow: 0 0 0 2px #ffd166; }
+.cm-drawer-tile:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.cm-drawer-pre {
+  margin: 0; height: 92px; overflow: hidden; font-family: var(--art-font, 'Frostline Art', system-ui, sans-serif);
+  font-weight: 700; font-size: 7.5px; line-height: 1.25; color: var(--wos-ink, #1a6614); white-space: pre; pointer-events: none;
+}
+.cm-drawer-name { font: 800 12px/1.2 'Nunito', system-ui, sans-serif; color: #1b2433; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-drawer-more { grid-column: 1 / -1; justify-self: center; }
+.cm-drawer-foot { flex: 0 0 auto; }

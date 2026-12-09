@@ -42,6 +42,11 @@ function hash(s) {
   return x;
 }
 
+// Light, readable-on-dark colours for names in group chats (one per member, always the same).
+const NAME_COLORS = ['#7cc4f0', '#6ee7b7', '#f9a8d4', '#fcd34d', '#c4b5fd', '#fdba74', '#86efac', '#a5b4fc', '#f0abfc', '#5eead4', '#fca5a5', '#bef264'];
+/** The colour of a member's name in group chats. */
+export function nameColor(seed) { return NAME_COLORS[hash(String(seed || '')) % NAME_COLORS.length]; }
+
 /** A round initial badge, colored per member (or a group icon). */
 export function avatar(seed, label, { group = false, size = 40 } = {}) {
   const letter = group ? '👥' : (Array.from(String(label || '?').trim())[0] || '?').toUpperCase();

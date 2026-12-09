@@ -1,0 +1,202 @@
+// Frostline chat — how one message looks: the bubble, the message it replies to,
+// @mentions, reactions, pins, and shared art drawn like the WoS chat bubble.
+// Everything a member typed goes on the page with textContent (never as HTML).
+import { h, nameOf, nameColor, messageTime } from './chat-dom.js';
+
+const MENTION_RE = /@([A-Za-z0-9_]{3,20})/g;
+
+/** Message text with "@username" of people in this chat picked out (yours stands out). */
+export function bodyText(text, { usernames, myUsername }) {
+  const out = h('div', { class: 'cm-text' });
+  let last = 0;
+  for (const m of String(text).matchAll(MENTION_RE)) {
+    const u = m[1].toLowerCase();
+    if (!usernames.has(u)) continue;
+    if (m.index > last) out.append(document.createTextNode(text.slice(last, m.index)));
+    out.append(h('span', { class: `cm-mention${u === myUsername ? ' is-me' : ''}`, text: m[0] }));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.append(document.createTextNode(text.slice(last)));
+  return out;
+}
+
+/** Art exactly the way WoS chat shows it: the game's bubble colour, font and line width
+ *  (17½ characters, wrapping like the game does). */
+export function wosArt(text, { big = false } = {}) {
+  return h('div', { class: `cm-wos${big ? ' is-big' : ''}` }, h('pre', { class: 'cm-wos-pre', text }));
+}
+
+function quoteEl(m, ctx) {
+  const blocked = m.reply_sender_id && ctx.blockedIds.has(m.reply_sender_id);
+  const who = m.reply_sender_id === ctx.me ? 'You' : (m.reply_sender_name || 'Removed member');
+  const text = m.reply_deleted ? 'Message deleted'
+    : blocked ? 'Message from someone you blocked'
+      : (m.reply_preview || '…');
+  const q = h('button', { class: `cm-quote${m.reply_deleted || blocked ? ' is-gone' : ''}`, type: 'button', 'aria-label': `Replying to ${who}: ${text}. Show that message` },
+    h('span', { class: 'cm-quote-name', text: who, style: m.reply_sender_id ? `color:${nameColor(m.reply_sender_id)}` : null }),
+    h('span', { class: 'cm-quote-text', text }));
+  q.addEventListener('click', (e) => { e.stopPropagation(); if (m.reply_to) ctx.onQuote(Number(m.reply_to)); });
+  return q;
+}
+
+function reactionsEl(m, ctx) {
+  const list = Array.isArray(m.reactions) ? m.reactions : [];
+  if (!list.length) return null;
+  const row = h('div', { class: 'cm-reactions' });
+  for (const r of list) {
+    const chip = h('button', {
+      class: `cm-react-chip${r.me ? ' is-mine' : ''}`, type: 'button',
+      'aria-pressed': String(!!r.me), 'aria-label': `${r.e} ${r.n}${r.me ? ', including you' : ''}. ${r.me ? 'Tap to take yours back' : 'Tap to react the same'}`,
+    }, h('span', { 'aria-hidden': 'true', text: r.e }), h('span', { class: 'cm-react-n', text: String(r.n) }));
+    chip.addEventListener('click', (e) => { e.stopPropagation(); ctx.onReact(m, r.me ? null : r.e); });
+    chip.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); ctx.onReactors(m); });
+    longPress(chip, () => ctx.onReactors(m));
+    row.append(chip);
+  }
+  return row;
+}
+
+/** Hold a finger down (about half a second) — the phone's own long-press. */
+export function longPress(el, fn) {
+  let timer = null;
+  let start = null;
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') return;
+    start = { x: e.clientX, y: e.clientY };
+    cancel();
+    timer = setTimeout(() => { timer = null; el.dataset.longPressed = '1'; fn(); }, 450);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (timer && start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) cancel();
+  });
+  el.addEventListener('pointerup', cancel);
+  el.addEventListener('pointercancel', cancel);
+  // the click that follows a long-press must not count as a tap as well
+  el.addEventListener('click', (e) => {
+    if (el.dataset.longPressed) { delete el.dataset.longPressed; e.stopImmediatePropagation(); e.preventDefault(); }
+  }, true);
+}
+
+/** Swipe a message to the right to reply to it (like most chat apps). */
+function swipeToReply(row, bubble, fn) {
+  let start = null;
+  let dx = 0;
+  bubble.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') return;
+    start = { x: e.clientX, y: e.clientY, id: e.pointerId };
+    dx = 0;
+  });
+  bubble.addEventListener('pointermove', (e) => {
+    if (!start || e.pointerId !== start.id) return;
+    const x = e.clientX - start.x;
+    const y = e.clientY - start.y;
+    if (Math.abs(y) > 24 && Math.abs(y) > Math.abs(x)) { start = null; row.style.transform = ''; return; }
+    dx = Math.max(0, Math.min(x, 80));
+    if (dx > 6) row.style.transform = `translateX(${dx}px)`;
+    row.classList.toggle('is-swiping', dx > 56);
+  });
+  const end = () => {
+    if (!start) return;
+    start = null;
+    row.style.transform = '';
+    row.classList.remove('is-swiping');
+    if (dx > 56) { bubble.dataset.longPressed = '1'; fn(); }   // and swallow the click that follows
+    dx = 0;
+  };
+  bubble.addEventListener('pointerup', end);
+  bubble.addEventListener('pointercancel', () => { start = null; row.style.transform = ''; row.classList.remove('is-swiping'); });
+}
+
+/** The art block inside a message: title, the WoS bubble, Copy for WoS / Open in gallery. */
+function artBlock(m, ctx) {
+  const copyBtn = h('button', { class: 'chat-btn small cm-art-copy', type: 'button', text: '📋 Copy for WoS' });
+  copyBtn.addEventListener('click', (e) => { e.stopPropagation(); ctx.copyArt(m, copyBtn); });
+  const canOpen = m.art_id && ctx.canOpenPiece(m.art_id);
+  return h('div', { class: 'cm-art' },
+    h('div', { class: 'cm-art-title', text: `🎨 ${m.art_title || 'Art'}` }),
+    wosArt(m.art_text),
+    h('div', { class: 'cm-art-actions' }, copyBtn,
+      canOpen ? h('button', { class: 'chat-btn small', type: 'button', text: 'Open in gallery', onclick: (e) => { e.stopPropagation(); ctx.openInGallery(m.art_id); } }) : null));
+}
+
+/**
+ * One message. ctx: { me, myUsername, isGroup, usernames:Set, blockedIds:Set, senderOf(m),
+ *   onOpen(m), onReact(m, emoji|null), onReactors(m), onQuote(id), onReply(m),
+ *   copyArt(m, btn), canOpenPiece(id), openInGallery(id) }
+ */
+export function messageEl(m, prev, ctx) {
+  const mine = m.sender_id === ctx.me;
+  const blocked = !mine && m.sender_id && ctx.blockedIds.has(m.sender_id);
+  const gap = prev ? (new Date(m.created_at) - new Date(prev.created_at)) / 60000 : Number.POSITIVE_INFINITY;
+  const sameRun = prev && prev.sender_id === m.sender_id && gap <= 10 && !prev.pending;
+  const showName = ctx.isGroup && !mine && !sameRun;
+  const forMe = !mine && !m.deleted_at && !blocked
+    && ((Array.isArray(m.mentions) && m.mentions.includes(ctx.me)) || (m.reply_sender_id === ctx.me && !m.reply_deleted));
+  const bubble = h('div', { class: 'cm-bubble' });
+  const live = !m.deleted_at && !blocked;
+  if (m.deleted_at) bubble.append(h('span', { class: 'cm-deleted', text: 'Message deleted' }));
+  else if (blocked) bubble.append(h('span', { class: 'cm-deleted', text: 'Message from someone you blocked' }));
+  else {
+    if (m.reply_to || m.reply_deleted) bubble.append(quoteEl(m, ctx));
+    if (m.body) bubble.append(bodyText(m.body, ctx));
+    if (m.art_text) bubble.append(artBlock(m, ctx));
+  }
+  const sender = ctx.senderOf(m);
+  const meta = h('div', { class: 'cm-meta' },
+    live && m.pinned_at ? h('span', { class: 'cm-pin-mark', title: 'Pinned', 'aria-label': 'Pinned', text: '📌 ' }) : null,
+    messageTime(m.created_at));
+  const el = h('div', {
+    class: `cm-msg ${mine ? 'mine' : 'theirs'}${m.art_text && live ? ' has-art' : ''}${forMe ? ' for-me' : ''}${sameRun ? ' same-run' : ''}`,
+    dataset: { id: String(m.id) },
+  },
+  showName ? h('div', { class: 'cm-sender', text: nameOf(sender), style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null }) : null,
+  bubble,
+  live ? reactionsEl(m, ctx) : null,
+  meta);
+  if (live) {
+    bubble.setAttribute('tabindex', '0');
+    bubble.setAttribute('role', 'button');
+    bubble.setAttribute('aria-haspopup', 'dialog');
+    bubble.setAttribute('aria-label', `${mine ? 'Your message' : `Message from ${nameOf(sender)}`} — react, reply and more`);
+    const open = () => ctx.onOpen(m);
+    bubble.addEventListener('click', open);
+    bubble.addEventListener('contextmenu', (e) => { e.preventDefault(); open(); });
+    bubble.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+    longPress(bubble, open);
+    swipeToReply(el, bubble, () => ctx.onReply(m));
+  }
+  return el;
+}
+
+const STATE_TEXT = {
+  sending: 'Sending…',
+  waiting: 'Waiting for signal — it will send by itself',
+  failed: 'Not sent',
+};
+
+/** A message still in the outbox (yours, not in the chat yet). */
+export function pendingEl(item, ctx) {
+  const bubble = h('div', { class: 'cm-bubble' });
+  if (item.reply_to) {
+    bubble.append(h('div', { class: 'cm-quote is-static' },
+      h('span', { class: 'cm-quote-name', text: item.reply_name || '' }),
+      h('span', { class: 'cm-quote-text', text: item.reply_preview || '…' })));
+  }
+  if (item.body) bubble.append(bodyText(item.body, ctx));
+  if (item.art) {
+    bubble.append(h('div', { class: 'cm-art' },
+      h('div', { class: 'cm-art-title', text: `🎨 ${item.art.title || 'Art'}` }),
+      wosArt(item.art.art)));
+  }
+  const meta = h('div', { class: 'cm-meta cm-pending-meta', role: item.state === 'failed' ? 'alert' : null },
+    h('span', { text: item.state === 'failed' && item.error ? `Not sent: ${item.error}` : STATE_TEXT[item.state] || STATE_TEXT.sending }));
+  if (item.state === 'failed') {
+    meta.append(
+      h('button', { class: 'cm-link-btn', type: 'button', text: 'Try again', onclick: () => ctx.retry(item) }),
+      h('button', { class: 'cm-link-btn', type: 'button', text: 'Delete', onclick: () => ctx.discard(item) }));
+  } else if (item.state === 'waiting') {
+    meta.append(h('button', { class: 'cm-link-btn', type: 'button', text: 'Try now', onclick: () => ctx.retry(item) }));
+  }
+  return h('div', { class: `cm-msg mine is-pending is-${item.state}${item.art ? ' has-art' : ''}`, dataset: { clientId: item.client_id } }, bubble, meta);
+}

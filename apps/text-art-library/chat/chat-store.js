@@ -1,0 +1,199 @@
+// Frostline chat — what this phone keeps for you between visits: the outbox (messages
+// that have not reached the chat yet), unsent drafts, and the art you sent recently.
+// Everything is stored per member in this browser only, and wiped when you sign out.
+import { friendlyError } from './chat-api.js';
+
+const OUTBOX = (uid) => `frostline:chat-outbox:${uid}`;
+const DRAFTS = (uid) => `frostline:chat-drafts:${uid}`;
+const RECENT = (uid) => `frostline:chat-recent-art:${uid}`;
+const OUTBOX_MAX = 50;
+const DRAFTS_MAX = 60;
+const RECENT_MAX = 30;
+const WEEK = 7 * 86400000;
+
+function read(key, fallback) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || 'null');
+    return v ?? fallback;
+  } catch { return fallback; }
+}
+function write(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; }
+}
+function drop(key) { try { localStorage.removeItem(key); } catch { /* storage blocked */ } }
+
+export function newClientId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const x = [...b].map((n) => n.toString(16).padStart(2, '0')).join('');
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+
+/** No signal (or a reply that never came): worth trying again by itself. */
+export function isTransient(err) {
+  const msg = String(err?.message ?? err ?? '');
+  return err?.code === 'timeout' || err?.code === '54000'
+    || /failed to fetch|networkerror|load failed|network request failed|fetch failed|timed out|slow down|a lot of sending/i.test(msg);
+}
+
+/**
+ * Messages wait here until the database has them. Each has its own id (made here), so
+ * sending it again after bad signal can never make a second copy. Messages go out in
+ * order; with no signal the outbox waits and tries again by itself (sooner when the
+ * phone says it is back online or chat comes back to the screen).
+ * Events: 'change' (anything changed), 'sent' ({ item, id }).
+ */
+export class Outbox extends EventTarget {
+  constructor(app) {
+    super();
+    this.app = app;
+    this.uid = null;
+    this.items = [];
+    this.sending = false;
+    this.timer = null;
+    this.tries = 0;
+    window.addEventListener('online', () => this.kick(true));
+  }
+
+  emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
+
+  /** Switch to a member's outbox (on sign-in); messages older than a week are dropped. */
+  load(uid) {
+    if (this.uid === uid) return;
+    clearTimeout(this.timer);
+    this.uid = uid;
+    const now = Date.now();
+    this.items = (read(OUTBOX(uid), []) || [])
+      .filter((x) => x && x.client_id && x.convo && now - Date.parse(x.created_at) < WEEK)
+      .map((x) => ({ ...x, state: x.state === 'failed' ? 'failed' : 'waiting' }));
+    this.emit('change');
+    this.kick(true);
+  }
+
+  save() {
+    if (!this.uid) return;
+    const keep = this.items.map(({ client_id, convo, body, art, reply_to, reply_preview, reply_name, created_at, state, error }) =>
+      ({ client_id, convo, body, art, reply_to, reply_preview, reply_name, created_at, state, error }));
+    if (!write(OUTBOX(this.uid), keep) && keep.length) {
+      // storage full: keep the text, drop big art from the saved copy (it is still in memory)
+      write(OUTBOX(this.uid), keep.map((x) => ({ ...x, art: x.art && x.art.art.length > 2000 ? null : x.art })));
+    }
+  }
+
+  forConvo(id) { return this.items.filter((x) => x.convo === id); }
+
+  /** Queue a message; it shows straight away and is sent as soon as possible. */
+  add({ convo, body = null, art = null, replyTo = null, replyPreview = null, replyName = null }) {
+    if (this.items.length >= OUTBOX_MAX) throw new Error('Too many messages waiting to send — wait for signal');
+    const item = {
+      client_id: newClientId(), convo, body, art, reply_to: replyTo, reply_preview: replyPreview, reply_name: replyName,
+      created_at: new Date().toISOString(), state: 'sending', error: null,
+    };
+    this.items.push(item);
+    this.save();
+    this.emit('change');
+    this.kick(true);
+    return item;
+  }
+
+  remove(clientId) {
+    this.items = this.items.filter((x) => x.client_id !== clientId);
+    this.save();
+    this.emit('change');
+  }
+
+  retry(clientId) {
+    const it = this.items.find((x) => x.client_id === clientId);
+    if (!it) return;
+    it.state = 'sending';
+    it.error = null;
+    this.save();
+    this.emit('change');
+    this.kick(true);
+  }
+
+  /** Try to send everything waiting. `now`: skip the back-off wait. */
+  kick(now = false) {
+    clearTimeout(this.timer);
+    if (now) this.tries = 0;
+    if (!this.uid || this.sending) return;
+    if (!this.items.some((x) => x.state !== 'failed')) return;
+    this.sending = true;
+    this.run().finally(() => { this.sending = false; });
+  }
+
+  async run() {
+    const uid = this.uid;
+    for (const it of [...this.items]) {
+      if (this.uid !== uid) return;
+      if (it.state === 'failed' || !this.items.includes(it)) continue;
+      if (it.state !== 'sending') { it.state = 'sending'; this.emit('change'); }
+      let api;
+      try { api = await this.app.getApi(); } catch { this.wait(it); return; }
+      if (!this.app.me || this.app.me.id !== uid) { this.wait(it); return; }
+      try {
+        const id = await api.send(it.convo, it.body, it.art, { replyTo: it.reply_to, clientId: it.client_id });
+        if (this.uid !== uid) return;
+        this.items = this.items.filter((x) => x !== it);
+        this.tries = 0;
+        this.save();
+        this.emit('sent', { item: it, id: Number(id) });
+        this.emit('change');
+      } catch (e) {
+        if (this.uid !== uid) return;
+        if (isTransient(e)) { this.wait(it); return; }
+        it.state = 'failed';
+        it.error = friendlyError(e);
+        this.save();
+        this.emit('change');
+      }
+    }
+  }
+
+  /** No signal: show "waiting" and try again a little later (2 s, 5 s, 10 s … 1 min). */
+  wait(it) {
+    it.state = 'waiting';
+    this.save();
+    this.emit('change');
+    const steps = [2000, 5000, 10000, 20000, 30000, 60000];
+    const ms = steps[Math.min(this.tries, steps.length - 1)];
+    this.tries += 1;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.kick(), ms);
+  }
+
+  /** Signing out on purpose: nothing of yours stays behind on this phone. */
+  clear(uid = this.uid) {
+    if (uid) drop(OUTBOX(uid));
+    if (uid === this.uid) { this.items = []; this.uid = null; clearTimeout(this.timer); this.emit('change'); }
+  }
+}
+
+/** Unsent text per chat (survives switching to the game, or the phone closing the app). */
+export const drafts = {
+  get(uid, convo) { return (read(DRAFTS(uid), {}) || {})[convo] || null; },
+  set(uid, convo, draft) {
+    const all = read(DRAFTS(uid), {}) || {};
+    const has = draft && (draft.text || draft.replyTo);
+    if (!has) { if (!(convo in all)) return; delete all[convo]; } else all[convo] = { ...draft, at: Date.now() };
+    const keys = Object.keys(all);
+    if (keys.length > DRAFTS_MAX) {
+      keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - DRAFTS_MAX).forEach((k) => delete all[k]);
+    }
+    write(DRAFTS(uid), all);
+  },
+  clear(uid) { drop(DRAFTS(uid)); },
+};
+
+/** Art you sent or copied in chat lately (newest first), for the art drawer's Recent tab. */
+export const recentArt = {
+  ids(uid) { return (read(RECENT(uid), []) || []).filter((x) => typeof x === 'string'); },
+  add(uid, id) {
+    if (!uid || !id) return;
+    const next = [id, ...recentArt.ids(uid).filter((x) => x !== id)].slice(0, RECENT_MAX);
+    write(RECENT(uid), next);
+  },
+  clear(uid) { drop(RECENT(uid)); },
+};

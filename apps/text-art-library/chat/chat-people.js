@@ -221,8 +221,9 @@ export function settingsScreen(app) {
     class: 'chat-btn danger wide', type: 'button', text: 'Sign out of chat',
     onclick: async () => {
       if (!(await app.confirm('Sign out of chat on this device?', { ok: 'Sign out' }))) return;
+      const uid = app.me?.id;
       await api.signOut();
-      app.onSignedOut();
+      app.onSignedOut({ deliberate: true, uid });
       app.toast('Signed out');
     },
   });
@@ -344,9 +345,12 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
           h('span', { style: `width:${Math.max(2, p)}%`, class: p >= 80 ? 'is-hot' : '' })),
         h('div', { class: 'chat-hint', text: words }));
     };
+    const CONNECTIONS = 200;   // the free plan: phones getting instant updates at the same moment
     const db = pct(c.db_bytes, c.db_limit_bytes);
-    const live = pct(c.deliveries_30d, c.deliveries_limit);
-    const worst = Math.max(db, live);
+    const conn = pct(c.members, CONNECTIONS);
+    // the live-updates figure is a worst case (everyone online all the time), so it does
+    // not drive the verdict; storage and "everyone online at once" do
+    const worst = Math.max(db, conn);
     const verdict = worst < 50 ? 'Plenty of room. The free plan is comfortable.'
       : worst < 80 ? 'Getting fuller — fine for now, keep an eye on it.'
         : 'Close to the free plan’s limit. Ask Claude about options before adding another alliance.';
@@ -356,8 +360,10 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
         h('h3', { class: 'chat-section-title', text: 'Room left on the free plan' }),
         h('p', { class: worst >= 80 ? 'chat-error' : 'chat-note', text: verdict }),
         meter('Storage', c.db_bytes, c.db_limit_bytes, `${mb(c.db_bytes)} MB of ${mb(c.db_limit_bytes)} MB (about 50 MB of it is Supabase's own setup)`),
-        meter('Live updates (last 30 days)', c.deliveries_30d, c.deliveries_limit,
-          `about ${Number(c.deliveries_30d).toLocaleString()} of ${Number(c.deliveries_limit).toLocaleString()} a month — at most one per message per chat member`)),
+        meter('Phones online at once (if every member opened chat together)', c.members, CONNECTIONS,
+          `${c.members} members; up to ${CONNECTIONS} phones get instant updates at the same moment — any more still get their messages, checked every few seconds. Phones in the background let go after a couple of minutes.`),
+        meter('Live updates (worst case, last 30 days)', c.deliveries_30d, c.deliveries_limit,
+          `${Number(c.deliveries_30d).toLocaleString()} of ${Number(c.deliveries_limit).toLocaleString()} a month if every member were online all the time (new messages only). The real count is in Supabase → Usage → Realtime messages.`)),
       h('section', { class: 'chat-section' },
         h('h3', { class: 'chat-section-title', text: 'Chat in numbers' }),
         h('p', { text: `${c.members} members · ${c.groups} groups · ${c.chats} chats in all · biggest group ${c.largest_group} people` }),
@@ -456,6 +462,7 @@ export function shareScreen(app, { art }) {
       try {
         const cid = await getConvoId();
         await api.send(cid, null, { id: art.id, title: art.title, art: art.art });
+        app.rememberArt(art.id);
         await app.refreshConvos();
         app.ifStillOn(s, () => app.replace(conversationScreen, { id: cid }));
         app.toast('Sent!');

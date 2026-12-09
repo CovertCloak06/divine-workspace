@@ -2789,7 +2789,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos123';
+const APP_VERSION = 'wos124';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -3137,6 +3137,13 @@ window.FrostlineHost = {
     if (p) openLightbox(p);
     return !!p;
   },
+  // wos124: the chat's 🎨 art drawer — published art (gallery order), the theme tabs
+  // and this device's Favorites (newest first). Plain copies: the chat never edits art.
+  listArt: () => (state.merged || [])
+    .filter((p) => p && !p.draft && typeof p.art === 'string' && p.art)
+    .map((p) => ({ id: p.id, title: p.title || '', art: p.art, tags: [...(p.tags || [])], tabs: (p.tabs || []).map(normTag) })),
+  artTabs: () => TAGS.filter((t) => t !== 'all'),
+  favoriteIds: () => likedIds().slice().reverse(),
 };
 
 /* ============ 09  Share bar ============ */

@@ -22,7 +22,10 @@
     users: new Map(), profiles: new Map(), invites: new Map(),
     friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
     nextId: 1, nextSeq: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
-    revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply
+    revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply (answered as of when it was asked)
+    hang: new Set(),                                       // rpc names whose replies never come
+    loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
+    reactions: [],                                         // { message_id, user_id, emoji, created_at }
   };
   window.__fakeChat = db;
 
@@ -49,6 +52,42 @@
     emit('chat_signals', 'UPDATE', { conversation_id: m.conversation_id, seq: m.seq, changed_at: iso() });
   }
   const withNames = (m) => { const p = db.profiles.get(m.sender_id); return { ...m, sender_username: p ? p.username : null, sender_display_name: p ? p.display_name : null }; };
+  const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🙏'];
+  /** A message the way get_messages shows it (chat_decorate in the database). */
+  function decorate(m, me) {
+    const base = withNames(m);
+    const r = m.reply_to ? db.messages.find((x) => x.id === m.reply_to) : null;
+    const rp = r ? db.profiles.get(r.sender_id) : null;
+    const groups = new Map();
+    for (const q of db.reactions.filter((x) => x.message_id === m.id).sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+      if (!groups.has(q.emoji)) groups.set(q.emoji, { e: q.emoji, n: 0, me: false });
+      const g = groups.get(q.emoji);
+      g.n += 1;
+      if (q.user_id === me) g.me = true;
+    }
+    return {
+      ...base,
+      reply_to: m.reply_to || null,
+      reply_sender_id: r ? r.sender_id : null,
+      reply_sender_name: rp ? (rp.display_name || rp.username) : null,
+      reply_preview: !r || r.deleted_at ? null : r.body !== null ? r.body.slice(0, 140) : `🎨 ${r.art_title || 'Art'}`,
+      reply_deleted: !!m.reply_to && (!r || !!r.deleted_at),
+      mentions: m.mentions || null,
+      pinned_at: m.pinned_at || null,
+      pinned_by: m.pinned_by || null,
+      reactions: [...groups.values()],
+      client_id: m.sender_id === me ? (m.client_id || null) : null,
+    };
+  }
+  const canWrite = (cid, me) => {
+    const c = db.convos.get(cid);
+    if (!c || !isMember(cid, me)) throw fail('You are not in this chat', '42501');
+    if (!c.is_group) {
+      const other = dmPartner(c.dm_key, me);
+      if (!db.profiles.has(other) || blockedBetween(me, other) || !areFriends(me, other)) throw fail('You can\'t message this member', '42501');
+    }
+    return c;
+  };
   function notify(uid, kind) {
     const ev = { id: db.events.length + 1, user_id: uid, kind, created_at: iso() };
     db.events.push(ev);
@@ -211,11 +250,19 @@
           last_sender: last ? last.sender_id : null,
           unread: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at).length,
           my_role: mine.role, created_at: c.created_at,
+          for_me: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at
+            && (!c.is_group || (x.mentions || []).includes(me) || db.messages.some((r) => r.id === x.reply_to && r.sender_id === me))).length,
+          my_last_read_at: mine.last_read_at,
+          pin_count: msgs.filter((x) => x.pinned_at && !x.deleted_at).length,
         };
       }).sort((a, b) => (b.last_message_at || b.created_at).localeCompare(a.last_message_at || a.created_at));
     },
-    send_message(me, { p_conversation, p_body, p_art_id = null, p_art_title = null, p_art_text = null }) {
+    send_message(me, { p_conversation, p_body, p_art_id = null, p_art_title = null, p_art_text = null, p_reply_to = null, p_client_id = null }) {
       requireMember(me);
+      if (p_client_id) {
+        const again = db.messages.find((x) => x.sender_id === me && x.client_id === p_client_id);
+        if (again) return again.id;
+      }
       const c = db.convos.get(p_conversation);
       if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
       let other = null;
@@ -227,7 +274,13 @@
       const art = p_art_text || null;
       if (!body && !art) throw fail('Write something first', '22023');
       if (body && body.length > 2000) throw fail('Messages can be up to 2000 characters', '22001');
-      const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body, art_id: art ? p_art_id : null, art_title: art ? (p_art_title || null) : null, art_text: art, created_at: iso(), deleted_at: null };
+      if (p_reply_to !== null && !db.messages.some((r) => r.id === p_reply_to && r.conversation_id === p_conversation && !r.deleted_at)) {
+        throw fail('The message you are replying to is gone', '22023');
+      }
+      const mentioned = [...new Set([...String(body || '').toLowerCase().matchAll(/@([a-z0-9_]{3,20})/g)]
+        .map((x) => profileByName(x[1])?.id).filter((u) => u && u !== me && isMember(p_conversation, u)))];
+      const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body, art_id: art ? p_art_id : null, art_title: art ? (p_art_title || null) : null, art_text: art, created_at: iso(), deleted_at: null,
+        reply_to: p_reply_to, mentions: mentioned.length ? mentioned : null, pinned_at: null, pinned_by: null, client_id: p_client_id };
       db.messages.push(row);
       c.last_message_at = row.created_at;
       const mine = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me);
@@ -242,19 +295,62 @@
     get_message_changes(me, { p_conversation, p_after_seq = 0, p_limit = 100 }) {
       if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
       return db.messages.filter((m) => m.conversation_id === p_conversation && m.seq > (p_after_seq || 0))
-        .sort((a, b) => a.seq - b.seq).slice(0, Math.max(1, Math.min(p_limit || 100, 200))).map(withNames);
+        .sort((a, b) => a.seq - b.seq).slice(0, Math.max(1, Math.min(p_limit || 100, 200))).map((m) => decorate(m, me));
     },
     get_messages(me, { p_conversation, p_before = null, p_limit = 50 }) {
       if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
       return db.messages.filter((m) => m.conversation_id === p_conversation && (p_before === null || m.id < p_before))
         .sort((a, b) => b.id - a.id).slice(0, Math.max(1, Math.min(p_limit || 50, 100)))
-        .map((m) => { const p = db.profiles.get(m.sender_id); return { ...m, sender_username: p ? p.username : null, sender_display_name: p ? p.display_name : null }; });
+        .map((m) => decorate(m, me));
+    },
+    get_pins(me, { p_conversation }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return db.messages.filter((m) => m.conversation_id === p_conversation && m.pinned_at && !m.deleted_at)
+        .sort((a, b) => b.pinned_at.localeCompare(a.pinned_at)).slice(0, 20).map((m) => decorate(m, me));
+    },
+    message_reactors(me, { p_message }) {
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m || !isMember(m.conversation_id, me)) throw fail('You are not in this chat', '42501');
+      return db.reactions.filter((q) => q.message_id === p_message).map((q) => { const p = db.profiles.get(q.user_id); return { emoji: q.emoji, user_id: q.user_id, username: p?.username, display_name: p?.display_name }; });
+    },
+    react(me, { p_message, p_emoji = null }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m) throw fail('You are not in this chat', '42501');
+      canWrite(m.conversation_id, me);
+      if (m.deleted_at) throw fail('That message was deleted', '22023');
+      const v = String(p_emoji ?? '').trim() || null;
+      if (v && !REACTIONS.includes(v)) throw fail('Pick one of the reactions', '22023');
+      const old = db.reactions.find((q) => q.message_id === p_message && q.user_id === me);
+      if (!v) { if (!old) return; db.reactions.splice(db.reactions.indexOf(old), 1); }
+      else if (old) { if (old.emoji === v) return; Object.assign(old, { emoji: v, created_at: iso() }); }
+      else db.reactions.push({ message_id: p_message, user_id: me, emoji: v, created_at: iso() });
+      touch(m);
+    },
+    pin_message(me, { p_message, p_on = true }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m) throw fail('You are not in this chat', '42501');
+      const c = canWrite(m.conversation_id, me);
+      const role = db.members.find((x) => x.conversation_id === m.conversation_id && x.user_id === me)?.role;
+      if (c.is_group && role !== 'owner' && role !== 'leader') throw fail('Only the group\'s owner or leaders can pin messages', '42501');
+      if (p_on) {
+        if (m.deleted_at) throw fail('That message was deleted', '22023');
+        if (m.pinned_at) return;
+        if (db.messages.filter((x) => x.conversation_id === m.conversation_id && x.pinned_at && !x.deleted_at).length >= 20) throw fail('A chat can have up to 20 pins — unpin one first', '54000');
+        Object.assign(m, { pinned_at: iso(), pinned_by: me });
+      } else {
+        if (!m.pinned_at) return;
+        Object.assign(m, { pinned_at: null, pinned_by: null });
+      }
+      touch(m);
     },
     delete_message(me, { p_message }) {
       requireMember(me);
       const m = db.messages.find((x) => x.id === p_message && x.sender_id === me && !x.deleted_at);
       if (!m) throw fail('You can only delete your own messages', '42501');
-      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null });
+      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
+      db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
       touch(m);
     },
     mark_read(me, { p_conversation }) {
@@ -314,9 +410,17 @@
     admin_delete_message(me, { p_message }) {
       requireAdmin(me);
       const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
-      if (m) { Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null }); touch(m); }
+      if (m) {
+        Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
+        db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
+        touch(m);
+      }
     },
   };
+
+  function runOrError(fn) {
+    try { return { data: fn() ?? null, error: null }; } catch (e) { return { data: null, error: { message: e.message, code: e.code, details: null, hint: null } }; }
+  }
 
   function runRpc(uid, name, args) {
     db.calls.push({ uid, name, args });
@@ -387,8 +491,17 @@
       },
       rpc: (name, args) => {
         const run = () => { try { return ok(runRpc(currentUid(), name, args)); } catch (e) { return bad(e); } };
+        if (db.hang.has(name)) { db.calls.push({ name, args, hung: true }); return new Promise(() => {}); }
+        if (db.loseReply.has(name)) {
+          db.loseReply.delete(name);
+          run();                                           // it reached the database…
+          return bad(fail('Failed to fetch'));             // …but the answer never made it back
+        }
         const wait = db.delay[name];
-        return wait ? new Promise((r) => setTimeout(() => r(run()), wait)) : run();
+        if (!wait) return run();
+        // like the real database: the answer is as of the moment it was asked, it just arrives late
+        const answer = JSON.parse(JSON.stringify(runOrError(() => runRpc(currentUid(), name, args))));
+        return new Promise((r) => setTimeout(() => r(answer.error ? { data: null, error: answer.error } : { data: answer.data, error: null }), wait));
       },
       from: (table) => {
         const q = { filters: [] };
@@ -487,7 +600,28 @@
   };
 
   /* ---------- seed ---------- */
-  for (const u of seed.users || []) addUser(u);
-  for (const code of seed.invites || []) db.addInvite(code);
-  for (const [a, b] of seed.friends || []) db.befriend(a, b);
+  // seed.persist: keep the backend across page reloads in this tab ("the phone closed the app")
+  const PERSIST = '__fakeChatDb';
+  const MAPS = ['users', 'profiles', 'invites', 'convos'];
+  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions'];
+  let saved = null;
+  if (seed.persist) {
+    try { saved = JSON.parse(sessionStorage.getItem(PERSIST) || 'null'); } catch { saved = null; }
+    window.addEventListener('pagehide', () => {
+      const snap = { nextId: db.nextId, nextSeq: db.nextSeq };
+      for (const k of MAPS) snap[k] = [...db[k]];
+      for (const k of LISTS) snap[k] = db[k];
+      sessionStorage.setItem(PERSIST, JSON.stringify(snap));
+    });
+  }
+  if (saved) {
+    for (const k of MAPS) db[k] = new Map(saved[k]);
+    for (const k of LISTS) db[k] = saved[k];
+    db.nextId = saved.nextId;
+    db.nextSeq = saved.nextSeq;
+  } else {
+    for (const u of seed.users || []) addUser(u);
+    for (const code of seed.invites || []) db.addInvite(code);
+    for (const [a, b] of seed.friends || []) db.befriend(a, b);
+  }
 })();

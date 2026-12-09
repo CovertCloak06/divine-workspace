@@ -15,6 +15,10 @@ const LIB_URL = new URL('../vendor/supabase-js-2.119.2.min.js', import.meta.url)
 
 export const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 export const INVITE_RE = /^[A-Z0-9]{8}$/;
+/** The six reactions (the database accepts exactly these). */
+export const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🙏'];
+/** How long a reply may take before it counts as "no signal" (tests may shorten these). */
+const TIMEOUTS = { changes: 15000, send: 20000, ...(globalThis.__frostlineChatTimeouts || {}) };
 
 /** True when this device has a saved chat login (checked without loading anything). */
 export function hasSavedSession() {
@@ -174,8 +178,16 @@ export class ChatApi extends EventTarget {
     if (error) throw error;
   }
 
-  async rpc(name, args) {
-    const { data, error } = await this.sb.rpc(name, args);
+  /** A database function. With `timeoutMs`, a reply that takes longer counts as failed
+   *  (so one stuck request can never hold up live updates for good). */
+  async rpc(name, args, { timeoutMs = 0 } = {}) {
+    let timer = null;
+    const call = Promise.resolve(this.sb.rpc(name, args));
+    const { data, error } = timeoutMs
+      ? await Promise.race([call, new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ data: null, error: { message: 'Failed to fetch (timed out)', code: 'timeout' } }), timeoutMs);
+      })]).finally(() => clearTimeout(timer))
+      : await call;
     if (error) {
       if (isAuthError(error) && this.user) this.emit('auth-problem', error);
       throw error;
@@ -190,8 +202,13 @@ export class ChatApi extends EventTarget {
   people(conversationId) { return this.rpc('conversation_people', { p_conversation: conversationId }).then((r) => r || []); }
   /** Everything new or changed in a chat since change number `afterSeq` (oldest change first). */
   changes(conversationId, afterSeq, limit = 200) {
-    return this.rpc('get_message_changes', { p_conversation: conversationId, p_after_seq: afterSeq || 0, p_limit: limit }).then((r) => r || []);
+    return this.rpc('get_message_changes', { p_conversation: conversationId, p_after_seq: afterSeq || 0, p_limit: limit }, { timeoutMs: TIMEOUTS.changes })
+      .then((r) => r || []);
   }
+  /** The chat's pinned messages (newest pin first). */
+  pins(conversationId) { return this.rpc('get_pins', { p_conversation: conversationId }).then((r) => r || []); }
+  /** Who reacted to a message, and with what. */
+  reactors(messageId) { return this.rpc('message_reactors', { p_message: messageId }).then((r) => r || []); }
   messages(conversationId, { before = null, limit = 50 } = {}) {
     return this.rpc('get_messages', { p_conversation: conversationId, p_before: before, p_limit: limit }).then((r) => r || []);
   }
@@ -210,15 +227,22 @@ export class ChatApi extends EventTarget {
   removeMember(conversationId, userId) { return this.rpc('remove_group_member', { p_conversation: conversationId, p_user: userId }); }
   renameGroup(conversationId, name) { return this.rpc('rename_group', { p_conversation: conversationId, p_name: name }); }
   leave(conversationId) { return this.rpc('leave_conversation', { p_conversation: conversationId }); }
-  send(conversationId, body, art = null) {
+  /** Send a message. `clientId` (made on the phone) makes re-sending from the outbox
+   *  safe: the database hands back the same message instead of making a second one. */
+  send(conversationId, body, art = null, { replyTo = null, clientId = null } = {}) {
     return this.rpc('send_message', {
       p_conversation: conversationId,
       p_body: body || null,
       p_art_id: art ? art.id ?? null : null,
       p_art_title: art ? art.title ?? null : null,
       p_art_text: art ? art.art : null,
-    });
+      p_reply_to: replyTo,
+      p_client_id: clientId,
+    }, { timeoutMs: TIMEOUTS.send });
   }
+  /** Your reaction to a message: one of REACTIONS, or null to take it back. */
+  react(messageId, emoji) { return this.rpc('react', { p_message: messageId, p_emoji: emoji || null }); }
+  pin(messageId, on = true) { return this.rpc('pin_message', { p_message: messageId, p_on: !!on }); }
   deleteMessage(id) { return this.rpc('delete_message', { p_message: id }); }
   markRead(conversationId) { return this.rpc('mark_read', { p_conversation: conversationId }); }
   report({ messageId = null, userId = null, reason = null }) {
@@ -262,13 +286,16 @@ export class ChatApi extends EventTarget {
   startLive() {
     if (this.channel || !this.user) return;
     const uid = this.user.id;
-    const ch = this.sb.channel(`frostline-chat-${uid}`);
+    // wait: SUBSCRIBED only once the database side is really listening; if it can't, the
+    // channel reports an error and chat falls back to checking every few seconds
+    const ch = this.sb.channel(`frostline-chat-${uid}`, { config: { postgres_changes_options: { wait: true } } });
+    const onSignal = (p) => { if (p.new && p.new.conversation_id) this.emit('signal', p.new); };
     // Small "chat X changed (latest change number N)" signals — never whole messages.
     // The phone then fetches only what changed. The database's read rules decide which
     // chats' signals reach whom.
-    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'chat_signals' }, (p) => {
-      if (p.new && p.new.conversation_id) this.emit('signal', p.new);
-    })
+    // (INSERT and UPDATE only: DELETE events skip the read rules, so nobody should get them)
+    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_signals' }, onSignal)
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_signals' }, onSignal)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'events', filter: `user_id=eq.${uid}` },
         (p) => this.emit('event', p.new))
       .subscribe((status) => {

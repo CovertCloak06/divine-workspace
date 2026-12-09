@@ -450,7 +450,10 @@ select t.raises(format('select public.add_group_members(%L, array[(select id fro
                 'up to 200 people', 'but not 201');
 select public.create_group('Small', array[(select id from public.profiles where username = 'm_002')]) as small \gset
 reset role;
-insert into public.invites (code, max_uses, group_id) values ('FULLGRP1', 5, :'big'), ('JOINGRP1', 5, :'small');
+update public.profiles set is_admin = true where username = 'm_001';   -- group codes are made by an admin who leads the group
+insert into public.invites (code, max_uses, group_id, created_by)
+select x.code, 5, x.g, (select id from public.profiles where username = 'm_001')
+  from (values ('FULLGRP1', :'big'::uuid), ('JOINGRP1', :'small'::uuid)) x (code, g);
 set role supabase_auth_admin;
 select t.raises($$select t.signup(gen_random_uuid(), 'latecomer', 'FULLGRP1')$$, 'group is full', 'an invite into a full group is refused');
 select t.signup(gen_random_uuid(), 'joiner', 'JOINGRP1');
@@ -532,13 +535,285 @@ set role authenticated;
 select t.raises('select * from public.admin_capacity()', 'admins only', 'members do not');
 reset role;
 
+
+\echo '# wave 1: reactions, replies, mentions, pins, send-once, read position'
+\set wa '00000000-0000-4000-8000-0000000000a1'
+\set wb '00000000-0000-4000-8000-0000000000b1'
+\set wc '00000000-0000-4000-8000-0000000000c1'
+\set wo '00000000-0000-4000-8000-0000000000d1'
+insert into public.invites (code) values ('WAVE1AA1'), ('WAVE1BB1'), ('WAVE1CC1'), ('WAVE1DD1');
+set role supabase_auth_admin;
+select t.signup(:'wa', 'w_ann', 'WAVE1AA1', 'Ann');
+select t.signup(:'wb', 'w_ben', 'WAVE1BB1');
+select t.signup(:'wc', 'w_cat', 'WAVE1CC1');
+select t.signup(:'wo', 'w_out', 'WAVE1DD1');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+values (least(:'wa'::uuid, :'wb'::uuid), greatest(:'wa'::uuid, :'wb'::uuid), :'wa', 'accepted'),
+       (least(:'wa'::uuid, :'wc'::uuid), greatest(:'wa'::uuid, :'wc'::uuid), :'wa', 'accepted');
+
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select public.create_group('Wolves', array[:'wb'::uuid, :'wc'::uuid]) as wg \gset
+select public.start_dm(:'wb') as wdm \gset
+select public.send_message(:'wg', 'rally at 21:00') as r1 \gset
+reset role;
+
+-- reactions
+select set_config('request.jwt.claim.sub', :'wb', false);
+set role authenticated;
+select seq as r1_seq from public.get_messages(:'wg') where id = :r1 \gset
+select public.react(:r1, '👍');
+select t.ok((select reactions = '[{"e":"👍","n":1,"me":true}]'::jsonb from public.get_messages(:'wg') where id = :r1),
+            'a reaction shows its count, and that it is yours');
+select t.ok((select seq > :r1_seq from public.get_messages(:'wg') where id = :r1), 'reacting gives the message a new change number');
+select t.ok((select count(*) = 1 from public.get_message_changes(:'wg', :r1_seq)), 'so the reaction reaches everyone through the live signal');
+select public.react(:r1, '🔥');
+select t.ok((select reactions = '[{"e":"🔥","n":1,"me":true}]'::jsonb from public.get_messages(:'wg') where id = :r1),
+            'one reaction per person: picking another replaces it');
+select t.raises(format('select public.react(%s, %L)', :r1, '💩'), 'pick one of the reactions', 'only the six reactions');
+select t.raises(format('select public.react(%s, %L)', :r1, '<script>'), 'pick one of the reactions', 'no free text as a reaction');
+reset role;
+select set_config('request.jwt.claim.sub', :'wc', false);
+set role authenticated;
+select public.react(:r1, '🔥');
+select t.ok((select reactions = '[{"e":"🔥","n":2,"me":true}]'::jsonb from public.get_messages(:'wg') where id = :r1), 'counts add up');
+select t.ok((select count(*) = 2 from public.message_reactors(:r1) where emoji = '🔥'), 'members can see who reacted');
+select seq as r1_seq2 from public.get_messages(:'wg') where id = :r1 \gset
+select public.react(:r1, '🔥');
+select t.ok((select seq = :r1_seq2 from public.get_messages(:'wg') where id = :r1), 'the same reaction again changes nothing');
+select public.react(:r1, null);
+select t.ok((select reactions = '[{"e":"🔥","n":1,"me":false}]'::jsonb from public.get_messages(:'wg') where id = :r1),
+            'taking a reaction back');
+select t.raises('select * from public.message_reactions', 'permission denied', 'reactions are not readable directly');
+select t.raises($$insert into public.message_reactions values (1, auth.uid(), '👍')$$, 'permission denied', 'nor writable');
+reset role;
+select set_config('request.jwt.claim.sub', :'wo', false);
+set role authenticated;
+select t.raises(format('select public.react(%s, %L)', :r1, '👍'), 'not in this chat', 'outsiders cannot react');
+select t.raises(format('select public.message_reactors(%s)', :r1), 'not in this chat', 'or see who reacted');
+select t.raises(format('select public.react(%s, %L)', 999999999, '👍'), 'not in this chat', 'a missing message says nothing more');
+reset role;
+
+-- replies
+select set_config('request.jwt.claim.sub', :'wb', false);
+set role authenticated;
+select public.send_message(:'wg', 'I''m in', p_reply_to => :r1) as r2 \gset
+select t.ok((select reply_to = :r1 and reply_sender_id = :'wa'::uuid and reply_sender_name = 'Ann'
+                and reply_preview = 'rally at 21:00' and not reply_deleted
+               from public.get_messages(:'wg') where id = :r2), 'a reply carries a preview of the message it answers');
+select public.send_message(:'wdm', 'other chat') as dm1 \gset
+select t.raises(format('select public.send_message(%L, %L, p_reply_to => %s)', :'wg', 'x', :dm1), 'replying to is gone',
+                'you cannot reply to a message from another chat');
+reset role;
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select t.ok((select for_me = 1 and unread = 1 from public.my_conversations() where id = :'wg'::uuid),
+            'a reply to you counts as meant for you');
+select public.send_message(:'wg', null, 'art-1', 'Wolf', 'art here') as r3 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'wc', false);
+set role authenticated;
+select public.send_message(:'wg', 'love it', p_reply_to => :r3) as r4 \gset
+select t.ok((select reply_preview = '🎨 Wolf' from public.get_messages(:'wg') where id = :r4), 'a reply to art shows the art''s name');
+reset role;
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select public.delete_message(:r3);
+select t.ok((select reply_deleted and reply_preview is null from public.get_messages(:'wg') where id = :r4),
+            'when the original is deleted, the reply says so and shows nothing of it');
+select t.raises(format('select public.send_message(%L, %L, p_reply_to => %s)', :'wg', 'x', :r3), 'replying to is gone',
+                'no new replies to a deleted message');
+reset role;
+
+-- mentions and the calm count
+select set_config('request.jwt.claim.sub', :'wb', false);
+set role authenticated;
+select public.mark_read(:'wg');
+select public.send_message(:'wg', 'hey @W_CAT and @w_out and @m_002 and @nobody and @w_ben, see @w_cat') as r5 \gset
+select t.ok((select mentions = array[:'wc'::uuid] from public.get_messages(:'wg') where id = :r5),
+            'only people in the chat are mentioned (not outsiders, unknown names or yourself), once each');
+select public.send_message(:'wg', 'just chatting') as r6 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'wc', false);
+set role authenticated;
+select t.ok((select unread = 2 and for_me = 1 from public.my_conversations() where id = :'wg'::uuid),
+            'group chatter is unread but only the mention is meant for you');
+select my_last_read_at as before_read from public.my_conversations() where id = :'wg'::uuid \gset
+select public.mark_read(:'wg');
+select t.ok((select my_last_read_at > :'before_read'::timestamptz and for_me = 0 from public.my_conversations() where id = :'wg'::uuid),
+            'your own read position moves when you read (and the count clears)');
+reset role;
+select set_config('request.jwt.claim.sub', :'wb', false);
+set role authenticated;
+select public.send_message(:'wdm', 'dm for ann') ;
+reset role;
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select t.ok((select for_me = unread and unread >= 1 from public.my_conversations() where id = :'wdm'::uuid),
+            'in a one-to-one chat everything is meant for you');
+reset role;
+
+-- send once (outbox)
+select set_config('request.jwt.claim.sub', :'wb', false);
+set role authenticated;
+select public.send_message(:'wg', 'sent twice?', p_client_id => '11111111-2222-4333-8444-555555555555') as once1 \gset
+select public.send_message(:'wg', 'sent twice?', p_client_id => '11111111-2222-4333-8444-555555555555') as once2 \gset
+select t.ok(:once1 = :once2, 're-sending with the same id hands back the same message');
+select t.ok((select count(*) = 1 from public.get_messages(:'wg') where body = 'sent twice?'), 'and it arrives only once');
+select t.ok((select client_id = '11111111-2222-4333-8444-555555555555'::uuid from public.get_messages(:'wg') where id = :once1),
+            'the sender sees their send-once id');
+reset role;
+select set_config('request.jwt.claim.sub', :'wc', false);
+set role authenticated;
+select t.ok((select client_id is null from public.get_messages(:'wg') where id = :once1), 'other members do not');
+select public.send_message(:'wg', 'mine, same id', p_client_id => '11111111-2222-4333-8444-555555555555') as once3 \gset
+select t.ok(:once3 <> :once1, 'someone else''s id never returns their message');
+reset role;
+
+-- pins
+select set_config('request.jwt.claim.sub', :'wb', false);
+set role authenticated;
+select t.raises(format('select public.pin_message(%s)', :r1), 'owner or leaders', 'plain group members cannot pin');
+reset role;
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select seq as r1_seq3 from public.get_messages(:'wg') where id = :r1 \gset
+select public.pin_message(:r1);
+select t.ok((select pinned_at is not null and pinned_by = :'wa'::uuid and seq > :r1_seq3 from public.get_messages(:'wg') where id = :r1),
+            'the owner pins (and everyone''s screen catches up)');
+select t.ok((select count(*) = 1 from public.get_pins(:'wg')), 'the pin list has it');
+select t.ok((select pin_count = 1 from public.my_conversations() where id = :'wg'::uuid), 'the chats list counts pins');
+select public.pin_message(:r1);
+select t.ok((select count(*) = 1 from public.get_pins(:'wg')), 'pinning twice is harmless');
+reset role;
+update public.conversation_members set role = 'leader' where conversation_id = :'wg' and user_id = :'wb';
+select set_config('request.jwt.claim.sub', :'wb', false);
+set role authenticated;
+select public.pin_message(:r2);
+select t.ok((select count(*) = 2 from public.get_pins(:'wg')), 'leaders can pin too');
+select public.pin_message(:r2, false);
+select t.ok((select count(*) = 1 from public.get_pins(:'wg')), 'and unpin');
+select public.send_message(:'wdm', 'pin me') as dmpin \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select public.pin_message(:dmpin);
+select t.ok((select count(*) = 1 from public.get_pins(:'wdm')), 'in a one-to-one chat either person can pin');
+reset role;
+-- 20 at most
+select set_config('t.wg', :'wg', false);
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+do $$ declare i int; v bigint; begin
+  for i in 1..19 loop
+    v := public.send_message(current_setting('t.wg')::uuid, 'pin ' || i);
+    perform public.pin_message(v);
+  end loop;
+end $$;
+reset role;
+
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select t.ok((select count(*) = 20 from public.get_pins(:'wg')), 'twenty pins fit');
+select public.send_message(:'wg', 'one too many') as pin21 \gset
+select t.raises(format('select public.pin_message(%s)', :pin21), 'up to 20 pins', 'the 21st is refused');
+-- deleting a pinned message takes its pin, reactions and mentions with it
+select public.pin_message(:r1, false);
+select public.send_message(:'wg', 'ping @w_cat') as r7 \gset
+select public.pin_message(:r7);
+reset role;
+select set_config('request.jwt.claim.sub', :'wc', false);
+set role authenticated;
+select public.react(:r7, '👍');
+reset role;
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select public.delete_message(:r7);
+select t.ok((select pinned_at is null and mentions is null and reactions = '[]'::jsonb from public.get_messages(:'wg') where id = :r7),
+            'a deleted message loses its pin, reactions and mentions');
+select t.raises(format('select public.react(%s, %L)', :r7, '👍'), 'was deleted', 'nobody can react to a deleted message');
+select t.raises(format('select public.pin_message(%s)', :r7), 'was deleted', 'or pin it');
+reset role;
+select t.ok((select count(*) = 0 from public.message_reactions where message_id = :r7), 'its reactions are gone from the database');
+-- one-to-one rules: no reacting or pinning once you are no longer friends
+delete from public.friendships where user_a = least(:'wa'::uuid, :'wb'::uuid) and user_b = greatest(:'wa'::uuid, :'wb'::uuid);
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select t.raises(format('select public.react(%s, %L)', :dmpin, '👍'), 'can''t message', 'no reacting in a chat with someone who is no longer a friend');
+select t.raises(format('select public.pin_message(%s, false)', :dmpin), 'can''t message', 'or pinning');
+reset role;
+select set_config('request.jwt.claim.sub', :'wo', false);
+set role authenticated;
+select t.raises(format('select public.get_pins(%L)', :'wg'), 'not in this chat', 'outsiders cannot read pins');
+select t.raises(format('select public.pin_message(%s)', :r1), 'not in this chat', 'or pin');
+reset role;
+select t.ok(not has_function_privilege('authenticated', 'public.chat_decorate(bigint[])', 'execute'), 'members cannot read messages by id behind the rules');
+select t.ok(not has_function_privilege('authenticated', 'public.require_can_write(uuid,uuid)', 'execute'), 'members cannot call the write check directly');
+
+\echo '# wave 0 review fixes'
+-- change numbers are handed out under the chat's lock, held until commit
+select set_config('request.jwt.claim.sub', :'wc', false);
+begin;
+set local role authenticated;
+select public.react(:r1, '👍');
+select t.ok((select count(*) = 1 from pg_locks where locktype = 'advisory' and objsubid = 1 and granted
+               and pid = pg_backend_pid()
+               and objid::bigint = (hashtext('chat:seq:' || :'wg') & 4294967295::bigint)),
+            'a change number is given out under the chat''s lock, held until the change is committed');
+rollback;
+-- group codes only work while their maker is an admin and the group's owner or a leader
+update public.profiles set is_admin = true where id = :'wa';
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select public.admin_create_invite('wolves', 7, 5, :'wg') as gi1 \gset
+select public.admin_create_invite('plain', 7, 1) as pi1 \gset
+reset role;
+set role supabase_auth_admin;
+select t.signup(gen_random_uuid(), 'w_join1', :'gi1');
+reset role;
+select t.ok((select count(*) = 1 from public.conversation_members m join public.profiles p on p.id = m.user_id
+              where m.conversation_id = :'wg' and p.username = 'w_join1'), 'a group code works while its maker leads the group');
+update public.profiles set is_admin = false where id = :'wa';
+select t.ok((select count(*) = 2 from public.invites where code in (:'gi1', :'pi1') and revoked_at is not null),
+            'demoting an admin cancels their unused codes');
+update public.profiles set is_admin = true where id = :'wa';
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select public.admin_create_invite('wolves 2', 7, 5, :'wg') as gi2 \gset
+select public.create_group('Short-lived', array[:'wc'::uuid]) as g3 \gset
+select public.admin_create_invite('short', 7, 5, :'g3') as gi3 \gset
+reset role;
+update public.conversation_members set role = case when user_id = :'wa' then 'member' else role end where conversation_id = :'wg';
+set role supabase_auth_admin;
+select t.raises($$select t.signup(gen_random_uuid(), 'w_join2', '$$ || :'gi2' || $$')$$, 'not valid',
+                'once its maker no longer leads the group, the group code stops working');
+reset role;
+delete from public.conversations where id = :'g3';
+select t.ok((select revoked_at is not null from public.invites where code = :'gi3'), 'deleting a group cancels its codes (no silent plain invite)');
+set role supabase_auth_admin;
+select t.raises($$select t.signup(gen_random_uuid(), 'w_join3', '$$ || :'gi3' || $$')$$, 'not valid', 'so they cannot be used');
+reset role;
+update public.conversation_members set role = 'owner' where conversation_id = :'wg' and user_id = :'wa';
+-- removing an account does not renumber (or signal) every message it ever sent
+select seq as r4_seq from public.messages where id = :r4 \gset
+select seq as wg_sig from public.chat_signals where conversation_id = :'wg' \gset
+delete from auth.users where id = :'wc';
+select t.ok((select seq = :r4_seq and sender_id is null from public.messages where id = :r4), 'a removed member''s old messages keep their change numbers');
+select t.ok((select seq = :wg_sig from public.chat_signals where conversation_id = :'wg'), 'and the chat gets no flood of signals');
+select set_config('request.jwt.claim.sub', :'wa', false);
+set role authenticated;
+select public.send_message(:'wg', 'still numbered') as r8 \gset
+select t.ok((select seq > :wg_sig from public.get_messages(:'wg') where id = :r8), 'new messages still get new numbers');
+reset role;
+
 \echo '# privileges and live updates'
-select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text)', 'execute'), 'anon cannot call send_message');
+select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');
 select t.ok(not has_function_privilege('anon', 'public.get_message_changes(uuid,bigint,integer)', 'execute'), 'anon cannot read changes');
 select t.ok(has_function_privilege('anon', 'public.keepalive()', 'execute'), 'anon can call keep-alive (and only that)');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
               and has_function_privilege('anon', p.oid, 'execute')) = 1, 'keep-alive is the only function open to signed-out visitors');
-select t.ok(has_function_privilege('authenticated', 'public.send_message(uuid,text,text,text,text)', 'execute'), 'members can call send_message');
+select t.ok(has_function_privilege('authenticated', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'members can call send_message');
 select t.ok(not has_function_privilege('authenticated', 'public.are_friends(uuid,uuid)', 'execute'), 'members cannot probe other people''s friendships');
 select t.ok(not has_function_privilege('authenticated', 'public.is_blocked_between(uuid,uuid)', 'execute'), 'members cannot probe other people''s blocks');
 select t.ok(not has_function_privilege('authenticated', 'public.notify(uuid,text)', 'execute'), 'members cannot fake events');

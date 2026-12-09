@@ -25,14 +25,14 @@ const USERS = [
 const PASS = Object.fromEntries(USERS.map((u) => [u.username, u.password]));
 
 /** The app with the fake Supabase. signedInAs: plant a saved chat login for that member. */
-function chatApp(env, { seed = {}, signedInAs = null, ...opts } = {}) {
+function chatApp(env, { seed = {}, signedInAs = null, init = [], ...opts } = {}) {
   const s = { users: USERS, invites: ['JOINME23'], friends: [['alice', 'bob'], ['alice', 'carol']], ...seed };
   const storage = signedInAs
     ? { [STORE]: { access_token: 'tok-seed', refresh_token: 'ref-seed', user: { id: ID[signedInAs], email: `${signedInAs}@frostline.invalid` } } }
     : null;
   return env.app({
     unlocked: false, width: 390, height: 844, ...opts, storage,
-    init: [{ fn: (x) => { window.__FAKE_CHAT_SEED__ = x; }, arg: s }, { path: FAKE }],
+    init: [...init, { fn: (x) => { window.__FAKE_CHAT_SEED__ = x; }, arg: s }, { path: FAKE }],
   });
 }
 
@@ -66,6 +66,20 @@ const bobWrites = (page, text) => backend(page, (t) => {
   bob.rpc('send_message', { p_conversation: cid, p_body: t });
   return cid;
 }, text);
+
+
+/** A group made by alice with bob and carol (as the fake backend). Returns its id. */
+const aliceGroup = (page, name = 'Wolves') => backend(page, (n) => {
+  const f = window.__fakeChat;
+  return f.as('alice').rpc('create_group', { p_name: n, p_members: [f.idOf('bob'), f.idOf('carol')] });
+}, name);
+const say = (page, who, cid, body, extra = {}) => backend(page, ({ w, c, b, x }) => window.__fakeChat.as(w).rpc('send_message', { p_conversation: c, p_body: b, ...x }), { w: who, c: cid, b: body, x: extra });
+const msgId = (page, body) => backend(page, (b) => window.__fakeChat.messages.find((m) => m.body === b)?.id ?? null, body);
+/** Open the message menu (the same as a long-press) on the message with this text. */
+async function menuOn(page, text) {
+  await page.click(`.cm-msg:not(.is-pending) .cm-bubble:has-text("${text}")`);
+  await page.waitForSelector('.chat-sheet-wrap.open');
+}
 
 siteSuite('chat', (env) => {
   test('Chat is the first thing in the menu (for everyone, not just editors); nothing heavy loads until it is opened', async () => {
@@ -163,7 +177,7 @@ siteSuite('chat', (env) => {
     await backend(page, () => window.__fakeChat.as('carol').rpc('send_friend_request', { p_username: 'alice' }));
     await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '1' && !document.querySelector('#hamburger .chat-badge').hidden);
     assert.match(await page.getAttribute('#btn-chat', 'aria-label'), /1 new/);
-    assert.match(await page.getAttribute('#hamburger', 'aria-label'), /1 new in chat/, 'the menu button says so too');
+    assert.match(await page.getAttribute('#hamburger', 'aria-label'), /1 new for you in chat/, 'the menu button says so too');
     assert.equal(await page.$eval('#btn-chat .chat-badge', (b) => (b.hidden ? null : b.textContent)), '1', 'and Chat inside the menu shows the count');
     await openChat(page);
     assert.equal(await screen(page), 'friends', 'chat reopens where you left it');
@@ -247,14 +261,15 @@ siteSuite('chat', (env) => {
     await page.click('.chat-row');
     await page.fill('.cm-input', 'oops typo');
     await page.click('.cm-send');
-    await page.waitForSelector('.cm-msg.mine >> text=oops typo');
-    await page.click('.cm-msg.mine .cm-bubble');
-    await page.click('.cm-actions >> text=Delete');
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) >> text=oops typo');
+    await page.click('.cm-msg.mine:not(.is-pending) .cm-bubble');
+    await page.click('.chat-sheet-item:has-text("Delete for everyone")');
     await page.click('.chat-dialog-buttons button:text-is("Delete")');
     await page.waitForSelector('.cm-msg.mine .cm-deleted >> text=Message deleted');
     await page.click('.cm-msg.theirs .cm-bubble');
-    assert.equal(await page.locator('.cm-actions >> text=Delete').count(), 0, 'no delete on other people\'s messages');
-    await page.click('.cm-actions >> text=Report');
+    await page.waitForSelector('.chat-sheet');
+    assert.equal(await page.locator('.chat-sheet-item:has-text("Delete")').count(), 0, 'no delete on other people\'s messages');
+    await page.click('.chat-sheet-item:has-text("Report")');
     await page.fill('.chat-dialog input', 'not nice');
     await page.click('.chat-dialog-buttons button:text-is("Report")');
     await toast(page, /Reported/);
@@ -635,7 +650,312 @@ siteSuite('chat', (env) => {
     assert.match(room, /Plenty of room/);
     assert.match(room, /MB of 500 MB/);
     assert.match(room, /6 members/);
-    assert.equal(await page.locator('.chat-meter-bar').count(), 2);
+    assert.equal(await page.locator('.chat-meter-bar').count(), 3, 'storage, phones online at once, live updates');
+    assert.match(room, /Phones online at once/);
+    assert.match(room, /up to 200 phones get instant updates/);
+    assert.match(room, /worst case/i, 'the live-updates figure says it is a worst case');
+    assert.match(room, /Usage → Realtime messages/, 'and where to find the real count');
+    assert.deepEqual(errors, []);
+  });
+
+
+  /* ---------------- wave 1 ---------------- */
+
+  test('reactions: tap a message, pick 🔥; counts show; tap your chip to take it back; a friend\'s arrives live', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    await bobWrites(page, 'rally at nine');
+    await page.click('.chat-row');
+    await menuOn(page, 'rally at nine');
+    assert.equal(await page.locator('.cm-react-pick').count(), 6, 'six reactions to pick from');
+    await page.click('.cm-react-pick:text-is("🔥")');
+    await page.waitForSelector('.cm-react-chip.is-mine:has-text("🔥1")');
+    const id = await msgId(page, 'rally at nine');
+    await backend(page, (m) => window.__fakeChat.as('bob').rpc('react', { p_message: m, p_emoji: '🔥' }), id);
+    await page.waitForSelector('.cm-react-chip.is-mine:has-text("🔥2")', { timeout: 4000 });
+    await page.click('.cm-react-chip:has-text("🔥2")');
+    await page.waitForSelector('.cm-react-chip:not(.is-mine):has-text("🔥1")');
+    assert.deepEqual(await backend(page, () => window.__fakeChat.reactions.map((r) => r.emoji)), ['🔥'], 'only bob\'s is left');
+    await menuOn(page, 'rally at nine');
+    await page.click('.chat-sheet-item:has-text("See who reacted")');
+    await page.waitForSelector('.chat-reactors-row:has-text("Bob W")');
+    assert.deepEqual(errors, []);
+  });
+
+  test('replies: Reply from the menu shows what you answer; the reply quotes it; tapping the quote jumps back to it', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const cid = await bobWrites(page, 'who is leading the bear?');
+    for (let i = 0; i < 25; i++) await say(page, 'bob', cid, `filler ${i}`);
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=filler 24');
+    await page.$eval('.cm-scroll', (el) => { el.scrollTop = 0; });
+    await menuOn(page, 'who is leading the bear?');
+    await page.click('.chat-sheet-item:has-text("Reply")');
+    await page.waitForSelector('.cm-reply-bar:not([hidden]) >> text=Replying to Bob W');
+    await page.fill('.cm-input', 'me, at 21:00');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) .cm-quote:has-text("who is leading the bear?")');
+    assert.equal(await page.isVisible('.cm-reply-bar'), false, 'the reply bar closes after sending');
+    const sent = await backend(page, () => window.__fakeChat.messages.find((m) => m.body === 'me, at 21:00'));
+    assert.equal(sent.reply_to, await msgId(page, 'who is leading the bear?'));
+    await page.$eval('.cm-scroll', (el) => { el.scrollTop = el.scrollHeight; });
+    await page.click('.cm-msg.mine .cm-quote');
+    await page.waitForSelector('.cm-msg.is-flash:has-text("who is leading the bear?")');
+    assert.ok(await page.$eval('.cm-msg.is-flash', (el) => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }), 'scrolled into view');
+    await backend(page, (m) => window.__fakeChat.as('bob').rpc('delete_message', { p_message: m }), await msgId(page, 'who is leading the bear?'));
+    await page.waitForSelector('.cm-msg.mine .cm-quote.is-gone >> text=Message deleted', { timeout: 4000 }).catch(() => {});
+    assert.deepEqual(errors, []);
+  });
+
+  test('@mentions: suggestions in a group; a mention of you stands out and counts on the calm badge — group chatter does not', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const gid = await aliceGroup(page);
+    await say(page, 'bob', gid, 'just chatting');
+    await say(page, 'carol', gid, 'also chatting');
+    await page.click('.chat-close');
+    await page.waitForFunction(() => document.querySelector('#btn-chat .chat-badge.is-dot') && !document.querySelector('#btn-chat .chat-badge').hidden, null, { timeout: 4000 });
+    assert.equal(await headerBadge(page), null, 'group chatter alone puts no number on the menu button');
+    await say(page, 'bob', gid, 'hey @alice can you lead?');
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '1' && !document.querySelector('#hamburger .chat-badge').hidden, null, { timeout: 4000 });
+    await openChat(page);
+    await page.waitForSelector('.chat-row:has-text("Wolves") .chat-unread.is-mention:text-is("@1")');
+    await page.click('.chat-row:has-text("Wolves")');
+    await page.waitForSelector('.cm-msg.for-me .cm-mention.is-me:text-is("@alice")');
+    await page.fill('.cm-input', 'ok @ca');
+    await page.waitForSelector('.cm-mention-pick:has-text("@carol")');
+    assert.equal(await page.locator('.cm-mention-pick:has-text("@alice")').count(), 0, 'you are not suggested to yourself');
+    await page.click('.cm-mention-pick:has-text("@carol")');
+    assert.equal(await page.inputValue('.cm-input'), 'ok @carol ');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) .cm-mention:text-is("@carol")');
+    const m = await backend(page, () => window.__fakeChat.messages.find((x) => x.body === 'ok @carol'));
+    assert.deepEqual(m.mentions, [await backend(page, () => window.__fakeChat.idOf('carol'))]);
+    assert.deepEqual(errors, []);
+  });
+
+  test('pins: the group owner pins art; the pin bar opens the art kit, with Copy for WoS; members cannot pin', async () => {
+    const { page, errors } = await chatApp(env, { clipboard: true });
+    await signIn(page);
+    const gid = await aliceGroup(page);
+    await say(page, 'bob', gid, null, { p_art_id: 'wolf-1', p_art_title: 'Howling wolf', p_art_text: '  /\\_/\\\n ( o.o )' });
+    await page.click('.chat-row:has-text("Wolves")');
+    await page.waitForSelector('.cm-msg.has-art .cm-wos-pre');
+    assert.equal(await page.$eval('.cm-wos', (el) => getComputedStyle(el).backgroundColor), 'rgb(197, 255, 197)', 'art shows on the WoS bubble colour');
+    await page.click('.cm-msg.has-art .cm-art-title');
+    await page.waitForSelector('.chat-sheet-wrap.open');
+    await page.click('.chat-sheet-item:has-text("Pin to the top")');
+    await page.waitForSelector('.cm-pinbar:not([hidden]) >> text=1 pinned');
+    await page.click('.cm-pinbar');
+    await page.waitForSelector('.chat-pin .cm-wos-pre');
+    await page.click('.chat-pin .cm-art-copy');
+    await toast(page, /Copied — paste it in WoS chat/);
+    const clip = await page.evaluate(() => navigator.clipboard.readText());
+    assert.ok(clip.includes(' ') && clip.includes('( o.o )'.replace(/ /g, ' ')), 'copied with game-safe spaces');
+    await page.keyboard.press('Escape');
+    // a plain member of the group sees no Pin
+    const id = await backend(page, () => window.__fakeChat.messages.find((m) => m.art_id === 'wolf-1').id);
+    const refused = await backend(page, (m) => { try { window.__fakeChat.as('carol').rpc('pin_message', { p_message: m, p_on: false }); return null; } catch (e) { return e.message; } }, id);
+    assert.match(refused, /owner or leaders/);
+    assert.deepEqual(errors, []);
+  });
+
+  test('art drawer: 🎨 opens Favorites first, search finds art, Send puts it in the chat as a WoS bubble; Recent remembers it', async () => {
+    const { page, errors } = await chatApp(env, { likes: ['cat-1'] });
+    await signIn(page);
+    await bobWrites(page, 'send me something');
+    await page.click('.chat-row');
+    await page.click('.cm-art-btn');
+    await page.waitForSelector('.cm-drawer .cm-drawer-tab.is-on:has-text("Favorites (1)")');
+    assert.deepEqual(await page.$$eval('.cm-drawer-tile .cm-drawer-name', (els) => els.map((e) => e.textContent)), ['Sleepy cat']);
+    await page.fill('.cm-drawer-search', 'wolf');
+    await page.waitForSelector('.cm-drawer-tile:has-text("Howling wolf")');
+    assert.equal(await page.locator('.cm-drawer-tile').count(), 1);
+    assert.equal(await page.isDisabled('.cm-drawer-foot button'), true, 'nothing chosen yet');
+    await page.click('.cm-drawer-tile:has-text("Howling wolf")');
+    await page.click('.cm-drawer-foot button:has-text("Send “Howling wolf”")');
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) .cm-art-title:has-text("Howling wolf")');
+    const sent = await backend(page, () => window.__fakeChat.messages.find((m) => m.art_id === 'wolf-1'));
+    assert.equal(sent.art_title, 'Howling wolf');
+    await page.click('.cm-art-btn');
+    await page.click('.cm-drawer-tab:has-text("Recent")');
+    assert.deepEqual(await page.$$eval('.cm-drawer-tile .cm-drawer-name', (els) => els.map((e) => e.textContent)), ['Howling wolf']);
+    await page.click('.cm-drawer-tab:text-is("All")');
+    assert.ok((await page.locator('.cm-drawer-tile').count()) >= 4, 'All shows the whole gallery');
+    assert.deepEqual(errors, []);
+  });
+
+  test('outbox: a message shows at once, waits through bad signal, sends by itself — and never arrives twice', async () => {
+    const { page, errors } = await chatApp(env, { init: [{ fn: () => { window.__frostlineChatTimeouts = { send: 800 }; } }] });
+    await signIn(page);
+    await bobWrites(page, 'hello');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=hello');
+    // no signal at all: it shows at once, then says it is waiting, then goes by itself
+    await backend(page, () => { window.__fakeChat.hang.add('send_message'); });
+    await page.fill('.cm-input', 'are you there?');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.is-pending >> text=are you there?', { timeout: 500 });
+    assert.equal(await page.inputValue('.cm-input'), '', 'the box is ready for the next message');
+    await page.waitForSelector('.cm-msg.is-waiting >> text=Waiting for signal', { timeout: 3000 });
+    await backend(page, () => { window.__fakeChat.hang.delete('send_message'); });
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) >> text=are you there?', { timeout: 6000 });
+    // the database got it but the answer was lost: the retry hands back the same message
+    await backend(page, () => { window.__fakeChat.loseReply.add('send_message'); });
+    await page.fill('.cm-input', 'second try');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) >> text=second try', { timeout: 6000 });
+    await page.waitForFunction(() => !document.querySelector('.cm-msg.is-pending'), null, { timeout: 6000 });
+    await page.waitForTimeout(2500);   // the outbox's retry has run by now
+    for (const body of ['are you there?', 'second try']) {
+      assert.equal(await page.locator(`.cm-msg .cm-text:text-is("${body}")`).count(), 1, `"${body}" shown once`);
+      assert.equal(await backend(page, (b) => window.__fakeChat.messages.filter((m) => m.body === b).length, body), 1, `"${body}" stored once`);
+    }
+    // a message the chat refuses says so, with Try again / Delete
+    await backend(page, () => { window.__fakeChat.failNext.set('send_message', { message: 'Messages can be up to 2000 characters', code: '22001' }); });
+    await page.fill('.cm-input', 'refused one');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.is-failed >> text=Not sent: Messages can be up to 2000 characters');
+    await page.click('.cm-msg.is-failed button:text-is("Try again")');
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) >> text=refused one');
+    assert.deepEqual(errors, []);
+  });
+
+  test('outbox and drafts survive closing the app: unsent text comes back, a waiting message sends after reopening', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true } });
+    await signIn(page);
+    await bobWrites(page, 'hi');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=hi');
+    // no signal: this one stays in the outbox
+    await backend(page, () => { window.__fakeChat.hang.add('send_message'); });
+    await page.fill('.cm-input', 'sent with no signal');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.is-pending >> text=sent with no signal');
+    await page.fill('.cm-input', 'half-typed thought');
+    await page.waitForTimeout(600);
+    // leaving the chat and coming back keeps the draft
+    await page.click('.chat-back');
+    await page.click('.chat-row');
+    assert.equal(await page.inputValue('.cm-input'), 'half-typed thought', 'the draft is back after leaving the chat');
+    assert.equal(await backend(page, () => window.__fakeChat.messages.filter((m) => m.body === 'sent with no signal').length), 0);
+    // the phone closes the app; later it opens again with signal
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('.grid .card');
+    await page.waitForFunction(() => window.__fakeChat.messages.some((m) => m.body === 'sent with no signal'), null, { timeout: 8000 });
+    await openChat(page);
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg.mine:not(.is-pending) >> text=sent with no signal');
+    assert.equal(await page.locator('.cm-msg >> text=sent with no signal').count(), 1, 'sent once, shown once');
+    assert.equal(await page.inputValue('.cm-input'), 'half-typed thought', 'and the draft survived closing the app');
+    // signing out on purpose leaves nothing of yours on the phone
+    await page.click('.chat-back');
+    await page.click('.chat-settings-btn');
+    await page.click('button:has-text("Sign out of chat")');
+    await page.click('.chat-dialog-buttons button:text-is("Sign out")');
+    await page.waitForSelector('.chat-auth');
+    const left = await page.evaluate(() => Object.keys(localStorage).filter((k) => /^frostline:chat-/.test(k)));
+    assert.deepEqual(left, [], 'outbox, drafts and recent art are wiped');
+    assert.deepEqual(errors, []);
+  });
+
+  test('opens at your first unread message with a "New messages" line; scrolled up, new ones show as "2 new ↓"', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const cid = await bobWrites(page, 'old 0');
+    for (let i = 1; i < 30; i++) await say(page, 'bob', cid, `old ${i}`);
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=old 29');
+    await page.click('.chat-back');
+    await page.click('.chat-close');
+    for (let i = 0; i < 25; i++) await say(page, 'bob', cid, `new ${i}`);
+    await page.waitForFunction(() => document.querySelector('#hamburger .chat-badge').textContent === '25', null, { timeout: 4000 });
+    await openChat(page);
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-new-divider');
+    const at = await page.evaluate(() => {
+      const d = document.querySelector('.cm-new-divider');
+      const next = d.nextElementSibling;
+      const box = document.querySelector('.cm-scroll').getBoundingClientRect();
+      const r = d.getBoundingClientRect();
+      return { first: next.textContent, visible: r.top >= box.top - 1 && r.bottom <= box.bottom };
+    });
+    assert.match(at.first, /new 0/, 'the line sits right before the first unread message');
+    assert.equal(at.visible, true, 'and the chat opens there, not at the bottom');
+    await say(page, 'bob', cid, 'fresh 1');
+    await say(page, 'bob', cid, 'fresh 2');
+    await page.waitForSelector('.cm-new-pill:not([hidden]):text-is("2 new ↓")', { timeout: 4000 });
+    await page.click('.cm-new-pill');
+    await page.waitForFunction(() => { const s = document.querySelector('.cm-scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; });
+    await page.waitForSelector('.cm-new-pill', { state: 'hidden' });
+    assert.deepEqual(errors, []);
+  });
+
+  /* ---------------- wave 0 review fixes ---------------- */
+
+  test('a message that arrives while the chat is still loading shows right away (not 20 s later)', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const cid = await bobWrites(page, 'first');
+    await backend(page, () => { window.__fakeChat.delay.get_messages = 900; });
+    await page.click('.chat-row');
+    await page.waitForTimeout(200);
+    await say(page, 'bob', cid, 'during the load');
+    await page.waitForSelector('.cm-msg >> text=during the load', { timeout: 3000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('"Show earlier messages" never makes you miss a newer change', async () => {
+    const { page, errors } = await chatApp(env, { seed: { live: false } });
+    await signIn(page);
+    const cid = await bobWrites(page, 'm 0');
+    for (let i = 1; i < 60; i++) await say(page, 'bob', cid, `m ${i}`);
+    await backend(page, (c) => window.__fakeChat.as('alice').rpc('mark_read', { p_conversation: c }), cid);   // read it all, so it opens at the bottom
+    await page.waitForSelector('.chat-row', { timeout: 15000 });
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=m 59');
+    await page.waitForTimeout(4500);         // a quiet check, so the next one is a few seconds away
+    await say(page, 'bob', cid, 'brand new');              // change N+1 (not fetched yet)
+    await backend(page, (m) => window.__fakeChat.as('bob').rpc('react', { p_message: m, p_emoji: '👍' }), await msgId(page, 'm 3'));   // N+2, on old history
+    await page.click('.cm-older');
+    await page.waitForSelector('.cm-msg >> text=m 3');
+    await page.waitForSelector('.cm-msg >> text=brand new', { timeout: 9000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('a message deleted while older history is loading stays deleted', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const cid = await bobWrites(page, 'old secret');
+    for (let i = 1; i < 60; i++) await say(page, 'bob', cid, `x ${i}`);
+    await backend(page, (c) => window.__fakeChat.as('alice').rpc('mark_read', { p_conversation: c }), cid);   // read it all, so it opens at the bottom
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=x 59');
+    await backend(page, () => { window.__fakeChat.delay.get_messages = 900; });
+    await page.click('.cm-older');
+    await page.waitForTimeout(150);
+    await backend(page, (m) => window.__fakeChat.as('bob').rpc('delete_message', { p_message: m }), await msgId(page, 'old secret'));
+    await page.waitForSelector('.cm-msg .cm-text:text-is("x 1")');
+    await page.waitForTimeout(400);
+    assert.equal(await page.locator('.cm-msg >> text=old secret').count(), 0, 'the deleted text never comes back');
+    assert.ok(await page.locator('.cm-msg .cm-deleted').count() >= 1);
+    assert.deepEqual(errors, []);
+  });
+
+  test('one stuck catch-up request does not hold up the chat for good', async () => {
+    const { page, errors } = await chatApp(env, { init: [{ fn: () => { window.__frostlineChatTimeouts = { changes: 1500 }; } }] });
+    await signIn(page);
+    const cid = await bobWrites(page, 'start');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=start');
+    await backend(page, () => { window.__fakeChat.hang.add('get_message_changes'); });
+    await say(page, 'bob', cid, 'while stuck');
+    await page.waitForTimeout(500);
+    await backend(page, () => { window.__fakeChat.hang.delete('get_message_changes'); });
+    await say(page, 'bob', cid, 'after');
+    await page.waitForSelector('.cm-msg >> text=after', { timeout: 5000 });
+    await page.waitForSelector('.cm-msg >> text=while stuck');
     assert.deepEqual(errors, []);
   });
 

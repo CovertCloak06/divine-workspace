@@ -108,7 +108,7 @@ async function signup(body: any, base: string, key: string, fetchFn: FetchFn): P
     return fail(409, 'That username is taken', 'username');
   }
   if (code === 'weak_password') return fail(400, 'Pick a stronger password', 'password');
-  return fail(400, 'The account could not be made — the invite may have just been used. Ask for a new one.');
+  return fail(400, 'The account could not be made — the invite may have just been used up, or its group is full. Ask for a new one.');
 }
 
 // Who is calling: their access token is checked by Supabase Auth, then is_admin is read.

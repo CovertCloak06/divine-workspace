@@ -6,6 +6,7 @@ import { ChatApi, loadLibrary, friendlyError, isAuthError, normInvite, USERNAME_
 import { h, clear, add, avatar, nameOf, shortTime, field, busy } from './chat-dom.js';
 import { conversationScreen } from './chat-convo.js';
 import { friendsScreen, newChatScreen, settingsScreen, shareScreen } from './chat-people.js';
+import { Outbox, drafts, recentArt } from './chat-store.js';
 
 let instance = null;
 /** The one chat controller for this page. */
@@ -41,6 +42,7 @@ export class ChatApp {
     this.dialog = null;
     this.historyPushed = false;
     this.host = window.FrostlineHost || {};
+    this.outbox = new Outbox(this);
     document.addEventListener('visibilitychange', () => this.onVisibility());
     window.addEventListener('popstate', () => this.onPopState());
   }
@@ -71,6 +73,7 @@ export class ChatApp {
     if (opts.share) this.pendingShare = opts.share;
     this.show();
     if (this.me && this.ready) {
+      this.outbox.load(this.me.id);
       if (this.pendingShare) this.startShare();
       else if (!this.stack.length || this.top().kind === 'auth') this.reset(homeScreen);
       else this.top().onShow?.();          // the screen you left catches up (new messages, read)
@@ -96,6 +99,7 @@ export class ChatApp {
       const api = await this.getApi();
       if (!this.ready) { await api.init(); this.ready = true; }
       if (!this.me) return;
+      this.outbox.load(this.me.id);
       api.startLive();
       await this.refreshAll();
       this.schedulePolls();
@@ -103,6 +107,7 @@ export class ChatApp {
   }
 
   afterSignIn() {
+    this.outbox.load(this.me.id);
     this.api.startLive();
     this.loaded = { convos: false, friends: false };
     this.errors = { convos: null, friends: null };
@@ -335,19 +340,26 @@ export class ChatApp {
   }
 
   incomingCount() { return this.friends.filter((f) => f.status === 'pending' && f.incoming).length; }
-  unreadCount() { return this.convos.reduce((n, c) => n + (c.unread || 0), 0); }
+  /** What is meant for you: everything in one-to-one chats; in groups only @mentions of
+   *  you and replies to you (group chatter alone never adds to the count). */
+  forMeCount() { return this.convos.reduce((n, c) => n + Number(c.for_me ?? c.unread ?? 0), 0); }
+  quietUnread() { return this.convos.some((c) => c.unread && !Number(c.for_me ?? c.unread)); }
 
-  /** The red counts: on the menu button (☰) and on Chat inside the menu. */
+  /** The calm badge: the menu button (☰) and Chat inside the menu count only what is
+   *  meant for you. Group chatter shows as a quiet dot on Chat inside the menu, nowhere else. */
   updateBadge() {
-    const total = this.me ? this.unreadCount() + this.incomingCount() : 0;
+    const total = this.me ? this.forMeCount() + this.incomingCount() : 0;
+    const quiet = !!this.me && !total && this.quietUnread();
     for (const badge of document.querySelectorAll('[data-chat-badge]')) {
-      badge.textContent = total > 99 ? '99+' : String(total);
-      badge.hidden = total === 0;
+      const dot = quiet && !badge.classList.contains('chat-badge-burger');
+      badge.textContent = dot ? '' : total > 99 ? '99+' : String(total);
+      badge.classList.toggle('is-dot', dot);
+      badge.hidden = total === 0 && !dot;
     }
     const btn = document.getElementById('btn-chat');
-    if (btn) btn.setAttribute('aria-label', total ? `Open chat — ${total} new` : 'Open chat');
+    if (btn) btn.setAttribute('aria-label', total ? `Open chat — ${total} new for you` : quiet ? 'Open chat — new group messages' : 'Open chat');
     const burger = document.getElementById('hamburger');
-    if (burger) burger.setAttribute('aria-label', total ? `Open menu — ${total} new in chat` : 'Open menu');
+    if (burger) burger.setAttribute('aria-label', total ? `Open menu — ${total} new for you in chat` : 'Open menu');
     const friendsDot = this.actionsEl?.querySelector('.chat-friends-btn .chat-dot');
     if (friendsDot) friendsDot.hidden = this.incomingCount() === 0;
   }
@@ -402,7 +414,18 @@ export class ChatApp {
 
   onVisibility() {
     if (!this.me) return;
-    if (document.hidden) { clearTimeout(this.timers.poll); return; }
+    if (document.hidden) {
+      clearTimeout(this.timers.poll);
+      if (this.isOpen()) this.top()?.onHidden?.();
+      // in the background for a while (playing the game): let go of the live connection —
+      // the free plan allows 200 at once, and it saves battery. Back on screen, it reconnects.
+      clearTimeout(this.timers.idle);
+      this.timers.idle = setTimeout(() => { if (document.hidden && this.api) this.api.stopLive(); }, 120000);
+      return;
+    }
+    clearTimeout(this.timers.idle);
+    if (this.api && !this.api.channel) this.api.startLive();
+    this.outbox.kick(true);
     const s = this.isOpen() ? this.top() : null;
     if (s?.onVisible) s.onVisible();
     else if (s?.poll) s.poll().catch(() => {});
@@ -411,7 +434,8 @@ export class ChatApp {
   }
 
   /** note: shown on the sign-in screen when the login was ended for us (not a deliberate sign-out). */
-  onSignedOut({ note = '' } = {}) {
+  onSignedOut({ note = '', deliberate = false, uid = null } = {}) {
+    if (deliberate && uid) { this.outbox.clear(uid); drafts.clear(uid); recentArt.clear(uid); }
     this.convos = [];
     this.friends = [];
     this.blocked = [];
@@ -457,6 +481,50 @@ export class ChatApp {
     const { copyText } = await import('./chat-dom.js');
     await copyText(text);
     this.toast('Copied');
+  }
+
+  /** Copy shared art for the game (spaces become game-safe spaces) and say where to paste. */
+  async copyArtForWos(m, btn) {
+    const text = m.art_text || m.art?.art || '';
+    if (!text) return;
+    if (btn && typeof this.host.copyArt === 'function') await this.host.copyArt(text, btn);
+    else if (typeof this.host.copyArt === 'function') await this.host.copyArt(text, document.createElement('button'));
+    else { const { copyText } = await import('./chat-dom.js'); await copyText(text); }
+    if (m.art_id) this.rememberArt(m.art_id);
+    this.toast('Copied — paste it in WoS chat');
+  }
+
+  /** Art you sent or copied here shows first under Recent in the art drawer. */
+  rememberArt(id) { if (this.me) recentArt.add(this.me.id, id); }
+
+  /** A sheet that slides up from the bottom of the chat. build(done) → { body, focus };
+   *  resolves what done() was given (null when closed). Esc / Back close it. */
+  openSheet(build, { label = '', cls = '' } = {}) {
+    if (this.dialog) this.dialog.cancel();
+    return new Promise((resolve) => {
+      let finished = false;
+      const back = document.activeElement;
+      const done = (v) => {
+        if (finished) return;
+        finished = true;
+        wrap.remove();
+        this.dialog = null;
+        resolve(v ?? null);
+        try { if (back && document.contains(back)) back.focus({ preventScroll: true }); } catch { /* gone */ }
+      };
+      const spec = build(done);
+      const sheet = h('div', { class: `chat-sheet ${cls}`.trim(), role: 'dialog', 'aria-modal': 'true', 'aria-label': label },
+        h('div', { class: 'chat-sheet-grip', 'aria-hidden': 'true' }), ...(spec.body || []).filter(Boolean));
+      const wrap = h('div', { class: 'chat-sheet-wrap' }, sheet);
+      wrap.addEventListener('click', (e) => { if (e.target === wrap) done(null); });
+      this.panel.append(wrap);
+      this.dialog = { cancel: () => done(null) };
+      requestAnimationFrame(() => {
+        wrap.classList.add('open');
+        const f = spec.focus || sheet.querySelector('button:not(.chat-sheet-close)') || sheet.querySelector('button');
+        if (f && !window.matchMedia?.('(pointer: coarse)').matches) f.focus({ preventScroll: true });
+      });
+    });
   }
 
   /** In-panel confirm: resolves true / false. */
@@ -658,14 +726,19 @@ export function homeScreen(app) {
     const name = app.convoName(c);
     const mine = c.last_sender && c.last_sender === me();
     const preview = c.last_preview ? `${mine ? 'You: ' : ''}${c.last_preview}` : (c.is_group ? `${c.member_count} people` : 'No messages yet');
-    return h('button', { class: `chat-row${c.unread ? ' has-unread' : ''}`, type: 'button', dataset: { id: c.id }, onclick: () => app.go(conversationScreen, { id: c.id }) },
+    const forMe = Number(c.for_me ?? c.unread ?? 0);
+    const quiet = !forMe && c.unread > 0;
+    const count = forMe
+      ? h('span', { class: `chat-unread${c.is_group ? ' is-mention' : ''}`, text: `${c.is_group ? '@' : ''}${forMe > 99 ? '99+' : forMe}`, 'aria-label': c.is_group ? `${forMe} for you` : `${forMe} unread` })
+      : quiet ? h('span', { class: 'chat-unread-dot', 'aria-label': 'New messages' }) : null;
+    return h('button', { class: `chat-row${forMe ? ' has-unread' : ''}${quiet ? ' is-quiet' : ''}`, type: 'button', dataset: { id: c.id }, onclick: () => app.go(conversationScreen, { id: c.id }) },
       avatar(c.is_group ? c.id : c.other_user, name, { group: c.is_group }),
       h('span', { class: 'chat-row-main' },
         h('span', { class: 'chat-row-name', text: name }),
         h('span', { class: 'chat-row-preview', text: preview })),
       h('span', { class: 'chat-row-side' },
         h('span', { class: 'chat-row-time', text: shortTime(c.last_message_at || c.created_at) }),
-        c.unread ? h('span', { class: 'chat-unread', text: c.unread > 99 ? '99+' : String(c.unread), 'aria-label': `${c.unread} unread` }) : null));
+        count));
   }
 
   function draw(what, err) {
