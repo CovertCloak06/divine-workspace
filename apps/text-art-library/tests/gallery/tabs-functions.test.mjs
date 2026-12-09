@@ -8,6 +8,7 @@ import { PASSWORD, LEGACY_TABS, resetBackend } from './harness.mjs';
 
 const { handler: saveTags } = await import('../../netlify/functions/save-tags.js');
 const { handler: getArt } = await import('../../netlify/functions/get-art.js');
+const { handler: submitArt } = await import('../../netlify/functions/submit-art.js');
 
 const call = async (handler, { method = 'POST', body, auth = PASSWORD } = {}) => {
   const res = await handler({
@@ -128,4 +129,37 @@ test('a fresh start survives the whole round trip: erase → add a tab → read 
   const r = await call(getArt, { method: 'GET', auth: null });
   assert.ok(r.json.library.some((p) => p.id === 'extra'));
   __reset();
+});
+
+describe('submit-art: visitors can never choose tabs, and their own edits keep the editor\'s tabs', () => {
+  // a visitor's device secret (assembled at runtime, like the editor password)
+  const OWNER = ['visitor', 'device', 'secret', 'for', 'tests'].join('-');
+  const visitor = (body) => call(submitArt, { body: { ownerToken: OWNER, ...body }, auth: null });
+  const stored = (id) => JSON.parse(__dump('frostline')[`piece/${id}`]);
+  const piece = (extra = {}) => ({ id: 'user-abc123', title: 'My art', tags: ['love'], art: 'hi there', width: 8, height: 1, ...extra });
+
+  beforeEach(() => resetBackend({ tabs: { v: 2, tags: ['love'] } }));
+
+  test('a new submission is in NO tab — even if it sends a "tabs" field or a search word that matches a tab', async () => {
+    const r = await visitor({ action: 'create', piece: piece({ tabs: ['love'] }) });
+    assert.equal(r.status, 200);
+    assert.equal('tabs' in stored('user-abc123'), false);
+    assert.deepEqual(stored('user-abc123').tags, ['love'], 'its own words are kept, as search words only');
+  });
+
+  test('when the owner edits it later, it stays in the tabs the editor put it in (and they cannot change them)', async () => {
+    await visitor({ action: 'create', piece: piece() });
+    // the editor puts it in "love"
+    __seed('frostline', 'piece/user-abc123', { ...stored('user-abc123'), tabs: ['love'] });
+    const r = await visitor({ action: 'update', piece: piece({ title: 'My art v2', art: 'hi there again', tabs: ['something else'] }) });
+    assert.equal(r.status, 200);
+    assert.equal(stored('user-abc123').title, 'My art v2', 'the edit went through');
+    assert.deepEqual(stored('user-abc123').tabs, ['love'], 'still in "love"; their "tabs" field was ignored');
+  });
+
+  test('an owner edit of art that is in no tab leaves it in no tab', async () => {
+    await visitor({ action: 'create', piece: piece() });
+    await visitor({ action: 'update', piece: piece({ title: 'v2', tabs: ['love'] }) });
+    assert.equal('tabs' in stored('user-abc123'), false);
+  });
 });

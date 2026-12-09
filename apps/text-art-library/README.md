@@ -131,17 +131,22 @@ You can ship with either or both backends in the folder — the client picks whi
 - Tap the **snowflake icon** in the header **7 times within 3 seconds** to open the auth modal.
 - Editor mode lasts until the tab is closed or refreshed.
 
-## Tabs and categorising (wos120)
+## Tabs and categorising (wos120, wos121)
 
 - The gallery starts with just the built-in **All** tab (it always shows every published piece).
   The editor builds the rest: **✎ edit** on the tab bar → type a name → **+ Add** → **Save tabs**.
-- A tab shows every published piece whose `tags` include the tab's name (compared lowercase, single-spaced).
-  To put art in a tab: tap **🏷 tabs** on the card (saves instantly), or tap the tab chips in the save sheet.
-  Drafts never show in tabs — the picker says so and has a **Publish it** button.
+- **Art is only ever in the tabs the editor puts it in** (wos121). Each piece has its own list, `tabs`,
+  set only by the editor — tap **🏷 tabs** on a card (saves instantly) or the tab chips in the save sheet.
+  Every piece starts in no tab. The old free-text labels (`tags`) are now only invisible *search words*
+  and never put art in a tab; visitors cannot set tabs (`submit-art` never stores them) and an owner
+  editing their own art keeps the tabs the editor chose.
+- Cards and the picture view show the tabs a piece is in (not the old labels). Search matches the
+  title, the search words and the tabs.
+- Drafts never show in tabs — the picker says so and has a **Publish it** button.
+- Renaming a tab keeps its art in it. Removing a tab takes its art out of it (so making a tab with that
+  name again starts empty). Only the pieces involved are re-saved.
 - The tab list lives at the blob key `config/theme-tags` as `{ "v": 2, "tags": [...] }` (`save-tags` writes it,
-  `get-art` returns it as `themeTags`). A bare array there is the pre-wos120 list and is read as "erased"; it stays
-  in storage untouched until the editor saves a new list. An empty list is valid (= only **All**).
-- Renaming a tab renames that tag on every piece. Removing a tab never touches the art.
+  `get-art` returns it as `themeTags`). A bare array there is the pre-wos120 list and is read as "erased".
 - **Favorites** is its own header button (top-right), not a tab; likes are per device (`frostline:liked-art`).
 
 ## Tests (site)

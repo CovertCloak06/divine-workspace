@@ -34,17 +34,20 @@ const piece = (id, title, tags, art, extra = {}) => ({
   id, title, tags, art: nbsp(art), width: 8, height: art.split('\n').length, wosVerified: false, draft: false, ...extra,
 });
 
-/* A small production-shaped library, as the real `frostline` store holds it. Tags are
- * deliberately messy the way real ones are: other capitalisation, stray spaces. */
+/* A small production-shaped library, as the real `frostline` store holds it. Every piece has old
+ * free-text labels (`tags` — now only search words) and SOME are already in tabs (`tabs`, set by
+ * the editor). Deliberately messy the way real data is: other capitalisation, stray spaces, and
+ * old labels that share a name with a tab ('banner-1' carries the label "love" but is NOT in the
+ * "love" tab — an old label must never put art in a tab). */
 export const SEED = [
-  piece('wolf-1', 'Howling wolf', ['wolf', 'animal', 'night'], '  /\\_/\\\n ( o.o )\n  > ^ <'),
-  piece('cat-1', 'Sleepy cat', ['cat', 'animal'], ' /\\_/\\\n( -.- )\n > ~ <'),
-  piece('cat-2', 'Sign cat', ['  Sign   Cat '], ' /\\_/\\\n( o.o )\n > ^ <'),
-  piece('banner-1', 'Alliance banner', ['banner', 'alliance'], '╔════╗\n║ALLY║\n╚════╝'),
-  piece('love-1', 'Big heart', ['love'], ' /\\ /\\\n \\  /\n  \\/'),
+  piece('wolf-1', 'Howling wolf', ['wolf', 'animal', 'night'], '  /\\_/\\\n ( o.o )\n  > ^ <', { tabs: ['animal'] }),
+  piece('cat-1', 'Sleepy cat', ['cat', 'animal'], ' /\\_/\\\n( -.- )\n > ~ <', { tabs: ['animal'] }),
+  piece('cat-2', 'Sign cat', ['sign', 'cat'], ' /\\_/\\\n( o.o )\n > ^ <', { tabs: ['  Sign   Cat '] }),
+  piece('banner-1', 'Alliance banner', ['banner', 'alliance', 'love'], '╔════╗\n║ALLY║\n╚════╝'),
+  piece('love-1', 'Big heart', ['love'], ' /\\ /\\\n \\  /\n  \\/', { tabs: ['love'] }),
   piece('plain-1', 'No labels yet', [], '~~~~\n~~~~'),
   piece('plain-2', 'Another plain one', [], '....\n....'),
-  piece('draft-1', 'Unfinished dragon', ['dragon', 'sign cat'], '~~~~', { draft: true }),
+  piece('draft-1', 'Unfinished dragon', ['dragon'], '~~~~', { draft: true, tabs: ['sign cat'] }),
 ];
 export const PUBLISHED = SEED.filter((p) => !p.draft);
 

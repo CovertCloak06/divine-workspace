@@ -21,7 +21,7 @@
   <!-- wos106: Noto JP/KR/Tibetan/Symbols-2 removed — they rendered glyphs the
        WoS game font can't, making broken art look fine in-app. -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="style.css?v=wos120">
+  <link rel="stylesheet" href="style.css?v=wos121">
   <script>
     /* wos89 — AUTO-UPDATE self-heal. The PWA service worker can keep serving an
        old build (esp. on iOS / an installed app resumed from memory), so a new
@@ -1648,7 +1648,7 @@
         </button>
       </div>
       <div class="auth-body">
-        <p class="tags-hint">Make a tab for each group you want, then tap the 🏷 on any art to put it in a tab. The number is how many pieces are in it. Renaming a tab renames it on every piece. Removing a tab never deletes art. “All” is built in and always shows everything.</p>
+        <p class="tags-hint">Make a tab for each group you want, then tap the 🏷 on any art to put it in a tab — art is only ever in the tabs you put it in. The number is how many pieces are in it. Renaming a tab keeps its art in it. Removing a tab takes its art out of it (the art itself stays in “All”, which always shows everything).</p>
         <p class="tags-hint tagm-empty" id="tagm-empty" hidden>No tabs yet — only “All” shows. Type a name below and tap + Add.</p>
         <div class="tagm-list" id="tagm-list"></div>
         <div class="tagm-add">
@@ -1782,8 +1782,8 @@
             <p class="cats-draft" id="edit-cats-draft" hidden>📝 Drafts stay out of every tab — set Status to Published below so it shows.</p>
           </div>
           <div class="field">
-            <label for="edit-tags-input">Tags <span class="label-dim">— comma-separated</span></label>
-            <input id="edit-tags-input" type="text" placeholder="love, symbols">
+            <label for="edit-tags-input">Search words <span class="label-dim">— optional, comma-separated (they do not put art in a tab)</span></label>
+            <input id="edit-tags-input" type="text" placeholder="heart, cute">
           </div>
           <div class="field draft-field">
             <!-- wos42: 2-state status toggle. Replaces the old "Save as Draft"
@@ -1835,7 +1835,7 @@
   </script>
   <script src="art.js?v=ds7r2"></script>
   <script src="palette-data.js?v=wos6"></script>
-  <script src="app.js?v=wos120"></script>
+  <script src="app.js?v=wos121"></script>
   <script>
     /* PWA: register the service worker so the app is installable and runs
        offline. Only on production-like origins (https or localhost). */
