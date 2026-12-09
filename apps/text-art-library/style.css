@@ -4737,30 +4737,28 @@ html body .card.flagged .card-footer .flag-corner { color: #ff7d6e !important; }
 /* End wos119 */
 
 /* ============================================================================
- * wos120 — card footer, Favorites button, tab picker
+ * wos120 / wos122 — card footer, Favorites button, search panel, tab picker
  *
- * (1) FOOTER = three cells in one row:  Copy = bottom-LEFT corner,
- *     thumbs-up = middle, flag = bottom-RIGHT corner.
- *     Measured controls (px): Copy 40, thumbs-up 26, "flagged" 35. A 360px
- *     phone has only ~117px of footer, a 320px one ~97px — so the old grid
- *     (three equal-ish columns) let the wider "flagged" caption spill out of its
- *     cell and sit ON Copy. Now every cell is never narrower than its own
- *     control (min-width: max-content), the cells share the row, and if the
- *     three cannot fit (very narrow phone / big system text) the LAST cell
- *     drops to a second row — flag still in the right corner — instead of
- *     overlapping anything. Nothing is positioned absolutely, so the footer is
- *     always inside the card's own content box (inside the ice frame).
- *     The flag reserves the width of "flagged" so flagging a card never moves
- *     its neighbours.
- * (2) FAVORITES is its own header button (top-right), not a tab.
- * (3) PUT-IN-TABS picker + chips (editor only).
+ * (1) FOOTER (wos122, the owner's design): the Copy PILL sits on top, centred;
+ *     below it the thumbs-up sits in the bottom-LEFT corner and the flag in the
+ *     bottom-RIGHT corner. Each control is in its own cell (app.js renderCard):
+ *     the Copy cell takes a whole row, the other two share the next one, each
+ *     cell is never narrower than its control (min-width: max-content) so nothing
+ *     can overlap, and nothing is positioned absolutely — the footer is always
+ *     inside the card's own content box (inside the ice frame). The flag reserves
+ *     the width of "flagged" so flagging a card never moves anything.
+ * (2) FAVORITES (wos122): its own button at the BOTTOM of the search panel, with
+ *     its thumbs-up and its name (beside Submit Art on phones).
+ * (3) SEARCH PANEL on phones (wos122): the search bar takes the full width; the
+ *     tabs are smaller.
+ * (4) PUT-IN-TABS picker + chips (editor only).
  * ========================================================================== */
 html body .card .card-footer {
   display: flex !important;
   flex-flow: row wrap;
   align-items: center;
   justify-content: flex-start;
-  gap: 4px 2px !important;   /* the cells flex apart on their own; the gap only matters at the tightest fit */
+  gap: 6px 2px !important;
   min-height: 30px !important;
   min-width: 0;
   max-width: 100%;
@@ -4774,9 +4772,9 @@ html body .card .card-footer .fcell {
   margin: 0;
   padding: 0;
 }
-html body .card .card-footer .fcell-copy { justify-content: flex-start; }
-html body .card .card-footer .fcell-like { justify-content: center; }
-html body .card .card-footer .fcell-flag { justify-content: flex-end; }
+html body .card .card-footer .fcell-copy { flex: 1 1 100%; justify-content: center; }   /* the pill, on top */
+html body .card .card-footer .fcell-like { justify-content: flex-start; }                /* bottom-left corner */
+html body .card .card-footer .fcell-flag { justify-content: flex-end; }                  /* bottom-right corner */
 html body .card .card-footer .copy-btn {
   margin: 0 !important;
   flex: 0 0 auto;
@@ -4786,117 +4784,128 @@ html body .card .card-footer .copy-btn {
   border-style: solid !important;
 }
 @media (max-width: 480px) {
-  /* phones only: a 360px phone has ~117px of footer; desktop keeps the 4px 12px pill.
-     font-size 11px = the resting size (an older phone rule says 10px, which only the
-     copied state — not matched by `:not(.copied)` — would have picked up). */
-  html body .card .card-footer .copy-btn { padding: 3px 6px !important; font-size: 11px !important; }
+  /* phones: font-size 11px = the resting size (an older phone rule says 10px, which only
+     the copied state — not matched by `:not(.copied)` — would have picked up). */
+  html body .card .card-footer .copy-btn { padding: 3px 14px !important; font-size: 11px !important; }
 }
 @media (min-width: 481px) {
-  /* The compact pill rules elsewhere are all `.copy-btn:not(.copied)`, so while it said "copied" the
-     button fell back to the big base button (about 11px wider and 11px taller) and nudged the
-     thumbs-up. Give BOTH states the resting size. */
-  html body .card .card-footer .copy-btn { padding: 4px 12px !important; font-size: 11px !important; }
+  /* The compact pill rules elsewhere are all `.copy-btn:not(.copied)`, so while it said
+     "copied" the button fell back to the big base button. Give BOTH states the resting size. */
+  html body .card .card-footer .copy-btn { padding: 4px 16px !important; font-size: 11px !important; }
 }
 html body .card .card-footer .card-act { flex: 0 0 auto; white-space: nowrap; }
 html body .card .card-footer .flag-corner { min-width: 4.2em; }
 html body .card .card-footer .act-label,
 html body .card .card-footer .flag-label { white-space: nowrap; }
 
-/* When the three controls cannot share one row, the THUMBS-UP is the one that moves: it
-   takes its own row on top, so Copy and the flag stay together on the bottom row, in
-   the two bottom corners. (Plain wrapping would have sent the flag — the last cell —
-   down alone, leaving Copy up on the first row.)
-   The footer is a size container, so this is decided from the room it really has, in
-   em of its own text size: the controls scale with the text, so a larger system font
-   needs proportionally more room. The wrapping above stays as the last-resort
-   fallback (browsers without container queries, or a screen so narrow that even
-   Copy + flag cannot share a row).
-   Known and accepted: when the thumbs-up moves up it is first to the eye but stays second
-   for the Tab key (Copy, thumbs-up, flag — the order of the usual one-row footer). */
-html body .card .card-footer { container-type: inline-size; font-size: 10px; }
-@container (max-width: 11.2em) {
-  html body .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
+/* ---- Favorites: its own button at the bottom of the search panel ---- */
+.controls-inner {
+  grid-template-areas:
+    "tabs   submit"
+    "search submit"
+    "active active"
+    "favs   favs"
+    "strip  strip";
 }
-@media (min-width: 481px) {
-  @container (max-width: 13.9em) {
-    html body .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
-  }
-}
-/* A phone's text-size setting can enlarge the glyphs WITHOUT changing the em the thresholds
-   above are measured in, so app.js (syncFooterFit) also measures the controls' real widths and
-   puts this class on the grid when they do not fit one row. Same result as the rules above. */
-html body .grid.footer-tight .card .card-footer .fcell-like { order: -1; flex: 1 1 100%; }
-
-/* ---- Favorites: its own button in the header, mirroring the menu button ---- */
-.favs-btn {
-  position: absolute;
-  right: 10px;
-  top: 12px;
-  width: 48px;
-  height: 44px;
+.btn-favorites {
+  grid-area: favs;
+  justify-self: center;
+  align-self: center;
+  min-width: 170px;
+  height: 50px;
+  margin: 2px 0 4px;
   display: inline-flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  padding: 0;
-  background: transparent;
-  border: 0;
+  gap: 7px;
+  border: none;
   cursor: pointer;
-  color: #ffffff;
-  font-family: "Fredoka", "Nunito", sans-serif;
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 1;
-  letter-spacing: 0.02em;
-  text-transform: lowercase;
-  text-shadow: 0 1px 1px rgba(0, 30, 70, 0.85), 0 0 2px rgba(31, 89, 147, 0.9);
   -webkit-tap-highlight-color: transparent;
-  z-index: 5;
-  transition: transform 80ms ease;
+  transition: filter 0.15s ease;
 }
-.favs-btn:active { transform: scale(0.94); }
-.favs-btn:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.95); outline-offset: 1px; border-radius: 10px; }
-.favs-btn .ico {
-  width: 22px;
-  height: 22px;
-  display: block;
+.btn-favorites:hover { filter: brightness(1.15) drop-shadow(0 3px 10px rgba(80, 190, 255, 0.5)); }
+.btn-favorites:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.95); outline-offset: 2px; }
+/* the same ice-panel face as Submit Art (defense-strength, like that button: the tweaks
+   engine restyles buttons with injected !important rules) */
+.controls .controls-inner > .btn-favorites {
+  border-radius: 12px !important;
+  box-shadow: none !important;
+  background: url('assets/btn-ice.webp?v=wos101') center / 100% 100% no-repeat !important;
+  border: none !important;
+  color: #eaf6ff !important;
+  font-size: 13.5px !important;
+  font-family: inherit !important;
+  font-weight: 800 !important;
+  letter-spacing: normal !important;
+  padding: 0 18px !important;
+  text-shadow: 0 0 8px rgba(90, 200, 255, 0.85), 0 1px 2px rgba(0, 20, 40, 0.9) !important;
+  transform: none !important;
+  white-space: nowrap !important;
+  filter: drop-shadow(0 3px 8px rgba(0, 18, 40, 0.45));
+}
+.btn-favorites .ico {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
   fill: currentColor;
-  filter: drop-shadow(0 0 1px #1f5993) drop-shadow(0 1px 1px rgba(0, 30, 70, 0.55));
+  filter: drop-shadow(0 0 4px rgba(90, 200, 255, 0.8));
 }
-.favs-btn .f { display: none; }
-.favs-btn.active .o { display: none; }
-.favs-btn.active .f { display: inline; }
-.favs-btn.active .ico { filter: drop-shadow(0 0 5px rgba(150, 230, 255, 0.95)) drop-shadow(0 0 1px #1f5993); }
-.favs-btn.active .favs-cap { color: #d6f4ff; }
-.favs-count {
-  position: absolute;
-  top: 0;
-  right: 0;
-  min-width: 17px;
-  height: 17px;
-  padding: 0 4px;
+.btn-favorites .f { display: none; }
+.btn-favorites.active .o { display: none; }
+.btn-favorites.active .f { display: inline; }
+.controls .controls-inner > .btn-favorites.active {
+  filter: brightness(1.2) drop-shadow(0 0 10px rgba(120, 220, 255, 0.75));
+}
+.btn-favorites .favs-count {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
   box-sizing: border-box;
   border-radius: 999px;
   background: #ffffff;
   color: #1f5993;
   border: 1.5px solid #1f5993;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 800;
-  line-height: 14px;
+  line-height: 17px;
   text-align: center;
   text-shadow: none;
 }
-@media (max-width: 340px) {
-  /* the narrowest phones: icon + badge only, so the brand lockup keeps clear air */
-  .favs-btn { width: 40px; }
-  .favs-btn .favs-cap { display: none; }
+@media (max-width: 640px) {
+  /* Phones: the search bar takes the FULL width of the panel; Favorites and Submit Art
+     share the bottom row. Same defense-strength + !important as the Submit Art rules. */
+  .controls .controls-inner {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) !important;
+    grid-template-areas:
+      "tabs   tabs"
+      "search search"
+      "active active"
+      "favs   submit"
+      "strip  strip" !important;
+  }
+  .controls .controls-inner > .btn-submit-art,
+  .controls .controls-inner > .btn-add,
+  .controls .controls-inner > .btn-favorites {
+    justify-self: stretch;
+    min-width: 0;
+    width: 100%;
+    height: 46px;
+    font-size: 12.5px !important;
+    padding: 0 8px !important;
+  }
+  .btn-favorites { gap: 6px; }
+  .btn-favorites .ico { width: 16px; height: 16px; }
+  .btn-favorites .favs-count { min-width: 18px; height: 18px; font-size: 10px; line-height: 15px; padding: 0 5px; }
+  /* smaller theme tabs on phones */
+  .controls .theme-tab {
+    font-size: 10.5px;
+    padding: 3px 8px 5px;
+    border-radius: 9px 9px 0 0;
+  }
+  .controls .theme-tab.active { padding-bottom: 7px; }
+  .controls .theme-tabs { gap: 3px; }
 }
-@media (min-width: 481px) {
-  .favs-btn { right: 18px; top: 14px; width: 54px; height: 48px; font-size: 10px; }
-  .favs-btn .ico { width: 24px; height: 24px; }
-}
-@media (prefers-reduced-motion: reduce) { .favs-btn { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .btn-favorites { transition: none; } }
 
 /* ---- Tab picker + chips ---- */
 .cat-chips {

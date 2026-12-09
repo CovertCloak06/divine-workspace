@@ -147,7 +147,8 @@ You can ship with either or both backends in the folder — the client picks whi
   name again starts empty). Only the pieces involved are re-saved.
 - The tab list lives at the blob key `config/theme-tags` as `{ "v": 2, "tags": [...] }` (`save-tags` writes it,
   `get-art` returns it as `themeTags`). A bare array there is the pre-wos120 list and is read as "erased".
-- **Favorites** is its own header button (top-right), not a tab; likes are per device (`frostline:liked-art`).
+- **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
+- Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
 ## Tests (site)
 

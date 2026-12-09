@@ -21,7 +21,7 @@
   <!-- wos106: Noto JP/KR/Tibetan/Symbols-2 removed — they rendered glyphs the
        WoS game font can't, making broken art look fine in-app. -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="style.css?v=wos121">
+  <link rel="stylesheet" href="style.css?v=wos122">
   <script>
     /* wos89 — AUTO-UPDATE self-heal. The PWA service worker can keep serving an
        old build (esp. on iOS / an installed app resumed from memory), so a new
@@ -1403,17 +1403,6 @@
         <span></span>
       </span>
     </button>
-    <!-- wos120: Favorites is its OWN button (top-right, mirroring the menu
-         button) — it opens the favorites section; it is not a tab. The count
-         badge appears once something is saved. app.js: syncFavoritesButton(). -->
-    <button class="favs-btn" id="btn-favorites" type="button" aria-label="Open your favorites" aria-pressed="false">
-      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-        <path class="o" d="M9 21h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2zM9 9l4.34-4.34L12 10h9v2l-3 7H9V9zM1 9h4v12H1z"/>
-        <path class="f" d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/>
-      </svg>
-      <span class="favs-cap">favorites</span>
-      <span class="favs-count" hidden>0</span>
-    </button>
     <div class="header-inner">
       <div class="title-row">
         <button class="snowflake-btn" id="snowflake" aria-label="Frostline emblem">
@@ -1513,6 +1502,17 @@
            same ice-panel style; body.editor swaps which of the two shows.
            wos110: same LABEL too — "Submit Art" everywhere. -->
       <button class="btn-add" id="btn-add" data-st="addButtonLabel">Submit Art</button>
+      <!-- wos122: Favorites lives at the BOTTOM of this search panel (beside Submit Art),
+           with its thumbs-up and its name — not in the header, not a tab.
+           app.js: syncFavoritesButton() (count badge, active state). -->
+      <button class="btn-favorites" id="btn-favorites" type="button" aria-label="Open your favorites" aria-pressed="false">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path class="o" d="M9 21h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2zM9 9l4.34-4.34L12 10h9v2l-3 7H9V9zM1 9h4v12H1z"/>
+          <path class="f" d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/>
+        </svg>
+        <span class="favs-cap">Favorites</span>
+        <span class="favs-count" hidden>0</span>
+      </button>
       <div class="active-theme-row" id="active-theme-row" hidden>
         <button class="active-theme-chip" id="active-theme-chip" type="button" aria-label="Clear theme filter">
           <span class="active-theme-label" id="active-theme-label">all</span>
@@ -1835,7 +1835,7 @@
   </script>
   <script src="art.js?v=ds7r2"></script>
   <script src="palette-data.js?v=wos6"></script>
-  <script src="app.js?v=wos121"></script>
+  <script src="app.js?v=wos122"></script>
   <script>
     /* PWA: register the service worker so the app is installable and runs
        offline. Only on production-like origins (https or localhost). */
