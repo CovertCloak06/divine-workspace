@@ -154,7 +154,7 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123)
+## Chat (wos123 → wos124)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
@@ -196,8 +196,11 @@ the menu (☰), for everyone; the ☰ button shows a red count for unread messag
 - **Database updates:** `supabase/migrations/20261209000000_chat.sql` (the chat),
   `20261209010000_chat_hardening.sql` (the review fixes: limits that can't be dodged, report copies,
   strong random invite codes, admin flag hidden, one-time admin bootstrap, a capped live-update feed)
-  and `20261209020000_chat_foundations.sql` (Wave 0, below). Apply them in order (Supabase
-  dashboard → SQL, or the CLI).
+  `20261209020000_chat_foundations.sql` (Wave 0, below) and `20261209030000_chat_wave1.sql` (Wave 1
+  and the Wave 0 review fixes, below). Apply them in order (Supabase dashboard → SQL, or the CLI),
+  **always before** deploying the browser code that needs them (the old browser code keeps working on
+  the new database; the new code does not work on the old one). Then redeploy `chat-account` if its
+  files changed.
 - **Wave 0 foundations** (`20261209020000_chat_foundations.sql`):
   - Every message has a *change number* (`seq`) that is renewed whenever it changes. Phones catch
     up with "everything after change N" (`get_message_changes`) instead of re-downloading pages.
@@ -212,6 +215,26 @@ the menu (☰), for everyone; the ☰ button shows a red count for unread messag
     calls the public `keepalive()` function (it only stamps the time, at most once an hour). It runs
     on the live site only.
   - Admin → **Room**: storage and live-update use against the free plan's limits, in plain words.
+- **Wave 1** (wos124, `20261209030000_chat_wave1.sql`; design notes in `docs/`):
+  - Tap (or long-press) a message: six reactions, Reply, Copy for WoS, Copy text, Pin, See who reacted,
+    Delete / Report. Swipe a message right to reply. Replies quote what they answer (tap to jump there).
+  - `@username` mentions (suggested while typing in groups). Pins: either person in a one-to-one chat,
+    the owner/leaders in groups, 20 per chat; pinned art is the group's "art kit".
+  - 🎨 in the message box: send gallery art (Favorites, Recent, All, the gallery's tabs, search). Art is
+    drawn like the WoS chat bubble; Copy for WoS uses game-safe spaces.
+  - Outbox: a message shows at once and waits through bad signal; each has its own id (`client_id`),
+    so a re-send never arrives twice. Drafts per chat. Both survive closing the app and are wiped from
+    the phone on a deliberate sign-out (`chat/chat-store.js`).
+  - Opens at your first unread message ("New messages" line); "3 new ↓" pill when scrolled up.
+  - Calm badge: the ☰ count is only what is meant for you — one-to-one messages, @mentions of you,
+    replies to you (and friend requests). Group chatter alone is a quiet dot on Chat inside the menu.
+  - Review fixes: change numbers are handed out under a per-chat lock held until commit (so they
+    become visible in order); removing an account no longer renumbers its old messages; group codes
+    stop working when their maker no longer leads the group or is no longer an admin; deleting a group
+    cancels its codes; demoting an admin cancels their unused codes; the live connection is let go
+    after 2 minutes in the background (the free plan allows 200 at once).
+- **Accounts later:** chat keeps its own sign-in for now so nobody needs an account for the art. The
+  plan is one Frostline sign-in for every feature later, with the art staying open without one.
 - **Live updates:** messages arrive instantly over a WebSocket where the network allows it; if that
   can't connect, the chat checks every 4 seconds in an open conversation (every 12 s on the lists,
   every 60 s in the background) — still works, just a little slower.
