@@ -113,8 +113,8 @@ create function public.chat_clean_name(p_name text, p_strict boolean)
 returns text language plpgsql immutable set search_path = '' as $$
 declare v text := coalesce(p_name, '');
 begin
-  v := regexp_replace(v, '[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]', '', 'g');
-  v := regexp_replace(v, '[\u2611\u2705\u2713\u2714\u2716]', '', 'g');
+  v := regexp_replace(v, '[\x00AD\x061C\x180E\x200B-\x200F\x202A-\x202E\x2060-\x2064\x2066-\x206F\xFEFF]', '', 'g');
+  v := regexp_replace(v, '[\x2611\x2705\x2713\x2714\x2716]', '', 'g');
   v := btrim(regexp_replace(v, '\s+', ' ', 'g'));
   if p_strict then
     v := btrim(regexp_replace(v, '^\[[^\]]{1,8}\]\s*', ''));
