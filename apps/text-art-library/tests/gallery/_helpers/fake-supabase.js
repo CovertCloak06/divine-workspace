@@ -1,0 +1,910 @@
+/* A stand-in for Supabase inside the test browser (added with addInitScript, so it is
+ * in place before the chat code asks for the library). It mirrors the parts of the
+ * real project the chat uses — sign-in, the database functions in
+ * supabase/migrations/*_chat.sql (same rules, simplified), live updates, and the
+ * chat-account Edge Function — with everything kept in memory. Test-only.
+ *
+ * Seed it by setting window.__FAKE_CHAT_SEED__ in an EARLIER init script:
+ *   { users: [{ id, username, password, display_name, is_admin, pending }], invites: ['CODE...'],
+ *     friends: [['alice', 'bob']], live: true,
+ *     hang: ['my_profile'],      // rpc names whose replies never come (from the very start)
+ *     oldConvoShape: true }      // my_conversations as the live database had it before the
+ *                                //   alliance update (no is_alliance / alliance_tag / … fields)
+ * Then drive "the other people" from the test with window.__fakeChat.as('bob').rpc(...). */
+(() => {
+  const seed = window.__FAKE_CHAT_SEED__ || {};
+  const DOMAIN = '@frostline.invalid';
+  // strictly increasing timestamps (the real database's are microseconds apart; two
+  // fake writes in the same millisecond must still be ordered)
+  let lastT = 0;
+  const iso = () => { let t = Date.now(); if (t <= lastT) t = lastT + 1; lastT = t; return new Date(t).toISOString(); };
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+  const fail = (message, code = 'P0001') => Object.assign(new Error(message), { code, details: null, hint: null });
+
+  const db = {
+    users: new Map(), profiles: new Map(), invites: new Map(),
+    friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
+    nextId: 1, nextSeq: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
+    revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply (answered as of when it was asked)
+    hang: new Set(seed.hang || []),                        // rpc names whose replies never come
+    loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
+    reactions: [],                                         // { message_id, user_id, emoji, created_at }
+    log: [],                                               // the group log: { id, conversation_id, actor, action, target, detail, created_at }
+  };
+  window.__fakeChat = db;
+
+  /* ---------- helpers mirroring the SQL helpers ---------- */
+  const profileByName = (u) => [...db.profiles.values()].find((p) => p.username === u) || null;
+  const pair = (a, b) => (a < b ? [a, b] : [b, a]);
+  const friendship = (a, b) => { const [x, y] = pair(a, b); return db.friendships.find((f) => f.a === x && f.b === y) || null; };
+  const areFriends = (a, b) => friendship(a, b)?.status === 'accepted';
+  const blockedBetween = (a, b) => db.blocks.some((k) => (k.blocker === a && k.blocked === b) || (k.blocker === b && k.blocked === a));
+  const iBlockedThem = (me, u) => db.blocks.some((k) => k.blocker === me && k.blocked === u);
+  /** Deleting a message refreshes the replies that quote it (new change numbers). */
+  const touchReplies = (id) => { for (const r of db.messages) if (r.reply_to === id && !r.deleted_at) touch(r, false); };
+  const isMember = (cid, uid) => db.members.some((m) => m.conversation_id === cid && m.user_id === uid);
+  const membersOf = (cid) => db.members.filter((m) => m.conversation_id === cid);
+  const isAdmin = (uid) => !!db.profiles.get(uid)?.is_admin;
+  const canSee = (me, id) => id === me || isAdmin(me) || !!friendship(me, id)
+    || db.members.some((a) => a.user_id === me && isMember(a.conversation_id, id));
+  const requireAccount = (uid) => { if (!uid || !db.profiles.has(uid)) throw fail('Sign in first', '28000'); return uid; };
+  const requireMember = (uid) => {
+    requireAccount(uid);
+    if (db.profiles.get(uid).pending) throw fail('Waiting for an R5/R4 to let you in', '42501');
+    return uid;
+  };
+  const requireAdmin = (uid) => { requireMember(uid); if (!isAdmin(uid)) throw fail('Admins only', '42501'); return uid; };
+  const rankIn = (cid, uid) => { const r = db.members.find((m) => m.conversation_id === cid && m.user_id === uid)?.role; return r === 'owner' ? 5 : r === 'leader' ? 4 : r ? 1 : 0; };
+  const requireRank = (cid, uid, min) => {
+    requireMember(uid);
+    if (!db.convos.get(cid)?.is_group || rankIn(cid, uid) < min) {
+      throw fail(min >= 5 ? 'Only the group\'s owner can do that' : 'Only the group\'s owner or leaders can do that', '42501');
+    }
+    return uid;
+  };
+  db.joinRequests = [];
+  const joinReq = (cid, uid, create = false) => {
+    let r = db.joinRequests.find((x) => x.conversation_id === cid && x.user_id === uid);
+    if (!r && create) { r = { conversation_id: cid, user_id: uid, code: null, status: 'pending', created_at: iso(), decided_at: null, decided_by: null, removed_at: null, removed_by: null }; db.joinRequests.push(r); }
+    return r || null;
+  };
+  const notifyLeaders = (cid) => { for (const m of membersOf(cid)) if (m.role === 'owner' || m.role === 'leader') notify(m.user_id, 'conversations'); };
+  const newCode = () => { const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let c; do { c = Array.from({ length: 8 }, () => abc[Math.floor(Math.random() * abc.length)]).join(''); } while (db.invites.has(c)); return c; };
+  /** The one validity check for codes (chat_check_code): the row, or a plain refusal. */
+  const checkCode = (raw) => {
+    const v = db.invites.get(String(raw || '').toUpperCase().replace(/[\s-]/g, ''));
+    const bad = () => fail('That invite code is not valid', '42501');
+    if (!v || v.use_count >= v.max_uses || v.revoked_at || (v.expires_at && Date.parse(v.expires_at) < Date.now())) throw bad();
+    if (v.kind === 'join') {
+      const g = db.convos.get(v.group_id);
+      if (!g?.is_alliance) throw bad();
+      if (!v.requires_approval && rankIn(v.group_id, v.created_by) < 5) throw bad();
+      if (v.requires_approval && db.joinRequests.filter((r) => r.code === v.code && r.status === 'pending').length >= 20) throw fail('The R5/R4 have many people waiting already — try again later', '54000');
+    }
+    return v;
+  };
+  const admit = (g, uid, actor) => {
+    if (isMember(g, uid)) return;
+    if (membersOf(g).length >= 200) throw fail('The alliance is full (200 people)', '54000');
+    db.profiles.get(uid).pending = false;
+    db.members.push({ conversation_id: g, user_id: uid, role: 'member', joined_at: iso(), last_read_at: iso() });
+    Object.assign(joinReq(g, uid, true), { status: 'approved', decided_at: iso(), decided_by: actor });
+    db.convos.get(g).people_changed_at = iso();
+    notify(uid, 'conversations');
+  };
+  const startAlliance = (v, uid) => {
+    db.profiles.get(uid).pending = false;
+    const c = { id: uuid(), is_group: true, is_alliance: true, name: v.alliance_name, alliance_tag: v.alliance_tag || null, alliance_state: v.alliance_state || null, dm_key: null, created_by: uid, created_at: iso(), last_message_at: null };
+    db.convos.set(c.id, c);
+    db.members.push({ conversation_id: c.id, user_id: uid, role: 'owner', joined_at: iso(), last_read_at: iso() });
+    logAction(c.id, uid, 'start', uid, v.alliance_name);
+    notify(uid, 'conversations');
+    return c.id;
+  };
+  db.makeAlliance = (ownerName, { name = 'Wolves', tag = 'iCe', state = 1234 } = {}) => startAlliance({ alliance_name: name, alliance_tag: tag, alliance_state: state }, profileByName(ownerName).id);
+  const logAction = (cid, actor, action, target, detail = null) => {
+    db.log.push({ id: db.log.length + 1, conversation_id: cid, actor, action, target, detail: detail === null ? null : String(detail).slice(0, 2000), created_at: iso() });
+  };
+  const dmPartner = (key, me) => { const [x, y] = key.split(':'); return x === me ? y : x; };
+
+  function emit(table, type, row) { for (const ch of db.channels) ch._deliver(table, type, row); }
+  /** A message was added or changed: give it a fresh change number and signal its chat
+   *  (only the small signal goes out live, never the message itself). */
+  function touch(m, listChanged = true) {
+    m.seq = db.nextSeq++;
+    db.msgSeq = db.msgSeq || {};
+    if (listChanged) db.msgSeq[m.conversation_id] = m.seq;
+    emit('chat_signals', 'UPDATE', { conversation_id: m.conversation_id, seq: m.seq, msg_seq: db.msgSeq[m.conversation_id] || 0, changed_at: iso() });
+  }
+  const withNames = (m) => { const p = db.profiles.get(m.sender_id); return { ...m, sender_username: p ? p.username : null, sender_display_name: p ? p.display_name : null }; };
+  const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🙏'];
+  /** A message the way get_messages shows it (chat_decorate in the database). */
+  function decorate(m, me) {
+    const base = withNames(m);
+    const r = m.reply_to ? db.messages.find((x) => x.id === m.reply_to) : null;
+    const rp = r ? db.profiles.get(r.sender_id) : null;
+    const groups = new Map();
+    const iBlocked = (u) => db.blocks.some((k) => k.blocker === me && k.blocked === u);
+    for (const q of db.reactions.filter((x) => x.message_id === m.id && !iBlocked(x.user_id)).sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+      if (!groups.has(q.emoji)) groups.set(q.emoji, { e: q.emoji, n: 0, me: false });
+      const g = groups.get(q.emoji);
+      g.n += 1;
+      if (q.user_id === me) g.me = true;
+    }
+    return {
+      ...base,
+      reply_to: m.reply_to || null,
+      reply_sender_id: r ? r.sender_id : null,
+      reply_sender_name: rp ? (rp.display_name || rp.username) : null,
+      reply_preview: !r || r.deleted_at ? null : r.body !== null ? r.body.slice(0, 140) : `🎨 ${r.art_title || 'Art'}`,
+      reply_deleted: !!m.reply_to && (!r || !!r.deleted_at),
+      mentions: m.mentions || null,
+      pinned_at: m.pinned_at || null,
+      pinned_by: m.pinned_by || null,
+      reactions: [...groups.values()],
+      client_id: m.sender_id === me ? (m.client_id || null) : null,
+    };
+  }
+  const canWrite = (cid, me) => {
+    const c = db.convos.get(cid);
+    if (!c || !isMember(cid, me)) throw fail('You are not in this chat', '42501');
+    if (!c.is_group) {
+      const other = dmPartner(c.dm_key, me);
+      if (!db.profiles.has(other) || blockedBetween(me, other) || !areFriends(me, other)) throw fail('You can\'t message this member', '42501');
+    }
+    return c;
+  };
+  function notify(uid, kind) {
+    const ev = { id: db.events.length + 1, user_id: uid, kind, created_at: iso() };
+    db.events.push(ev);
+    emit('events', 'INSERT', ev);
+  }
+
+  function removeMembership(cid, uid) {
+    const before = db.members.length;
+    const row = db.members.find((m) => m.conversation_id === cid && m.user_id === uid);
+    db.members = db.members.filter((m) => !(m.conversation_id === cid && m.user_id === uid));
+    if (db.members.length === before) return false;
+    const left = membersOf(cid);
+    if (!left.length) {
+      db.convos.delete(cid);
+      db.messages = db.messages.filter((m) => m.conversation_id !== cid);
+    } else if (row.role === 'owner' && !left.some((m) => m.role === 'owner')) {
+      left.sort((a, b) => a.joined_at.localeCompare(b.joined_at) || a.user_id.localeCompare(b.user_id))[0].role = 'owner';
+    }
+    return true;
+  }
+
+  function addUser({ id = uuid(), username, password = 'password123', display_name = null, is_admin = null, pending = false }) {
+    const first = db.profiles.size === 0;
+    db.users.set(id, { id, email: username + DOMAIN, password });
+    db.profiles.set(id, { id, username, display_name, is_admin: is_admin === null ? first : !!is_admin, pending: !!pending, created_at: iso() });
+    return id;
+  }
+
+  /* ---------- the database functions ---------- */
+  const RPC = {
+    my_profile(me) {
+      const p = db.profiles.get(me);
+      return p ? [{ id: p.id, username: p.username, display_name: p.display_name, is_admin: p.is_admin, pending: !!p.pending }] : [];
+    },
+    set_display_name(me, { p_name }) {
+      requireAccount(me);
+      const v = String(p_name ?? '').trim().slice(0, 40) || null;
+      if (v && !isAdmin(me) && /(admin|frostline|moderator|official|support)/i.test(v)) throw fail('That name isn\'t allowed — pick another', '22023');
+      db.profiles.get(me).display_name = v;
+    },
+    my_friends(me) {
+      return db.friendships.filter((f) => f.a === me || f.b === me).map((f) => {
+        const o = db.profiles.get(f.a === me ? f.b : f.a);
+        return { user_id: o.id, username: o.username, display_name: o.display_name, status: f.status, incoming: f.requested_by !== me, since: f.responded_at || f.created_at };
+      });
+    },
+    my_blocked(me) {
+      return db.blocks.filter((b) => b.blocker === me).map((b) => { const p = db.profiles.get(b.blocked); return { user_id: p.id, username: p.username, display_name: p.display_name }; });
+    },
+    send_friend_request(me, { p_username }) {
+      requireMember(me);
+      db.friendRequests = (db.friendRequests || 0) + 1;
+      if (db.friendRequests > 30) throw fail('Too many tries — please wait a while and try again', '54000');
+      const them = profileByName(String(p_username ?? '').trim().toLowerCase());
+      if (!them) return 'not_found';
+      if (them.id === me) return 'self';
+      if (blockedBetween(me, them.id)) return 'blocked';
+      const f = friendship(me, them.id);
+      if (f) {
+        if (f.status === 'accepted') return 'already_friends';
+        if (f.requested_by === them.id) { f.status = 'accepted'; f.responded_at = iso(); notify(them.id, 'friends'); return 'accepted'; }
+        return 'already_requested';
+      }
+      const [a, b] = pair(me, them.id);
+      db.friendships.push({ a, b, requested_by: me, status: 'pending', created_at: iso(), responded_at: null });
+      notify(them.id, 'friends');
+      return 'requested';
+    },
+    respond_friend_request(me, { p_user, p_accept }) {
+      requireMember(me);
+      const f = friendship(me, p_user);
+      if (!f || f.status !== 'pending' || f.requested_by !== p_user) { if (p_accept) throw fail('No request to accept', 'P0002'); return; }
+      if (p_accept) { f.status = 'accepted'; f.responded_at = iso(); } else db.friendships.splice(db.friendships.indexOf(f), 1);
+      notify(p_user, 'friends');
+    },
+    remove_friend(me, { p_user }) {
+      requireMember(me);
+      const f = friendship(me, p_user);
+      if (f) { db.friendships.splice(db.friendships.indexOf(f), 1); notify(p_user, 'friends'); }
+    },
+    block_user(me, { p_user }) {
+      requireMember(me);
+      if (p_user === me) throw fail('That is you', '22023');
+      if (!db.profiles.has(p_user)) throw fail('No such member', 'P0002');
+      if (!db.blocks.some((b) => b.blocker === me && b.blocked === p_user)) db.blocks.push({ blocker: me, blocked: p_user });
+      const f = friendship(me, p_user);
+      if (f) { db.friendships.splice(db.friendships.indexOf(f), 1); notify(p_user, 'friends'); }
+    },
+    unblock_user(me, { p_user }) { requireMember(me); db.blocks = db.blocks.filter((b) => !(b.blocker === me && b.blocked === p_user)); },
+    start_dm(me, { p_user }) {
+      requireMember(me);
+      if (!p_user || p_user === me) throw fail('Pick a friend', '22023');
+      if (!areFriends(me, p_user)) throw fail('You can only message friends', '42501');
+      if (blockedBetween(me, p_user)) throw fail('You can\'t message this member', '42501');
+      const key = pair(me, p_user).join(':');
+      let c = [...db.convos.values()].find((x) => x.dm_key === key);
+      if (!c) {
+        c = { id: uuid(), is_group: false, name: null, dm_key: key, created_by: me, created_at: iso(), last_message_at: null };
+        db.convos.set(c.id, c);
+        db.members.push({ conversation_id: c.id, user_id: p_user, role: 'member', joined_at: iso(), last_read_at: iso() });
+        notify(p_user, 'conversations');
+      }
+      if (!isMember(c.id, me)) db.members.push({ conversation_id: c.id, user_id: me, role: 'member', joined_at: iso(), last_read_at: iso() });
+      return c.id;
+    },
+    create_group(me, { p_name, p_members }) {
+      requireMember(me);
+      const name = String(p_name ?? '').trim();
+      if (!name || name.length > 40) throw fail('Give the group a name (up to 40 characters)', '22023');
+      const people = [...new Set((p_members || []).filter((x) => x && x !== me))];
+      if (!people.length) throw fail('Add at least one friend', '22023');
+      if (people.length + 1 > 200) throw fail('A group can have up to 200 people', '22023');
+      for (const u of people) if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
+      const c = { id: uuid(), is_group: true, name, dm_key: null, created_by: me, created_at: iso(), last_message_at: null };
+      db.convos.set(c.id, c);
+      db.members.push({ conversation_id: c.id, user_id: me, role: 'owner', joined_at: iso(), last_read_at: iso() });
+      for (const u of people) { db.members.push({ conversation_id: c.id, user_id: u, role: 'member', joined_at: iso(), last_read_at: iso() }); notify(u, 'conversations'); }
+      return c.id;
+    },
+    add_group_members(me, { p_conversation, p_members }) {
+      requireRank(p_conversation, me, 4);
+      for (const u of p_members || []) {
+        if (!u || u === me || isMember(p_conversation, u)) continue;
+        if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
+        db.members.push({ conversation_id: p_conversation, user_id: u, role: 'member', joined_at: iso(), last_read_at: iso() });
+        logAction(p_conversation, me, 'add', u);
+        notify(u, 'conversations');
+      }
+    },
+    remove_group_member(me, { p_conversation, p_user }) {
+      requireRank(p_conversation, me, 4);
+      if (p_user === me) throw fail('Use Leave instead', '22023');
+      const row = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === p_user);
+      if (!row) return;
+      if (row.role !== 'member') throw fail('Take away their leader rank first', '42501');
+      if (removeMembership(p_conversation, p_user)) {
+        if (db.convos.get(p_conversation)?.is_alliance) {
+          const r = joinReq(p_conversation, p_user, true);
+          Object.assign(r, { status: 'removed', removed_at: iso(), removed_by: me });
+        }
+        logAction(p_conversation, me, 'remove', p_user);
+        notify(p_user, 'conversations');
+      }
+    },
+    set_group_role(me, { p_conversation, p_user, p_role }) {
+      requireMember(me);
+      if (!['owner', 'leader', 'member'].includes(p_role)) throw fail('Pick owner, leader or member', '22023');
+      if (p_user === me) throw fail('You can\'t change your own rank', '22023');
+      if (rankIn(p_conversation, me) !== 5 || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      const row = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === p_user);
+      if (!row) throw fail('They are not in this group', 'P0002');
+      if (row.role === p_role) return;
+      if (p_role === 'owner') {
+        db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me).role = 'leader';
+        row.role = 'owner';
+        logAction(p_conversation, me, 'handover', p_user);
+      } else {
+        row.role = p_role;
+        logAction(p_conversation, me, p_role === 'leader' ? 'promote' : 'demote', p_user);
+      }
+      notify(p_user, 'conversations');
+    },
+    request_join(me, { p_code }) {
+      requireAccount(me);
+      const v = checkCode(p_code);
+      if (v.kind === 'invite') throw fail('That code is for making a new account — you already have one', '22023');
+      if (v.kind === 'alliance') {
+        v.use_count += 1;
+        return [{ status: 'owner', conversation_id: startAlliance(v, me) }];
+      }
+      const g = v.group_id;
+      if (isMember(g, me)) return [{ status: 'member', conversation_id: g }];
+      const r0 = joinReq(g, me);
+      if (r0?.status === 'pending' && v.requires_approval) return [{ status: 'waiting', conversation_id: g }];
+      if (r0?.status === 'declined' && Date.parse(r0.decided_at) > Date.now() - 14 * 86400000) throw fail('An R5/R4 of this alliance said no — ask them in the game', '42501');
+      if (r0?.removed_at && !v.requires_approval) throw fail('Ask an R5/R4 to let you back in', '42501');
+      if (db.profiles.get(me).pending && db.joinRequests.some((r) => r.user_id === me && r.status === 'pending' && r.conversation_id !== g)) throw fail('You are already waiting for another alliance — cancel that first', '22023');
+      v.uses = v.uses || new Set();
+      if (!v.uses.has(me)) { v.uses.add(me); v.use_count += 1; }
+      if (v.requires_approval) {
+        Object.assign(joinReq(g, me, true), { status: 'pending', code: v.code, created_at: iso(), decided_at: null, decided_by: null });
+        notifyLeaders(g);
+        return [{ status: 'waiting', conversation_id: g }];
+      }
+      admit(g, me, null);
+      return [{ status: 'member', conversation_id: g }];
+    },
+    cancel_join_request(me, { p_conversation }) {
+      requireAccount(me);
+      db.joinRequests = db.joinRequests.filter((r) => !(r.conversation_id === p_conversation && r.user_id === me && r.status === 'pending'));
+    },
+    my_join_requests(me) {
+      requireAccount(me);
+      return db.joinRequests.filter((r) => r.user_id === me && (r.status === 'pending' || (r.status === 'declined' && Date.parse(r.decided_at) > Date.now() - 14 * 86400000)))
+        .map((r) => { const c = db.convos.get(r.conversation_id); return { conversation_id: r.conversation_id, name: c?.name, tag: c?.alliance_tag || null, state: c?.alliance_state || null, status: r.status, created_at: r.created_at, decided_at: r.decided_at }; });
+    },
+    group_join_requests(me, { p_conversation }) {
+      requireRank(p_conversation, me, 4);
+      const nm = (id) => { const p = db.profiles.get(id); return p ? (p.display_name || p.username) : null; };
+      return db.joinRequests.filter((r) => r.conversation_id === p_conversation && (r.status === 'pending' || (r.status === 'declined' && Date.parse(r.decided_at) > Date.now() - 14 * 86400000)))
+        .sort((a, b) => (b.status === 'pending') - (a.status === 'pending') || a.created_at.localeCompare(b.created_at))
+        .map((r) => {
+          const p = db.profiles.get(r.user_id);
+          const name = String(p.display_name || p.username).toLowerCase();
+          return { user_id: r.user_id, username: p.username, display_name: p.display_name, status: r.status, created_at: r.created_at, decided_at: r.decided_at,
+            decided_by_name: nm(r.decided_by), removed_at: r.removed_at || null, removed_by_name: nm(r.removed_by),
+            same_name: membersOf(p_conversation).some((m) => m.user_id !== r.user_id && String(db.profiles.get(m.user_id)?.display_name || db.profiles.get(m.user_id)?.username).toLowerCase() === name) };
+        });
+    },
+    decide_join_requests(me, { p_conversation, p_users = null, p_accept }) {
+      requireRank(p_conversation, me, 4);
+      let n = 0;
+      for (const r of db.joinRequests.filter((x) => x.conversation_id === p_conversation && (!p_users || p_users.includes(x.user_id)) && (x.status === 'pending' || (p_accept && x.status === 'declined')))) {
+        if (p_accept) { admit(p_conversation, r.user_id, me); logAction(p_conversation, me, 'approve', r.user_id); }
+        else { Object.assign(r, { status: 'declined', decided_at: iso(), decided_by: me }); logAction(p_conversation, me, 'decline', r.user_id); notify(r.user_id, 'conversations'); }
+        n += 1;
+      }
+      return n;
+    },
+    get_join_link(me, { p_conversation }) {
+      requireRank(p_conversation, me, 4);
+      const i = [...db.invites.values()].filter((x) => x.group_id === p_conversation && x.kind === 'join' && !x.revoked_at && (!x.expires_at || Date.parse(x.expires_at) > Date.now()) && x.use_count < x.max_uses).pop();
+      if (!i) return [];
+      const p = db.profiles.get(i.created_by);
+      return [{ code: i.code, people: i.max_uses, used: i.use_count, expires_at: i.expires_at, approval: i.requires_approval, made_by_name: p ? (p.display_name || p.username) : null, created_at: i.created_at,
+        waiting: db.joinRequests.filter((r) => r.code === i.code && r.status === 'pending').length }];
+    },
+    make_join_link(me, { p_conversation, p_people, p_days, p_approval }) {
+      requireRank(p_conversation, me, 4);
+      if (!db.convos.get(p_conversation)?.is_alliance) throw fail('Only alliances have join links — ask a Frostline admin', '42501');
+      if (p_approval) {
+        if (!(p_people >= 1 && p_people <= 200)) throw fail('A link is for 1 to 200 people', '22023');
+        if (!(p_days >= 0 && p_days <= 30)) throw fail('A link works for up to 30 days, or until you stop it', '22023');
+      } else {
+        if (rankIn(p_conversation, me) < 5) throw fail('Only the R5 can make a link without approval', '42501');
+        if (!(p_people >= 1 && p_people <= 20) || !(p_days >= 1 && p_days <= 2)) throw fail('A link without approval is for at most 20 people and 2 days', '22023');
+      }
+      for (const x of db.invites.values()) if (x.group_id === p_conversation && x.kind === 'join' && !x.revoked_at) x.revoked_at = iso();
+      const code = newCode();
+      db.addInvite(code, { kind: 'join', group_id: p_conversation, created_by: me, max_uses: p_people, requires_approval: !!p_approval,
+        expires_at: p_days ? new Date(Date.now() + p_days * 86400000).toISOString() : null });
+      logAction(p_conversation, me, 'link', null);
+      return code;
+    },
+    stop_join_link(me, { p_conversation }) {
+      requireRank(p_conversation, me, 4);
+      for (const x of db.invites.values()) if (x.group_id === p_conversation && x.kind === 'join' && !x.revoked_at) x.revoked_at = iso();
+      logAction(p_conversation, me, 'link_stop', null);
+    },
+    set_alliance_tag(me, { p_conversation, p_tag, p_state }) {
+      requireRank(p_conversation, me, 5);
+      const c = db.convos.get(p_conversation);
+      if (!c.is_alliance) throw fail('Only alliances have a tag', '22023');
+      if (p_tag && !/^[A-Za-z0-9]{3}$/.test(p_tag)) throw fail('A tag is 3 letters or numbers; a state is a number', '22023');
+      Object.assign(c, { alliance_tag: p_tag || null, alliance_state: p_state || null });
+    },
+    admin_create_alliance(me, { p_name, p_tag = null, p_state = null }) {
+      requireAdmin(me);
+      if (!String(p_name || '').trim()) throw fail('Give the alliance a name', '22023');
+      if (p_tag && !/^[A-Za-z0-9]{3}$/.test(p_tag)) throw fail('A tag is 3 letters or numbers', '22023');
+      const code = newCode();
+      db.addInvite(code, { kind: 'alliance', created_by: me, max_uses: 1, expires_at: new Date(Date.now() + 30 * 86400000).toISOString(),
+        alliance_name: String(p_name).trim(), alliance_tag: p_tag || null, alliance_state: p_state || null, note: `New alliance: ${p_name}` });
+      return code;
+    },
+    admin_list_alliances(me) {
+      requireAdmin(me);
+      const out = [...db.convos.values()].filter((c) => c.is_alliance).map((c) => {
+        const om = membersOf(c.id).find((m) => m.role === 'owner');
+        const o = om ? db.profiles.get(om.user_id) : null;
+        return { id: c.id, name: c.name, tag: c.alliance_tag || null, state: c.alliance_state || null, owner_id: o?.id || null, owner_username: o?.username || null, owner_name: o?.display_name || null,
+          members: membersOf(c.id).length, link_live: [...db.invites.values()].some((i) => i.group_id === c.id && i.kind === 'join' && !i.revoked_at),
+          waiting: db.joinRequests.filter((r) => r.conversation_id === c.id && r.status === 'pending').length, owner_changed_auto_at: c.owner_changed_auto_at || null, created_at: c.created_at, start_code: null, start_expires_at: null };
+      });
+      for (const i of db.invites.values()) {
+        if (i.kind === 'alliance' && i.use_count < i.max_uses && !i.revoked_at) out.push({ id: null, name: i.alliance_name, tag: i.alliance_tag, state: i.alliance_state, owner_id: null, owner_username: null, owner_name: null, members: 0, link_live: false, waiting: 0, owner_changed_auto_at: null, created_at: i.created_at, start_code: i.code, start_expires_at: i.expires_at });
+      }
+      return out;
+    },
+    admin_set_owner(me, { p_conversation, p_user }) {
+      requireAdmin(me);
+      if (!isMember(p_conversation, p_user)) throw fail('They are not in this group', 'P0002');
+      for (const m of membersOf(p_conversation)) if (m.role === 'owner') m.role = 'leader';
+      db.members.find((m) => m.conversation_id === p_conversation && m.user_id === p_user).role = 'owner';
+      db.convos.get(p_conversation).owner_changed_auto_at = null;
+      logAction(p_conversation, me, 'handover', p_user, 'by a Frostline admin');
+      notify(p_user, 'conversations');
+    },
+    admin_remove_from_group(me, { p_conversation, p_user }) {
+      requireAdmin(me);
+      if (removeMembership(p_conversation, p_user)) { logAction(p_conversation, me, 'remove', p_user, 'by a Frostline admin'); notify(p_user, 'conversations'); }
+    },
+    admin_stop_alliance(me, { p_conversation }) {
+      requireAdmin(me);
+      const c = db.convos.get(p_conversation);
+      if (c) c.is_alliance = false;
+      for (const x of db.invites.values()) if (x.group_id === p_conversation && x.kind === 'join' && !x.revoked_at) x.revoked_at = iso();
+      for (const r of db.joinRequests) if (r.conversation_id === p_conversation && r.status === 'pending') Object.assign(r, { status: 'declined', decided_at: iso(), decided_by: me });
+    },
+    group_log_list(me, { p_conversation }) {
+      requireMember(me);
+      if (rankIn(p_conversation, me) < 4 && !isAdmin(me)) throw fail('Only the group\'s owner or leaders can do that', '42501');
+      const prof = (id) => (id ? db.profiles.get(id) : null);
+      return db.log.filter((x) => x.conversation_id === p_conversation).slice().reverse().slice(0, 100).map((x) => ({
+        id: x.id, created_at: x.created_at, action: x.action, actor: x.actor, actor_username: prof(x.actor)?.username ?? null, actor_name: prof(x.actor)?.display_name ?? null,
+        target: x.target, target_username: prof(x.target)?.username ?? null, target_name: prof(x.target)?.display_name ?? null, detail: x.detail,
+      }));
+    },
+    rename_group(me, { p_conversation, p_name }) {
+      const owner = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me && m.role === 'owner');
+      if (!owner || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      const name = String(p_name ?? '').trim();
+      if (!name || name.length > 40) throw fail('Give the group a name (up to 40 characters)', '22023');
+      db.convos.get(p_conversation).name = name;
+      for (const m of membersOf(p_conversation)) if (m.user_id !== me) notify(m.user_id, 'conversations');
+    },
+    leave_conversation(me, { p_conversation }) {
+      requireMember(me);
+      const c = db.convos.get(p_conversation);
+      if (c?.is_alliance && rankIn(p_conversation, me) === 5 && membersOf(p_conversation).length > 1) throw fail('Hand the alliance over first — tap someone in the member list', '22023');
+      if (removeMembership(p_conversation, me) && c?.is_group) for (const m of membersOf(p_conversation)) notify(m.user_id, 'conversations');
+    },
+    conversation_people(me, { p_conversation }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return membersOf(p_conversation).map((m) => { const p = db.profiles.get(m.user_id); return { user_id: p.id, username: p.username, display_name: p.display_name, role: m.role, joined_at: m.joined_at }; })
+        .sort((a, b) => (b.role === 'owner') - (a.role === 'owner') || a.joined_at.localeCompare(b.joined_at));
+    },
+    my_conversations(me) {
+      return db.members.filter((m) => m.user_id === me).map((mine) => {
+        const c = db.convos.get(mine.conversation_id);
+        const other = c.is_group ? null : db.profiles.get(dmPartner(c.dm_key, me)) || null;
+        const msgs = db.messages.filter((x) => x.conversation_id === c.id);
+        const last = msgs[msgs.length - 1];
+        return {
+          id: c.id, is_group: c.is_group, name: c.name,
+          other_user: other ? other.id : null, other_username: other ? other.username : null, other_display_name: other ? other.display_name : null,
+          member_count: membersOf(c.id).length, last_message_at: c.last_message_at,
+          last_preview: last ? (last.deleted_at ? 'Message deleted' : last.body === null ? `Shared art: ${last.art_title || 'untitled'}` : last.body.slice(0, 120)) : null,
+          last_sender: last ? last.sender_id : null,
+          unread: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at && !iBlockedThem(me, x.sender_id)).length,
+          my_role: mine.role, created_at: c.created_at,
+          for_me: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at && !iBlockedThem(me, x.sender_id)
+            && (!c.is_group || (x.mentions || []).includes(me) || db.messages.some((r) => r.id === x.reply_to && r.sender_id === me))).length,
+          my_last_read_at: mine.last_read_at,
+          pin_count: msgs.filter((x) => x.pinned_at && !x.deleted_at).length,
+          is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag || null, alliance_state: c.alliance_state || null,
+          people_changed_at: c.people_changed_at || c.created_at,
+          pending_requests: ['owner', 'leader'].includes(mine.role) ? db.joinRequests.filter((r) => r.conversation_id === c.id && r.status === 'pending').length : 0,
+        };
+      }).map((row) => {
+        if (!seed.oldConvoShape) return row;
+        const { is_alliance, alliance_tag, alliance_state, people_changed_at, pending_requests, ...old } = row;   // eslint-disable-line no-unused-vars
+        return old;
+      }).sort((a, b) => (b.last_message_at || b.created_at).localeCompare(a.last_message_at || a.created_at));
+    },
+    send_message(me, { p_conversation, p_body, p_art_id = null, p_art_title = null, p_art_text = null, p_reply_to = null, p_client_id = null }) {
+      requireMember(me);
+      if (p_client_id) {
+        const again = db.messages.find((x) => x.sender_id === me && x.client_id === p_client_id);
+        if (again) return again.id;
+      }
+      const c = db.convos.get(p_conversation);
+      if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      let other = null;
+      if (!c.is_group) {
+        other = dmPartner(c.dm_key, me);
+        if (!db.profiles.has(other) || blockedBetween(me, other) || !areFriends(me, other)) throw fail('You can\'t message this member', '42501');
+      }
+      const body = String(p_body ?? '').trim() || null;
+      const art = p_art_text || null;
+      if (!body && !art) throw fail('Write something first', '22023');
+      if (body && body.length > 2000) throw fail('Messages can be up to 2000 characters', '22001');
+      if (p_reply_to !== null && !db.messages.some((r) => r.id === p_reply_to && r.conversation_id === p_conversation && !r.deleted_at)) {
+        throw fail('The message you are replying to is gone', '22023');
+      }
+      const mentioned = [...new Set([...String(body || '').toLowerCase().matchAll(/@([a-z0-9_]{3,20})/g)]
+        .map((x) => profileByName(x[1])?.id).filter((u) => u && u !== me && isMember(p_conversation, u)))];
+      const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body, art_id: art ? p_art_id : null, art_title: art ? (p_art_title || null) : null, art_text: art, created_at: iso(), deleted_at: null,
+        reply_to: p_reply_to, mentions: mentioned.length ? mentioned : null, pinned_at: null, pinned_by: null, client_id: p_client_id };
+      db.messages.push(row);
+      c.last_message_at = row.created_at;
+      const mine = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me);
+      mine.last_read_at = row.created_at;
+      if (other && !isMember(p_conversation, other)) {
+        db.members.push({ conversation_id: p_conversation, user_id: other, role: 'member', joined_at: iso(), last_read_at: new Date(Date.parse(row.created_at) - 1).toISOString() });
+        notify(other, 'conversations');
+      }
+      touch(row);
+      return row.id;
+    },
+    get_message_changes(me, { p_conversation, p_after_seq = 0, p_limit = 100 }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return db.messages.filter((m) => m.conversation_id === p_conversation && m.seq > (p_after_seq || 0))
+        .sort((a, b) => a.seq - b.seq).slice(0, Math.max(1, Math.min(p_limit || 100, 200))).map((m) => decorate(m, me));
+    },
+    get_messages(me, { p_conversation, p_before = null, p_limit = 50 }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return db.messages.filter((m) => m.conversation_id === p_conversation && (p_before === null || m.id < p_before))
+        .sort((a, b) => b.id - a.id).slice(0, Math.max(1, Math.min(p_limit || 50, 100)))
+        .map((m) => decorate(m, me));
+    },
+    get_pins(me, { p_conversation }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return db.messages.filter((m) => m.conversation_id === p_conversation && m.pinned_at && !m.deleted_at)
+        .sort((a, b) => b.pinned_at.localeCompare(a.pinned_at)).slice(0, 20).map((m) => decorate(m, me));
+    },
+    message_reactors(me, { p_message }) {
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m || !isMember(m.conversation_id, me)) throw fail('You are not in this chat', '42501');
+      return db.reactions.filter((q) => q.message_id === p_message).map((q) => { const p = db.profiles.get(q.user_id); return { emoji: q.emoji, user_id: q.user_id, username: p?.username, display_name: p?.display_name }; });
+    },
+    react(me, { p_message, p_emoji = null }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m) throw fail('You are not in this chat', '42501');
+      canWrite(m.conversation_id, me);
+      if (m.deleted_at) throw fail('That message was deleted', '22023');
+      const v = String(p_emoji ?? '').trim() || null;
+      if (v && !REACTIONS.includes(v)) throw fail('Pick one of the reactions', '22023');
+      const old = db.reactions.find((q) => q.message_id === p_message && q.user_id === me);
+      if (!v) { if (!old) return; db.reactions.splice(db.reactions.indexOf(old), 1); }
+      else if (old) { if (old.emoji === v) return; Object.assign(old, { emoji: v, created_at: iso() }); }
+      else db.reactions.push({ message_id: p_message, user_id: me, emoji: v, created_at: iso() });
+      touch(m, false);
+    },
+    pin_message(me, { p_message, p_on = true }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m) throw fail('You are not in this chat', '42501');
+      const c = canWrite(m.conversation_id, me);
+      const role = db.members.find((x) => x.conversation_id === m.conversation_id && x.user_id === me)?.role;
+      if (c.is_group && role !== 'owner' && role !== 'leader') throw fail('Only the group\'s owner or leaders can pin messages', '42501');
+      if (p_on) {
+        if (m.deleted_at) throw fail('That message was deleted', '22023');
+        if (m.pinned_at) return;
+        if (db.messages.filter((x) => x.conversation_id === m.conversation_id && x.pinned_at && !x.deleted_at).length >= 20) throw fail('A chat can have up to 20 pins — unpin one first', '54000');
+        Object.assign(m, { pinned_at: iso(), pinned_by: me });
+      } else {
+        if (!m.pinned_at) return;
+        Object.assign(m, { pinned_at: null, pinned_by: null });
+      }
+      touch(m);
+    },
+    delete_message(me, { p_message }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
+      if (!m) throw fail('You can only delete your own messages', '42501');
+      if (m.sender_id !== me) {
+        const mine = rankIn(m.conversation_id, me);
+        const theirs = m.sender_id ? rankIn(m.conversation_id, m.sender_id) : 0;
+        if (!db.convos.get(m.conversation_id)?.is_group || mine < 4 || theirs >= mine) throw fail('You can only delete your own messages', '42501');
+        logAction(m.conversation_id, me, 'delete', m.sender_id, (m.body || '') + (m.art_text ? `${m.body ? '\n' : ''}🎨 ${m.art_title || 'Art'}` : ''));
+      }
+      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
+      db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
+      touch(m);
+      touchReplies(m.id);
+    },
+    mark_read(me, { p_conversation }) {
+      requireMember(me);
+      const m = db.members.find((x) => x.conversation_id === p_conversation && x.user_id === me);
+      if (m) m.last_read_at = iso();
+    },
+    report(me, { p_message = null, p_user = null, p_reason = null }) {
+      requireMember(me);
+      if (p_message === null && p_user === null) throw fail('Nothing to report', '22023');
+      const msg = p_message !== null ? db.messages.find((m) => m.id === p_message) : null;
+      if (p_message !== null && (!msg || !isMember(msg.conversation_id, me))) throw fail('You can only report messages in your chats', '42501');
+      db.reports.push({ id: db.reports.length + 1, reporter: me, message_id: p_message, reported_user: p_user || (msg?.sender_id), reason: String(p_reason ?? '').trim() || null, created_at: iso(), resolved_at: null,
+        message_body: msg ? msg.body : null, message_art_title: msg ? msg.art_title : null });   // a copy, like the database keeps
+    },
+    admin_create_invite(me, { p_note = null, p_days = 14, p_max_uses = 1, p_group = null }) {
+      requireAdmin(me);
+      const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code;
+      do { code = Array.from({ length: 8 }, () => abc[Math.floor(Math.random() * abc.length)]).join(''); } while (db.invites.has(code));
+      if (!(p_max_uses >= 1 && p_max_uses <= 500)) throw fail('An invite can be used 1 to 500 times', '22023');
+      db.invites.set(code, { code, note: p_note || null, created_by: me, created_at: iso(), expires_at: p_days > 0 ? new Date(Date.now() + p_days * 86400000).toISOString() : null, used_by: null, used_at: null, revoked_at: null, max_uses: p_max_uses || 1, use_count: 0, group_id: p_group });
+      return code;
+    },
+    admin_revoke_invite(me, { p_code }) { requireAdmin(me); const i = db.invites.get(String(p_code).toUpperCase()); if (i && i.use_count < i.max_uses && !i.revoked_at) i.revoked_at = iso(); },
+    admin_list_invites(me) {
+      requireAdmin(me);
+      return [...db.invites.values()].filter((i) => (i.kind || 'invite') === 'invite').reverse().map((i) => ({ code: i.code, note: i.note, created_at: i.created_at, expires_at: i.expires_at, used_at: i.used_at, used_by_username: i.used_by ? db.profiles.get(i.used_by)?.username ?? null : null, revoked_at: i.revoked_at, max_uses: i.max_uses, use_count: i.use_count, group_name: i.group_id ? db.convos.get(i.group_id)?.name ?? null : null }));
+    },
+    admin_capacity(me) {
+      requireAdmin(me);
+      const sizes = [...db.convos.values()].filter((c) => c.is_group).map((c) => membersOf(c.id).length);
+      const recent = db.messages.filter((m) => Date.parse(m.created_at) > Date.now() - 30 * 86400000);
+      return [{
+        db_bytes: 52 * 1048576 + db.messages.length * 400, db_limit_bytes: 500 * 1048576,
+        members: db.profiles.size, groups: sizes.length, chats: db.convos.size, messages_30d: recent.length,
+        deliveries_30d: recent.reduce((n, m) => n + membersOf(m.conversation_id).length, 0), deliveries_limit: 2000000,
+        largest_group: sizes.length ? Math.max(...sizes) : 0, last_ping: db.lastPing || null,
+      }];
+    },
+    admin_list_members(me) { requireAdmin(me); return [...db.profiles.values()].map((p) => ({ ...p, pending: !!p.pending })); },
+    admin_set_admin(me, { p_user, p_on }) {
+      requireAdmin(me);
+      if (!p_on && [...db.profiles.values()].filter((p) => p.is_admin && p.id !== p_user).length < 1) throw fail('Frostline chat needs at least one admin', '22023');
+      const p = db.profiles.get(p_user);
+      if (!p) throw fail('No such member', 'P0002');
+      p.is_admin = !!p_on;
+    },
+    admin_list_reports(me) {
+      requireAdmin(me);
+      return db.reports.slice().reverse().map((r) => {
+        const m = r.message_id !== null ? db.messages.find((x) => x.id === r.message_id) : null;
+        return { id: r.id, created_at: r.created_at, reason: r.reason, reporter_username: db.profiles.get(r.reporter)?.username ?? null, reported_user: r.reported_user, reported_username: db.profiles.get(r.reported_user)?.username ?? null, message_id: r.message_id, message_body: r.message_body ?? (m ? m.body : null), message_art_title: r.message_art_title ?? (m ? m.art_title : null), message_deleted: r.message_id !== null && (!m || !!m.deleted_at), resolved_at: r.resolved_at };
+      });
+    },
+    admin_resolve_report(me, { p_report }) { requireAdmin(me); const r = db.reports.find((x) => x.id === p_report); if (r && !r.resolved_at) r.resolved_at = iso(); },
+    admin_delete_message(me, { p_message }) {
+      requireAdmin(me);
+      const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
+      if (m) {
+        Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
+        db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
+        touch(m);
+        touchReplies(m.id);
+      }
+    },
+  };
+
+  function runOrError(fn) {
+    try { return { data: fn() ?? null, error: null }; } catch (e) { return { data: null, error: { message: e.message, code: e.code, details: null, hint: null } }; }
+  }
+
+  function runRpc(uid, name, args) {
+    db.calls.push({ uid, name, args });
+    const injected = db.failNext.get(name);
+    if (injected) { db.failNext.delete(name); throw fail(injected.message, injected.code || 'P0001'); }
+    const fn = RPC[name];
+    if (!fn) throw fail(`Could not find the function public.${name}`, 'PGRST202');
+    if (!uid) throw fail(`permission denied for function ${name}`, '42501');
+    return fn(uid, args || {});
+  }
+
+  /** Act as another member (the test's "other people"). */
+  db.as = (username) => {
+    const p = profileByName(username);
+    if (!p) throw new Error(`no fake user ${username}`);
+    return { id: p.id, rpc: (name, args) => runRpc(p.id, name, args) };
+  };
+  db.addUser = addUser;
+  db.addInvite = (code, extra = {}) => db.invites.set(code, { code, note: null, created_by: null, created_at: iso(), expires_at: null, used_by: null, used_at: null, revoked_at: null, max_uses: 1, use_count: 0, group_id: null, kind: 'invite', requires_approval: false, ...extra });
+  db.befriend = (u1, u2) => { const a = db.as(u1); const b = db.as(u2); a.rpc('send_friend_request', { p_username: u2 }); b.rpc('respond_friend_request', { p_user: a.id, p_accept: true }); };
+  db.setLive = (on) => { db.live = !!on; for (const ch of db.channels) ch._status(); };
+  db.idOf = (username) => profileByName(username)?.id ?? null;
+
+  /* ---------- the client (the parts of supabase-js the chat uses) ---------- */
+  function createClient(_url, _key, opts = {}) {
+    const storageKey = opts.auth?.storageKey || 'sb-fake-auth-token';
+    const listeners = new Set();
+    const readSession = () => { try { return JSON.parse(localStorage.getItem(storageKey) || 'null'); } catch { return null; } };
+    const fire = (event, session) => { for (const cb of listeners) { try { cb(event, session); } catch (e) { console.error(e); } } };
+    const currentUid = () => {
+      const s = readSession();
+      if (!s || db.revoked.has(s.access_token) || !db.users.has(s.user.id)) return null;
+      return s.user.id;
+    };
+    const ok = (data) => Promise.resolve({ data, error: null });
+    const bad = (error) => Promise.resolve({ data: null, error: { message: error.message, code: error.code, details: null, hint: null, status: error.status } });
+    const client = {
+      auth: {
+        getSession: () => { const s = readSession(); return ok({ session: s && db.users.has(s.user.id) ? s : null }); },
+        onAuthStateChange: (cb) => { listeners.add(cb); return { data: { subscription: { unsubscribe: () => listeners.delete(cb) } } }; },
+        signInWithPassword: async ({ email, password }) => {
+          db.calls.push({ name: 'auth.signIn', email });
+          if (db.failNext.has('auth.signIn')) {
+            db.failNext.delete('auth.signIn');
+            return { data: { user: null, session: null }, error: { message: 'Failed to fetch', status: 0 } };
+          }
+          const u = [...db.users.values()].find((x) => x.email === email && x.password === password);
+          if (!u) return { data: { user: null, session: null }, error: { message: 'Invalid login credentials', status: 400, code: 'invalid_credentials' } };
+          const session = { access_token: `tok-${uuid()}`, refresh_token: `ref-${uuid()}`, user: { id: u.id, email: u.email } };
+          localStorage.setItem(storageKey, JSON.stringify(session));
+          fire('SIGNED_IN', session);
+          return { data: { user: session.user, session }, error: null };
+        },
+        signOut: async (o) => {
+          db.calls.push({ name: 'auth.signOut', scope: o?.scope || 'global' });   // supabase-js default: every device
+          localStorage.removeItem(storageKey);
+          fire('SIGNED_OUT', null);
+          return { error: null };
+        },
+        updateUser: async ({ password }) => {
+          const uid = currentUid();
+          if (!uid) return { data: null, error: { message: 'Auth session missing!', status: 401 } };
+          if (password.length < 6) return { data: null, error: { message: 'Password should be at least 6 characters.', status: 422, code: 'weak_password' } };
+          db.users.get(uid).password = password;
+          return { data: { user: { id: uid } }, error: null };
+        },
+        refreshSession: async () => (currentUid() ? { data: { session: readSession() }, error: null } : { data: null, error: { message: 'Invalid Refresh Token', status: 400 } }),
+      },
+      rpc: (name, args) => {
+        const run = () => { try { return ok(runRpc(currentUid(), name, args)); } catch (e) { return bad(e); } };
+        if (db.hang.has(name)) { db.calls.push({ name, args, hung: true }); return new Promise(() => {}); }
+        if (db.loseReply.has(name)) {
+          db.loseReply.delete(name);
+          run();                                           // it reached the database…
+          return bad(fail('Failed to fetch'));             // …but the answer never made it back
+        }
+        const wait = db.delay[name];
+        if (!wait) return run();
+        // like the real database: the answer is as of the moment it was asked, it just arrives late
+        const answer = JSON.parse(JSON.stringify(runOrError(() => runRpc(currentUid(), name, args))));
+        return new Promise((r) => setTimeout(() => r(answer.error ? { data: null, error: answer.error } : { data: answer.data, error: null }), wait));
+      },
+      from: (table) => {
+        const q = { filters: [] };
+        const chain = {
+          select: () => chain,
+          eq: (col, val) => { q.filters.push([col, val]); return chain; },
+          maybeSingle: () => {
+            const uid = currentUid();
+            if (table !== 'profiles') return bad(fail(`fake: table ${table} not supported`));
+            if (!uid) return bad(fail('permission denied for table profiles', '42501'));
+            const rows = [...db.profiles.values()].filter((p) => canSee(uid, p.id) && q.filters.every(([c, v]) => p[c] === v));
+            return ok(rows[0] ? { ...rows[0] } : null);
+          },
+        };
+        return chain;
+      },
+      channel: (name) => {
+        const handlers = [];
+        let statusCb = null;
+        let subscribed = false;
+        const ch = {
+          name,
+          on: (_kind, filter, cb) => { handlers.push({ filter, cb }); return ch; },
+          subscribe: (cb) => { statusCb = cb; subscribed = true; db.channels.add(ch); ch._status(); return ch; },
+          _status: () => { if (subscribed && statusCb) setTimeout(() => statusCb(db.live ? 'SUBSCRIBED' : 'CHANNEL_ERROR'), 0); },
+          _deliver: (table, type, row) => {
+            const uid = currentUid();
+            if (!subscribed || !db.live || !uid) return;
+            if (table === 'chat_signals' && !isMember(row.conversation_id, uid)) return;   // the read rules
+            if (table === 'events' && row.user_id !== uid) return;
+            for (const h of handlers) {
+              if (h.filter.table !== table || (h.filter.event !== '*' && h.filter.event !== type)) continue;
+              setTimeout(() => h.cb({ eventType: type, new: { ...row }, old: {} }), 0);
+            }
+          },
+          _close: () => { subscribed = false; db.channels.delete(ch); },
+        };
+        return ch;
+      },
+      removeChannel: (ch) => { ch._close(); return Promise.resolve('ok'); },
+    };
+    db.clients.add(client);
+    return client;
+  }
+  window.supabase = { createClient, __fake: true };
+
+  /* ---------- the chat-account Edge Function ---------- */
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (!/\/functions\/v1\/chat-account$/.test(url)) return realFetch(input, init);
+    const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    const body = JSON.parse(init.body || '{}');
+    db.calls.push({ name: `fn.${body.action}`, body: { ...body, password: body.password ? '***' : undefined } });
+    if (db.failNext.has('fn')) { const f = db.failNext.get('fn'); db.failNext.delete('fn'); return reply(f.status || 500, { error: f.message }); }
+    if (body.action === 'link_info') {
+      let v = null;
+      try { v = checkCode(body.code); } catch { v = null; }
+      if (!v || v.kind === 'invite') return reply(404, { error: 'This link doesn’t work any more — ask your R5/R4 in the game' });
+      if (v.kind === 'alliance') return reply(200, { ok: true, kind: 'alliance', name: v.alliance_name, tag: v.alliance_tag || null, state: v.alliance_state || null, approval: false });
+      const g = db.convos.get(v.group_id);
+      return reply(200, { ok: true, kind: 'join', name: g.name, tag: g.alliance_tag || null, state: g.alliance_state || null, approval: !!v.requires_approval });
+    }
+    if (body.action === 'signup') {
+      const invite = String(body.invite || '').toUpperCase().replace(/[\s-]/g, '');
+      const username = String(body.username || '').trim().toLowerCase();
+      if (!/^[A-Z0-9]{8}$/.test(invite)) return reply(400, { error: 'Invite codes are 8 letters and numbers', field: 'invite' });
+      if (!/^[a-z0-9_]{3,20}$/.test(username)) return reply(400, { error: 'Usernames are 3–20 characters: lowercase letters, numbers or _', field: 'username' });
+      if (String(body.password || '').length < 8) return reply(400, { error: 'Passwords need at least 8 characters', field: 'password' });
+      const inv = db.invites.get(invite);
+      if (!inv || inv.use_count >= inv.max_uses || inv.revoked_at || (inv.expires_at && Date.parse(inv.expires_at) < Date.now())) return reply(400, { error: 'That invite code is not valid — it may be used, expired or cancelled', field: 'invite' });
+      const kind = inv.kind || 'invite';
+      if (kind !== 'invite') {
+        if (body.join !== true) return reply(400, { error: 'Open the join link on frostline-art.netlify.app', field: 'invite' });
+        try { checkCode(invite); } catch (e) { return reply(400, { error: 'This link doesn’t work any more — ask your R5/R4 in the game', field: 'invite' }); }
+        if (!String(body.displayName || '').trim()) return reply(400, { error: 'Type your name in WoS', field: 'displayName' });
+      }
+      if (profileByName(username)) return reply(409, { error: 'That username is taken', field: 'username' });
+      const id = addUser({ username, password: body.password, display_name: String(body.displayName || '').trim() || null });
+      Object.assign(inv, { used_by: id, used_at: iso(), use_count: inv.use_count + 1 });
+      if (kind === 'alliance') { startAlliance(inv, id); return reply(200, { ok: true, username }); }
+      if (kind === 'join') {
+        if (inv.requires_approval) {
+          db.profiles.get(id).pending = true;
+          Object.assign(joinReq(inv.group_id, id, true), { status: 'pending', code: inv.code, created_at: iso() });
+          notifyLeaders(inv.group_id);
+        } else admit(inv.group_id, id, null);
+        return reply(200, { ok: true, username });
+      }
+      if (inv.group_id && db.convos.get(inv.group_id)?.is_group && !isMember(inv.group_id, id)) {
+        db.members.push({ conversation_id: inv.group_id, user_id: id, role: 'member', joined_at: iso(), last_read_at: iso() });
+      }
+      return reply(200, { ok: true, username });
+    }
+    const token = String(init.headers?.Authorization || '').replace('Bearer ', '');
+    let session = null;
+    try { session = JSON.parse(localStorage.getItem('sb-rqfmlniwobkvlenrqfjr-auth-token') || 'null'); } catch { /* none */ }
+    if (!session || session.access_token !== token || !db.users.has(session.user.id)) return reply(401, { error: 'Sign in first' });
+    if (!isAdmin(session.user.id)) return reply(403, { error: 'Admins only' });
+    const target = String(body.userId || '');
+    if (target === session.user.id) return reply(400, { error: 'Not on yourself' });
+    if (!db.profiles.has(target)) return reply(404, { error: 'No such member' });
+    if (db.profiles.get(target).is_admin) return reply(400, { error: 'They are an admin — remove their admin rights first' });
+    if (body.action === 'reset_password') {
+      if (String(body.password || '').length < 8) return reply(400, { error: 'Passwords need at least 8 characters', field: 'password' });
+      db.users.get(target).password = body.password;
+      return reply(200, { ok: true });
+    }
+    if (body.action === 'remove_member') {
+      for (const m of db.members.filter((x) => x.user_id === target)) removeMembership(m.conversation_id, target);
+      db.friendships = db.friendships.filter((f) => f.a !== target && f.b !== target);
+      db.blocks = db.blocks.filter((b) => b.blocker !== target && b.blocked !== target);
+      for (const m of db.messages) if (m.sender_id === target) m.sender_id = null;
+      db.profiles.delete(target);
+      db.users.delete(target);
+      return reply(200, { ok: true });
+    }
+    return reply(400, { error: 'Unknown action' });
+  };
+
+  /* ---------- seed ---------- */
+  // seed.persist: keep the backend across page reloads in this tab ("the phone closed the app")
+  const PERSIST = '__fakeChatDb';
+  const MAPS = ['users', 'profiles', 'invites', 'convos'];
+  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log', 'joinRequests'];
+  let saved = null;
+  if (seed.persist) {
+    try { saved = JSON.parse(sessionStorage.getItem(PERSIST) || 'null'); } catch { saved = null; }
+    window.addEventListener('pagehide', () => {
+      const snap = { nextId: db.nextId, nextSeq: db.nextSeq };
+      for (const k of MAPS) snap[k] = [...db[k]];
+      for (const k of LISTS) snap[k] = db[k];
+      sessionStorage.setItem(PERSIST, JSON.stringify(snap));
+    });
+  }
+  if (saved) {
+    for (const k of MAPS) db[k] = new Map(saved[k]);
+    for (const k of LISTS) db[k] = saved[k];
+    db.nextId = saved.nextId;
+    db.nextSeq = saved.nextSeq;
+  } else {
+    for (const u of seed.users || []) addUser(u);
+    for (const code of seed.invites || []) db.addInvite(code);
+    for (const [a, b] of seed.friends || []) db.befriend(a, b);
+  }
+})();

@@ -6,6 +6,11 @@
 [functions]
   node_bundler = "esbuild"
 
+# Frostline chat: one tiny database request a day so the free Supabase project is
+# never paused for low use (see netlify/functions/chat-keepalive.js).
+[functions."chat-keepalive"]
+  schedule = "@daily"
+
 # Always revalidate HTML so a new deploy reaches users immediately (the HTML
 # references versioned ?v= assets, so it must never be served stale).
 [[headers]]

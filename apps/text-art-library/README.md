@@ -94,6 +94,10 @@ apps/text-art-library/
 ├── tweaks-panel.jsx      # Tweaks panel React shell + form controls
 ├── README.md
 │
+├── chat/                 # Frostline chat (browser side) — see "Chat" below
+├── vendor/               # pinned third-party files (Supabase browser library)
+├── supabase/             # chat backend: migrations/ (database) + functions/ (Edge Function)
+│
 ├── netlify.toml          # Netlify build config
 ├── package.json          # @netlify/blobs dependency
 ├── netlify/functions/    # Netlify Functions backend
@@ -150,12 +154,146 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
+## Chat (wos123 → wos127)
+
+Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
+gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
+the menu (☰), for everyone; the ☰ button shows a red count for unread messages and friend requests
+(and so does Chat inside the menu).
+
+**The menu (☰) is a hub (wos127).** From the top:
+- **Chat card** — says who you are: *Invite-only · for alliances and friends* (visitor), *Signed in on
+  this device* (while chat is still loading), *Signed in as NAME*, or *Waiting for your R5/R4 to let
+  you in*. Tapping it opens chat as before.
+- **Chat rows** under it, each opening its chat screen directly (Back goes to Chats): your alliance
+  (up to 2; tag chip + red count for you), **Requests & join link** for its R5/R4 (red count of people
+  waiting), **New chat**, **Friends** (red count of friend requests), **I have a code** (visitors; and
+  members not yet in an alliance — paste an alliance join link), **Chat account** (name, password,
+  sign out) and **Chat admin** (chat admins only).
+- **Art** — Favorites (grey count), Submit art, My art, Drafts (gallery editor), Share Frostline
+  (copies the site link). None of these ever needs a sign-in.
+- **Send Feedback**, then **Editor tools** (gallery editor only): Bug Inbox, Analytics, Character
+  Palette, Site Text, Change Password.
+
+How it works: `chat/boot.js` (the only chat file visitors download) is the single writer of
+`<html data-chat="visitor|saved|waiting|member">` and of the chat rows. At page load it only knows
+whether this device has a saved chat login; after that it follows the `frostline:chat-state` event
+that `chat-ui.js` sends (only when something changed) once it has loaded. Rows call
+`FrostlineChat.openTo(screen, id)`. Alliance rows appear only when the chats list really carries the
+alliance fields. Red counts always mean "new for you" in chat; gallery counts are grey.
+
+- **Backend:** a free Supabase project, `frostline-chat` (ref `rqfmlniwobkvlenrqfjr`). Postgres holds
+  the data, Supabase Auth the logins, Realtime pushes new messages live.
+- **Accounts:** username + password only. A username signs in as `<username>@frostline.invalid`
+  behind the scenes (no email is ever sent). Joining needs a one-time **invite code** from an admin.
+  The **first account ever created is the admin**; admins can make other members admins.
+- **Database** (`supabase/migrations/20261209000000_chat.sql`): every table has Row Level Security;
+  browsers can only *read* through those rules and change things only through database functions that
+  check everything themselves (friends only, members only, owners manage groups, admins only, rate
+  limits). A trigger on `auth.users` refuses any new account without a valid unused invite, however
+  it was created.
+- **Edge Function** `chat-account` (`supabase/functions/chat-account/`): sign-up with an invite, and the
+  admin actions that need the server key (reset a member's password — they get signed out —
+  and remove a member). Deployed with JWT verification off; it checks callers itself.
+- **Browser code** (`chat/`): `boot.js` (loads with the page: the menu's Chat button, the lazy loader),
+  `chat-api.js` (data layer; holds the project URL and the *publishable* key, which is meant to be
+  public), `chat-ui.js` (panel, navigation, sign-in/join, chats list, live updates + polling fallback,
+  unread badge, phone Back button), `chat-convo.js` (a conversation, chat info, adding people),
+  `chat-people.js` (friends, new chat/group, settings, admin, sending art), `chat-dom.js`, `chat.css`.
+  The Supabase library (`vendor/supabase-js-2.119.2.min.js`, see `vendor/README.md`) and the chat
+  screens download only when someone opens chat — or quietly for a member already signed in on that
+  device, for the badge. Everything a member typed is put on the page as text, never as HTML.
+- **Rules worth knowing:**
+  - The very first invite code was made directly in the database (there is no admin yet to make
+    one); the person who uses it becomes the admin. After that, admins make invites in the app.
+  - "Sign out of chat" signs out *this device* only. An admin password reset signs that member out
+    everywhere (checked on the live project).
+  - Members can't see who is an admin. There is always at least one admin, and an admin can't reset
+    the password of — or remove — another admin until that admin's rights are removed.
+  - Limits: 30 messages a minute and 300,000 characters an hour per member; 30 friend requests
+    (or username look-ups) and 20 new groups an hour; 20 reports an hour; 50 unused invites at a time.
+  - A report keeps a copy of the reported message, so deleting it afterwards doesn't hide it from admins.
+  - Someone added to a group can read the group's earlier messages.
+- **Database updates:** `supabase/migrations/20261209000000_chat.sql` (the chat),
+  `20261209010000_chat_hardening.sql` (the review fixes: limits that can't be dodged, report copies,
+  strong random invite codes, admin flag hidden, one-time admin bootstrap, a capped live-update feed)
+  `20261209020000_chat_foundations.sql` (Wave 0, below) and `20261209030000_chat_wave1.sql` (Wave 1
+  and the Wave 0 review fixes, below). Apply them in order (Supabase dashboard → SQL, or the CLI),
+  **always before** deploying the browser code that needs them (the old browser code keeps working on
+  the new database; the new code does not work on the old one). Then redeploy `chat-account` if its
+  files changed.
+- **Wave 0 foundations** (`20261209020000_chat_foundations.sql`):
+  - Every message has a *change number* (`seq`) that is renewed whenever it changes. Phones catch
+    up with "everything after change N" (`get_message_changes`) instead of re-downloading pages.
+  - Live updates carry only a tiny per-chat signal (`chat_signals`: chat + latest change number),
+    never whole messages (art can be 20 KB); the phone then fetches just what changed.
+  - Groundwork for alliances: members can be owner (R5), leader (R4) or member; a leaving owner
+    hands over to a leader first; groups hold up to 200 people (`chat_group_cap()`).
+  - Invite codes can be for several people (`max_uses`, shown as "used 3 of 25") and can drop the
+    new member straight into a group (`group_id`; group owners/leaders only, wired up in Wave 2).
+  - Members can no longer see when other members last read a chat.
+  - Daily keep-awake: `netlify/functions/chat-keepalive.js`, scheduled `@daily` in `netlify.toml`,
+    calls the public `keepalive()` function (it only stamps the time, at most once an hour). It runs
+    on the live site only.
+  - Admin → **Room**: storage and live-update use against the free plan's limits, in plain words.
+- **Wave 1** (wos124, `20261209030000_chat_wave1.sql`; design notes in `docs/`):
+  - Tap (or long-press) a message: six reactions, Reply, Copy for WoS, Copy text, Pin, See who reacted,
+    Delete / Report. Swipe a message right to reply. Replies quote what they answer (tap to jump there).
+  - `@username` mentions (suggested while typing in groups). Pins: either person in a one-to-one chat,
+    the owner/leaders in groups, 20 per chat; pinned art is the group's "art kit".
+  - 🎨 in the message box: send gallery art (Favorites, Recent, All, the gallery's tabs, search). Art is
+    drawn like the WoS chat bubble; Copy for WoS uses game-safe spaces.
+  - Outbox: a message shows at once and waits through bad signal; each has its own id (`client_id`),
+    so a re-send never arrives twice. Drafts per chat. Both survive closing the app and are wiped from
+    the phone on a deliberate sign-out (`chat/chat-store.js`).
+  - Opens at your first unread message ("New messages" line); "3 new ↓" pill when scrolled up.
+  - Calm badge: the ☰ count is only what is meant for you — one-to-one messages, @mentions of you,
+    replies to you (and friend requests). Group chatter alone is a quiet dot on Chat inside the menu.
+  - Review fixes: change numbers are handed out under a per-chat lock held until commit (so they
+    become visible in order); removing an account no longer renumbers its old messages; group codes
+    stop working when their maker no longer leads the group or is no longer an admin; deleting a group
+    cancels its codes; demoting an admin cancels their unused codes; the live connection is let go
+    after 2 minutes in the background (the free plan allows 200 at once).
+- **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
+  things; nothing that works today without it will ever need it.
+  1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".
+  2. *Call it one thing:* rename "chat sign-in" to "Frostline account" everywhere, and add a
+     no-email recovery code first (today a forgotten password needs an admin reset).
+  3. *Opt-in perks, copied never moved:* "Keep my favorites on all my phones" (saved to the account
+     as well, merged; the gallery still reads this phone's list first) and "Link my art to my
+     account" (the phone's My art owner token is registered to the account, so pieces can be edited
+     from another phone; the device token keeps working for everyone else).
+  4. *New identity features ask for it, old ones never do:* reminders, event polls / time votes, the
+     "when is the alliance online" chart, contributor badges. Browsing, search, copy, favorites and
+     submitting stay open.
+  5. *Only when most active visitors are signed in:* the Chat card becomes the single "Sign in" door,
+     and the gallery editor password can become an admin setting on the owner's own account.
+- **Live updates:** messages arrive instantly over a WebSocket where the network allows it; if that
+  can't connect, the chat checks every 4 seconds in an open conversation (every 12 s on the lists,
+  every 60 s in the background) — still works, just a little slower.
+- **Admin screen** (chat ⚙ Settings → Open admin): make invite codes (with an optional note and an
+  expiry; "Copy invite message" gives a ready-to-send text), cancel unused ones, reset a member's
+  password, make/remove admins, remove a member, and handle reports (delete the message / mark done).
+  Admins cannot read other people's chats — only messages someone reported.
+- **Free plan notes:** 500 MB database, 2 million live-update messages and 200 simultaneous live
+  connections a month — far beyond a family-and-friends chat. Supabase *pauses* a free project after
+  about a week with very little use (it emails the owner a week before); a paused project is resumed
+  from the Supabase dashboard (Resume project) within 90 days with everything intact.
+
 ## Tests (site)
 
 Browser tests run the real function files against an in-memory Blobs stand-in (no network, no real data):
 
 ```bash
 node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
+```
+
+`tests/gallery/chat.test.mjs` drives the chat against a fake Supabase that lives in the test browser
+(`tests/gallery/_helpers/fake-supabase.js`). The chat's server side has its own tests:
+
+```bash
+node --test tests/chat-functions/*.test.mjs                               # the chat-account Edge Function
+PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres tests/chat-db/run.sh         # the database rules (any Postgres 15+, superuser)
 ```
 
 They need Playwright (preinstalled in the cloud sandbox; the browser tests skip themselves without it).

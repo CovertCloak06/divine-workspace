@@ -21,7 +21,8 @@
   <!-- wos106: Noto JP/KR/Tibetan/Symbols-2 removed — they rendered glyphs the
        WoS game font can't, making broken art look fine in-app. -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="style.css?v=wos122">
+  <link rel="stylesheet" href="style.css?v=wos127">
+  <link rel="stylesheet" href="chat/chat.css?v=wos127">
   <script>
     /* wos89 — AUTO-UPDATE self-heal. The PWA service worker can keep serving an
        old build (esp. on iOS / an installed app resumed from memory), so a new
@@ -181,6 +182,9 @@
       font-size: 26px;
       line-height: 1;
       padding: 0 4px;
+      min-width: 44px;      /* wos127: a thumb-sized target */
+      min-height: 44px;
+      margin: -8px -10px -8px 0;
       cursor: pointer;
       font-family: inherit;
     }
@@ -188,7 +192,7 @@
     .drawer-sections {
       flex: 1;
       overflow-y: auto;
-      padding: 0;
+      padding: 0 0 max(12px, env(safe-area-inset-bottom));
       display: flex;
       flex-direction: column;
     }
@@ -239,6 +243,73 @@
       max-height: none;
       overflow: visible;
     }
+    /* === wos127: the menu hub — groups and rows (Chat rows, Art rows) ===
+       Rows are plain buttons: a 32px icon chip, a label (+ an optional small line), and a
+       count on the right. Red counts (.chat-badge) only ever mean "new for you" in chat;
+       gallery counts are a calm grey pill. */
+    .drawer-group { display: flex; flex-direction: column; padding-bottom: 6px; }
+    .drawer-group-label {
+      margin: 0;
+      padding: 14px 20px 6px;
+      border-top: 1px solid rgba(123, 169, 220, 0.18);
+      color: #7ba9dc;
+      font: 700 11px/1.2 'Fredoka', 'Nunito', sans-serif;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+    body:not(.editor) .editor-only-label { display: none; }
+    .drawer-group + .drawer-section,
+    .editor-only-label + .drawer-section { border-top: 1px solid rgba(123, 169, 220, 0.18); }
+    .drawer-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      width: calc(100% - 16px);
+      min-height: 48px;
+      margin: 0 8px;
+      padding: 6px 12px;
+      background: transparent;
+      border: 0;
+      border-radius: 10px;
+      color: #cfe1f5;
+      font: 600 14px/1.25 'Nunito', system-ui, sans-serif;
+      text-align: left;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      transition: background 120ms, color 120ms;
+    }
+    .drawer-row[hidden] { display: none; }
+    .drawer-row:hover { background: rgba(13, 26, 46, 0.75); color: #fff; }
+    .drawer-row:focus-visible { outline: 2px solid #a3e5f8; outline-offset: -2px; }
+    .drawer-row.active { background: rgba(74, 159, 212, 0.22); color: #fff; }
+    .drawer-row-ico {
+      flex: 0 0 32px;
+      width: 32px;
+      height: 32px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 10px;
+      background: rgba(74, 159, 212, 0.16);
+      font-size: 17px;
+      line-height: 1;
+    }
+    .drawer-row-ico svg { width: 18px; height: 18px; fill: currentColor; }
+    .drawer-row-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; gap: 2px; }
+    .drawer-row-label,
+    .drawer-row-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .drawer-row-sub { font-size: 12px; font-weight: 600; color: rgba(207, 225, 245, 0.6); }
+    .drawer-row-count {
+      flex: 0 0 auto;
+      min-width: 22px;
+      padding: 2px 7px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #dff2ff;
+      font: 800 12px/16px 'Nunito', system-ui, sans-serif;
+      text-align: center;
+    }
+    .drawer-row-count[hidden] { display: none; }
     /* === Character Palette manager (drawer accordion section, editor-only) === */
     .drawer-section.editor-only { display: none; }
     body.editor .drawer-section.editor-only { display: flex; }
@@ -875,6 +946,16 @@
     body.btn-shape-pill .modal-close { border-radius: 999px !important; }
   </style>
 
+  <!-- wos125: an alliance join link (#join=CODE) — take the code out of the address bar
+       BEFORE anything else (error reporting included) can see it; chat/boot.js picks it up. -->
+  <script>
+    (function () {
+      var m = /(?:^#|[#&])join=([A-Za-z0-9-]{8,9})/.exec(location.hash || '');
+      if (!m) return;
+      try { sessionStorage.setItem('frostline:join', m[1].replace('-', '').toUpperCase()); } catch (e) { /* storage blocked */ }
+      try { history.replaceState(history.state, '', location.pathname + location.search); } catch (e) { /* old browser */ }
+    })();
+  </script>
   <!-- Sentry (per handoff spec) -->
   <script
     src="https://js.sentry-cdn.com/fba278ff873cc085e61605613d505c18.min.js"
@@ -882,9 +963,26 @@
   <script>
     if (window.Sentry && Sentry.onLoad) {
       Sentry.onLoad(function () {
+        // never send a join code (in case one was typed into the address bar later)
+        var scrub = function (v) { return typeof v === 'string' ? v.replace(/join=[A-Za-z0-9-]+/g, 'join=…') : v; };
+        var clean = function (ev) {
+          try {
+            if (ev && ev.request && ev.request.url) ev.request.url = scrub(ev.request.url);
+            if (ev && ev.transaction) ev.transaction = scrub(ev.transaction);
+            if (ev && ev.breadcrumbs) ev.breadcrumbs.forEach(function (b) { if (b && b.data) { b.data.to = scrub(b.data.to); b.data.from = scrub(b.data.from); b.data.url = scrub(b.data.url); } if (b) b.message = scrub(b.message); });
+          } catch (e) { /* send as is */ }
+          return ev;
+        };
         Sentry.init({
           dsn: "https://fba278ff873cc085e61605613d505c18@o4509789486710784.ingest.us.sentry.io/4511452288581632",
           tracesSampleRate: 0.1,
+          beforeSend: clean,
+          beforeSendTransaction: clean,
+          beforeBreadcrumb: function (b) {
+            if (b && b.data) { b.data.to = scrub(b.data.to); b.data.from = scrub(b.data.from); b.data.url = scrub(b.data.url); }
+            if (b) b.message = scrub(b.message);
+            return b;
+          },
         });
       });
     }
@@ -1250,13 +1348,70 @@
       <button class="drawer-close" id="drawer-close" type="button" aria-label="Close menu">×</button>
     </div>
     <div class="drawer-sections" id="drawer-sections">
-      <!-- wos38: Admin-only dedicated Drafts destination. Pinned at the top of
-           the drawer (above Themes) as a flat, prominent button. NOT a tag in
-           the tag strip — drafts are a separate section, not a topical filter. -->
-      <button type="button" id="drawer-drafts-btn" class="drawer-drafts-cta" hidden>📝 Drafts</button>
-      <!-- wos94: the visitor's own published art, owned by this device's
-           secret token. Hidden until they have any. -->
-      <button type="button" id="drawer-mine-btn" class="drawer-drafts-cta" hidden>🎨 My art</button>
+      <!-- wos127: the menu is a small hub. CHAT on top (the card says who you are; the rows
+           under it open chat screens directly — chat/boot.js shows/hides them from the chat's
+           state, and loads nothing for visitors until they tap). Then ART (never needs a
+           sign-in), Send Feedback, and the gallery editor's tools last. -->
+      <div class="drawer-group" role="group" aria-label="Chat">
+        <!-- wos123: Frostline chat (invite-only messaging). chat/boot.js opens it; the count is
+             kept up to date by chat-ui.js. -->
+        <button type="button" id="btn-chat" class="drawer-chat-cta" aria-haspopup="dialog" aria-expanded="false" aria-label="Open chat" aria-describedby="drawer-chat-sub">
+          <span class="drawer-chat-label">
+            <svg class="drawer-chat-ico" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" d="M4.2 4.8h15.6a1.7 1.7 0 0 1 1.7 1.7v9.2a1.7 1.7 0 0 1-1.7 1.7H10.6L5.8 21v-3.6H4.2a1.7 1.7 0 0 1-1.7-1.7V6.5a1.7 1.7 0 0 1 1.7-1.7z"/>
+              <circle cx="8" cy="11.1" r="1.35" fill="currentColor"/>
+              <circle cx="12" cy="11.1" r="1.35" fill="currentColor"/>
+              <circle cx="16" cy="11.1" r="1.35" fill="currentColor"/>
+            </svg>
+            <span class="drawer-chat-text">
+              <span class="drawer-chat-title">Chat</span>
+              <span class="drawer-chat-sub" id="drawer-chat-sub" data-chat-sub>Invite-only · for alliances and friends</span>
+            </span>
+          </span>
+          <span class="chat-badge chat-menu-count" data-chat-badge hidden>0</span>
+        </button>
+        <!-- your alliance(s), and for R5/R4 its requests (built by chat/boot.js) -->
+        <div class="drawer-chat-alliances" id="drawer-chat-alliances"></div>
+        <button type="button" class="drawer-row" data-chat-go="new" hidden><span class="drawer-row-ico" aria-hidden="true">✎</span><span class="drawer-row-text"><span class="drawer-row-label">New chat</span><span class="drawer-row-sub">A friend or a group</span></span></button>
+        <button type="button" class="drawer-row" data-chat-go="friends" hidden><span class="drawer-row-ico" aria-hidden="true">👥</span><span class="drawer-row-text"><span class="drawer-row-label">Friends</span></span><span class="chat-badge drawer-row-badge" hidden>0</span></button>
+        <button type="button" class="drawer-row" data-chat-go="code" hidden><span class="drawer-row-ico" aria-hidden="true">🎟</span><span class="drawer-row-text"><span class="drawer-row-label">I have a code</span><span class="drawer-row-sub">Invite code or alliance join link</span></span></button>
+        <button type="button" class="drawer-row" data-chat-go="settings" hidden><span class="drawer-row-ico" aria-hidden="true">⚙</span><span class="drawer-row-text"><span class="drawer-row-label">Chat account</span><span class="drawer-row-sub">Name, password, sign out</span></span></button>
+        <button type="button" class="drawer-row" data-chat-go="admin" hidden><span class="drawer-row-ico" aria-hidden="true">🛡</span><span class="drawer-row-text"><span class="drawer-row-label">Chat admin</span><span class="drawer-row-sub">Members, alliances, reports</span></span></button>
+      </div>
+      <!-- ART: everything here works without any sign-in, as always -->
+      <div class="drawer-group" role="group" aria-labelledby="drawer-group-art">
+        <h3 class="drawer-group-label" id="drawer-group-art">Art</h3>
+        <button type="button" class="drawer-row" id="drawer-fav-btn" aria-pressed="false"><span class="drawer-row-ico" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></span><span class="drawer-row-text"><span class="drawer-row-label">Favorites</span></span><span class="drawer-row-count" hidden>0</span></button>
+        <button type="button" class="drawer-row" id="drawer-submit-btn"><span class="drawer-row-ico" aria-hidden="true">✚</span><span class="drawer-row-text"><span class="drawer-row-label">Submit art</span><span class="drawer-row-sub">Add your art to the gallery</span></span></button>
+        <!-- wos94: the visitor's own published art, owned by this device's secret token.
+             Hidden until they have any (app.js syncMineTab). -->
+        <button type="button" class="drawer-row" id="drawer-mine-btn" hidden><span class="drawer-row-ico" aria-hidden="true">🎨</span><span class="drawer-row-text"><span class="drawer-row-label">My art</span></span><span class="drawer-row-count">0</span></button>
+        <!-- wos38: the gallery editor's Drafts (app.js syncDraftsTab) -->
+        <button type="button" class="drawer-row" id="drawer-drafts-btn" hidden><span class="drawer-row-ico" aria-hidden="true">📝</span><span class="drawer-row-text"><span class="drawer-row-label">Drafts</span></span><span class="drawer-row-count">0</span></button>
+        <button type="button" class="drawer-row" id="drawer-share-btn"><span class="drawer-row-ico" aria-hidden="true">🔗</span><span class="drawer-row-text"><span class="drawer-row-label">Share Frostline</span><span class="drawer-row-sub">Copy the site link for WoS chat</span></span></button>
+      </div>
+      <section class="drawer-section" data-section="feedback">
+        <button class="drawer-section-head" type="button" aria-expanded="false" aria-controls="drawer-section-feedback">
+          <span class="drawer-section-title">Send Feedback</span>
+          <span class="drawer-section-caret" aria-hidden="true"></span>
+        </button>
+        <div class="drawer-section-body" id="drawer-section-feedback">
+          <form class="feedback-form" id="feedback-form" novalidate>
+            <label class="feedback-field">
+              <span class="feedback-label">Name <span class="feedback-hint">(optional)</span></span>
+              <input type="text" id="feedback-reporter" maxlength="80" autocomplete="off" placeholder="Anonymous">
+            </label>
+            <label class="feedback-field">
+              <span class="feedback-label">What went wrong?</span>
+              <textarea id="feedback-description" rows="4" maxlength="4000" required placeholder="The Save button stays grayed out after I draw a heart…"></textarea>
+            </label>
+            <button type="submit" class="feedback-submit" id="feedback-submit">Send report</button>
+            <div class="feedback-status" id="feedback-status" role="status" aria-live="polite"></div>
+          </form>
+        </div>
+      </section>
+      <!-- the gallery editor's tools (body.editor only) -->
+      <h3 class="drawer-group-label editor-only-label">Editor tools</h3>
       <!-- wos96: ADMIN bug-report inbox. Reports come from the public "Send
            Feedback" form (submit-bug.js: AI triage + Blobs storage); this is
            the read/manage side — monitor, prioritize (severity chips), resolve
@@ -1343,26 +1498,6 @@
           </form>
         </div>
       </section>
-      <section class="drawer-section" data-section="feedback">
-        <button class="drawer-section-head" type="button" aria-expanded="false" aria-controls="drawer-section-feedback">
-          <span class="drawer-section-title">Send Feedback</span>
-          <span class="drawer-section-caret" aria-hidden="true"></span>
-        </button>
-        <div class="drawer-section-body" id="drawer-section-feedback">
-          <form class="feedback-form" id="feedback-form" novalidate>
-            <label class="feedback-field">
-              <span class="feedback-label">Name <span class="feedback-hint">(optional)</span></span>
-              <input type="text" id="feedback-reporter" maxlength="80" autocomplete="off" placeholder="Anonymous">
-            </label>
-            <label class="feedback-field">
-              <span class="feedback-label">What went wrong?</span>
-              <textarea id="feedback-description" rows="4" maxlength="4000" required placeholder="The Save button stays grayed out after I draw a heart…"></textarea>
-            </label>
-            <button type="submit" class="feedback-submit" id="feedback-submit">Send report</button>
-            <div class="feedback-status" id="feedback-status" role="status" aria-live="polite"></div>
-          </form>
-        </div>
-      </section>
       <!-- wos46: Admin-only password rotation. Verify current, then set a new
            one. New password is PBKDF2-hashed and stored in Netlify Blob
            `auth/password` — env var EDITOR_PASSWORD is ignored once set. -->
@@ -1402,6 +1537,8 @@
         <span></span>
         <span></span>
       </span>
+      <!-- wos123: new chat messages / friend requests (chat/chat-ui.js keeps it up to date) -->
+      <span class="chat-badge chat-badge-burger" data-chat-badge hidden>0</span>
     </button>
     <div class="header-inner">
       <div class="title-row">
@@ -1594,6 +1731,7 @@
           <div class="pills" id="lb-pills"></div>
         </div>
         <button class="modal-copy" id="lb-copy">📋 Copy to Clipboard</button>
+        <button class="modal-send" id="lb-send" type="button">💬 Send to a friend</button>
       </div>
     </div>
   </div>
@@ -1835,7 +1973,8 @@
   </script>
   <script src="art.js?v=ds7r2"></script>
   <script src="palette-data.js?v=wos6"></script>
-  <script src="app.js?v=wos122"></script>
+  <script src="app.js?v=wos127"></script>
+  <script type="module" src="chat/boot.js?v=wos127"></script>
   <script>
     /* PWA: register the service worker so the app is installable and runs
        offline. Only on production-like origins (https or localhost). */
