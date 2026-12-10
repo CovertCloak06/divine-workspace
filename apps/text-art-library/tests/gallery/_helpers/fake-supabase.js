@@ -8,8 +8,14 @@
  *   { users: [{ id, username, password, display_name, is_admin, pending }], invites: ['CODE...'],
  *     friends: [['alice', 'bob']], live: true,
  *     hang: ['my_profile'],      // rpc names whose replies never come (from the very start)
+ *     noAnnounceShape: true,     // the live database before the announcements update: no
+ *                                //   leaders_only / new_announcements / last_announced_at in
+ *                                //   my_conversations, no announced_at / announced_by on messages,
+ *                                //   and announce_message, get_announcements, announcement_seen and
+ *                                //   set_who_can_write do not exist (PGRST202)
  *     oldConvoShape: true }      // my_conversations as the live database had it before the
- *                                //   alliance update (no is_alliance / alliance_tag / … fields)
+ *                                //   alliance update (no is_alliance / alliance_tag / … fields);
+ *                                //   implies noAnnounceShape (that database is older still)
  * Then drive "the other people" from the test with window.__fakeChat.as('bob').rpc(...). */
 (() => {
   const seed = window.__FAKE_CHAT_SEED__ || {};
@@ -31,8 +37,21 @@
     loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
     reactions: [],                                         // { message_id, user_id, emoji, created_at }
     log: [],                                               // the group log: { id, conversation_id, actor, action, target, detail, created_at }
+    announceHits: {}, writerHits: {},                      // rate limits: user → times (ms) of announces / "who can write" changes
   };
   window.__fakeChat = db;
+  // the database before the announcements update (and the one before alliances, older still)
+  const noAnnounce = !!(seed.noAnnounceShape || seed.oldConvoShape);
+  const ANNOUNCE_FNS = new Set(['announce_message', 'get_announcements', 'announcement_seen', 'set_who_can_write']);
+  /** rate_limit() in the database: at most `max` in the last `ms` (a refused try is not counted). */
+  const hit = (store, uid, max, ms) => {
+    const now = Date.now();
+    const recent = (store[uid] || []).filter((t) => t > now - ms);
+    store[uid] = recent;
+    if (recent.length >= max) return false;
+    recent.push(now);
+    return true;
+  };
 
   /* ---------- helpers mirroring the SQL helpers ---------- */
   const profileByName = (u) => [...db.profiles.values()].find((p) => p.username === u) || null;
@@ -88,7 +107,8 @@
     if (!isMember(g, uid)) {
       if (membersOf(g).length >= db.cap) throw fail(`The alliance is full (${db.cap} people)`, '54000');
       db.profiles.get(uid).pending = false;
-      db.members.push({ conversation_id: g, user_id: uid, role: 'member', joined_at: iso(), last_read_at: iso() });
+      const t = iso();
+      db.members.push({ conversation_id: g, user_id: uid, role: 'member', joined_at: t, last_read_at: t });
       db.convos.get(g).people_changed_at = iso();
       notify(uid, 'conversations');
     }
@@ -102,9 +122,10 @@
     }
     // the tag taken meanwhile: start without one (the R5 sets it)
     const taken = v.alliance_tag && [...db.convos.values()].some((x) => x.is_alliance && String(x.alliance_tag || '').toUpperCase() === v.alliance_tag.toUpperCase() && (x.alliance_state || 0) === (v.alliance_state || 0));
-    const c = { id: uuid(), is_group: true, is_alliance: true, name: v.alliance_name, alliance_tag: taken ? null : (v.alliance_tag || null), alliance_state: v.alliance_state || null, dm_key: null, created_by: uid, created_at: iso(), last_message_at: null };
+    const c = { id: uuid(), is_group: true, is_alliance: true, name: v.alliance_name, alliance_tag: taken ? null : (v.alliance_tag || null), alliance_state: v.alliance_state || null, dm_key: null, created_by: uid, created_at: iso(), last_message_at: null, leaders_only: false };
     db.convos.set(c.id, c);
-    db.members.push({ conversation_id: c.id, user_id: uid, role: 'owner', joined_at: iso(), last_read_at: iso() });
+    const t = iso();
+    db.members.push({ conversation_id: c.id, user_id: uid, role: 'owner', joined_at: t, last_read_at: t });
     logAction(c.id, uid, 'start', uid, v.alliance_name);
     notify(uid, 'conversations');
     return c.id;
@@ -151,6 +172,7 @@
       pinned_by: m.pinned_by || null,
       reactions: [...groups.values()],
       client_id: m.sender_id === me ? (m.client_id || null) : null,
+      ...(noAnnounce ? {} : { announced_at: m.announced_at || null, announced_by: m.announced_by || null }),
     };
   }
   const canWrite = (cid, me) => {
@@ -259,12 +281,13 @@
       const key = pair(me, p_user).join(':');
       let c = [...db.convos.values()].find((x) => x.dm_key === key);
       if (!c) {
-        c = { id: uuid(), is_group: false, name: null, dm_key: key, created_by: me, created_at: iso(), last_message_at: null };
+        c = { id: uuid(), is_group: false, name: null, dm_key: key, created_by: me, created_at: iso(), last_message_at: null, leaders_only: false };
         db.convos.set(c.id, c);
-        db.members.push({ conversation_id: c.id, user_id: p_user, role: 'member', joined_at: iso(), last_read_at: iso() });
+        const t = iso();
+        db.members.push({ conversation_id: c.id, user_id: p_user, role: 'member', joined_at: t, last_read_at: t });
         notify(p_user, 'conversations');
       }
-      if (!isMember(c.id, me)) db.members.push({ conversation_id: c.id, user_id: me, role: 'member', joined_at: iso(), last_read_at: iso() });
+      if (!isMember(c.id, me)) { const t = iso(); db.members.push({ conversation_id: c.id, user_id: me, role: 'member', joined_at: t, last_read_at: t }); }
       return c.id;
     },
     create_group(me, { p_name, p_members }) {
@@ -275,10 +298,11 @@
       if (!people.length) throw fail('Add at least one friend', '22023');
       if (people.length + 1 > 200) throw fail('A group can have up to 200 people', '22023');
       for (const u of people) if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
-      const c = { id: uuid(), is_group: true, name, dm_key: null, created_by: me, created_at: iso(), last_message_at: null };
+      const c = { id: uuid(), is_group: true, name, dm_key: null, created_by: me, created_at: iso(), last_message_at: null, leaders_only: false };
       db.convos.set(c.id, c);
-      db.members.push({ conversation_id: c.id, user_id: me, role: 'owner', joined_at: iso(), last_read_at: iso() });
-      for (const u of people) { db.members.push({ conversation_id: c.id, user_id: u, role: 'member', joined_at: iso(), last_read_at: iso() }); notify(u, 'conversations'); }
+      let t = iso();
+      db.members.push({ conversation_id: c.id, user_id: me, role: 'owner', joined_at: t, last_read_at: t });
+      for (const u of people) { t = iso(); db.members.push({ conversation_id: c.id, user_id: u, role: 'member', joined_at: t, last_read_at: t }); notify(u, 'conversations'); }
       return c.id;
     },
     add_group_members(me, { p_conversation, p_members }) {
@@ -286,7 +310,8 @@
       for (const u of p_members || []) {
         if (!u || u === me || isMember(p_conversation, u)) continue;
         if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
-        db.members.push({ conversation_id: p_conversation, user_id: u, role: 'member', joined_at: iso(), last_read_at: iso() });
+        const t = iso();
+        db.members.push({ conversation_id: p_conversation, user_id: u, role: 'member', joined_at: t, last_read_at: t });
         logAction(p_conversation, me, 'add', u);
         notify(u, 'conversations');
       }
@@ -504,25 +529,40 @@
         const other = c.is_group ? null : db.profiles.get(dmPartner(c.dm_key, me)) || null;
         const msgs = db.messages.filter((x) => x.conversation_id === c.id);
         const last = msgs[msgs.length - 1];
+        const unread = msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at && !iBlockedThem(me, x.sender_id));
+        // new announcements: announced after your read position, not sent or announced by
+        // you, not from someone you blocked (always none in one-to-one chats)
+        const news = c.is_group ? msgs.filter((x) => x.announced_at && x.announced_at > mine.last_read_at && !x.deleted_at
+          && x.sender_id !== me && x.announced_by !== me && !iBlockedThem(me, x.sender_id)) : [];
+        // for you, in groups: mentions of you and replies to you, plus new announcements — each message once
+        const forMe = c.is_group
+          ? new Set([...unread.filter((x) => (x.mentions || []).includes(me) || db.messages.some((r) => r.id === x.reply_to && r.sender_id === me)).map((x) => x.id),
+            ...news.map((x) => x.id)]).size
+          : unread.length;
+        const announced = msgs.filter((x) => x.announced_at && !x.deleted_at).map((x) => x.announced_at).sort();
         return {
           id: c.id, is_group: c.is_group, name: c.name,
           other_user: other ? other.id : null, other_username: other ? other.username : null, other_display_name: other ? other.display_name : null,
           member_count: membersOf(c.id).length, last_message_at: c.last_message_at,
           last_preview: last ? (last.deleted_at ? 'Message deleted' : last.body === null ? `Shared art: ${last.art_title || 'untitled'}` : last.body.slice(0, 120)) : null,
           last_sender: last ? last.sender_id : null,
-          unread: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at && !iBlockedThem(me, x.sender_id)).length,
+          unread: unread.length,
           my_role: mine.role, created_at: c.created_at,
-          for_me: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at && !iBlockedThem(me, x.sender_id)
-            && (!c.is_group || (x.mentions || []).includes(me) || db.messages.some((r) => r.id === x.reply_to && r.sender_id === me))).length,
+          for_me: forMe,
           my_last_read_at: mine.last_read_at,
           pin_count: msgs.filter((x) => x.pinned_at && !x.deleted_at).length,
           is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag || null, alliance_state: c.alliance_state || null,
           people_changed_at: c.people_changed_at || c.created_at,
           pending_requests: ['owner', 'leader'].includes(mine.role) ? db.joinRequests.filter((r) => r.conversation_id === c.id && r.status === 'pending').length : 0,
+          leaders_only: !!c.leaders_only,
+          new_announcements: news.length,
+          last_announced_at: announced.length ? announced[announced.length - 1] : null,
         };
       }).map((row) => {
-        if (!seed.oldConvoShape) return row;
-        const { is_alliance, alliance_tag, alliance_state, people_changed_at, pending_requests, ...old } = row;   // eslint-disable-line no-unused-vars
+        if (!noAnnounce) return row;
+        const { leaders_only, new_announcements, last_announced_at, ...before } = row;   // eslint-disable-line no-unused-vars
+        if (!seed.oldConvoShape) return before;
+        const { is_alliance, alliance_tag, alliance_state, people_changed_at, pending_requests, ...old } = before;   // eslint-disable-line no-unused-vars
         return old;
       }).sort((a, b) => (b.last_message_at || b.created_at).localeCompare(a.last_message_at || a.created_at));
     },
@@ -539,6 +579,12 @@
         other = dmPartner(c.dm_key, me);
         if (!db.profiles.has(other) || blockedBetween(me, other) || !areFriends(me, other)) throw fail('You can\'t message this member', '42501');
       }
+      // leaders-only chats: members can't write; every owner/R5 and leader/R4 message is an announcement
+      let announce = false;
+      if (c.is_group && c.leaders_only) {
+        if (rankIn(p_conversation, me) < 4) throw fail(c.is_alliance ? 'Only R5/R4 can write here' : 'Only the owner and leaders can write here', '42501');
+        announce = true;
+      }
       const body = String(p_body ?? '').trim() || null;
       const art = p_art_text || null;
       if (!body && !art) throw fail('Write something first', '22023');
@@ -550,12 +596,14 @@
         .map((x) => profileByName(x[1])?.id).filter((u) => u && u !== me && isMember(p_conversation, u)))];
       const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body, art_id: art ? p_art_id : null, art_title: art ? (p_art_title || null) : null, art_text: art, created_at: iso(), deleted_at: null,
         reply_to: p_reply_to, mentions: mentioned.length ? mentioned : null, pinned_at: null, pinned_by: null, client_id: p_client_id };
+      row.announced_at = announce ? row.created_at : null;     // (now() = created_at in the database)
+      row.announced_by = announce ? me : null;
       db.messages.push(row);
       c.last_message_at = row.created_at;
       const mine = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me);
       mine.last_read_at = row.created_at;
       if (other && !isMember(p_conversation, other)) {
-        db.members.push({ conversation_id: p_conversation, user_id: other, role: 'member', joined_at: iso(), last_read_at: new Date(Date.parse(row.created_at) - 1).toISOString() });
+        db.members.push({ conversation_id: p_conversation, user_id: other, role: 'member', joined_at: row.created_at, last_read_at: new Date(Date.parse(row.created_at) - 1).toISOString() });
         notify(other, 'conversations');
       }
       touch(row);
@@ -576,6 +624,60 @@
       if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
       return db.messages.filter((m) => m.conversation_id === p_conversation && m.pinned_at && !m.deleted_at)
         .sort((a, b) => b.pinned_at.localeCompare(a.pinned_at)).slice(0, 20).map((m) => decorate(m, me));
+    },
+    get_announcements(me, { p_conversation }) {
+      if (!isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      return db.messages.filter((m) => m.conversation_id === p_conversation && m.announced_at && !m.deleted_at)
+        .sort((a, b) => b.announced_at.localeCompare(a.announced_at) || b.id - a.id).slice(0, 30).map((m) => decorate(m, me));
+    },
+    announce_message(me, { p_message, p_on = true }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m) throw fail('You are not in this chat', '42501');
+      const c = canWrite(m.conversation_id, me);
+      if (!c.is_group) throw fail('Announcements are only for groups', '22023');
+      if (rankIn(m.conversation_id, me) < 4) throw fail(c.is_alliance ? 'Only R5/R4 can announce' : 'Only the group\'s owner or leaders can announce', '42501');
+      if (p_on ?? true) {
+        if (m.deleted_at) throw fail('That message was deleted', '22023');
+        if (m.announced_at) return;                                   // already: costs nothing
+        if (!hit(db.announceHits, me, 10, 86400000)) throw fail('Up to 10 announcements a day — try again later', '54000');
+        Object.assign(m, { announced_at: iso(), announced_by: me });
+      } else {
+        if (!m.announced_at) return;
+        // nobody undoes the announcement of an equal or higher rank (one whose announcer left: anyone)
+        if (m.announced_by && m.announced_by !== me && rankIn(m.conversation_id, me) <= rankIn(m.conversation_id, m.announced_by)) {
+          throw fail('You can only undo your own announcements', '42501');
+        }
+        Object.assign(m, { announced_at: null, announced_by: null });
+      }
+      touch(m);                                                       // renumbered; msg_seq moves too
+    },
+    announcement_seen(me, { p_message }) {
+      requireMember(me);
+      const m = db.messages.find((x) => x.id === p_message);
+      if (!m || !isMember(m.conversation_id, me)) throw fail('You are not in this chat', '42501');
+      requireRank(m.conversation_id, me, 4);
+      if (!m.announced_at || m.deleted_at) throw fail('That is not an announcement any more', '22023');
+      const nameKey = (r) => String(r.display_name || r.username || '').toLowerCase();
+      // the sender and the announcer are left out; so is anyone who joined after it was posted
+      return membersOf(m.conversation_id)
+        .filter((x) => x.user_id !== m.sender_id && x.user_id !== m.announced_by && x.joined_at <= m.announced_at)
+        .map((x) => {
+          const p = db.profiles.get(x.user_id);
+          return { user_id: x.user_id, username: p?.username ?? null, display_name: p?.display_name ?? null, role: x.role,
+            seen: x.last_read_at >= m.announced_at && x.last_read_at > x.joined_at };
+        })
+        .sort((a, b) => (b.seen - a.seen) || nameKey(a).localeCompare(nameKey(b)));
+    },
+    set_who_can_write(me, { p_conversation, p_leaders_only }) {
+      requireRank(p_conversation, me, 5);
+      const c = db.convos.get(p_conversation);
+      const v = !!p_leaders_only;
+      if (!!c.leaders_only === v) return;                             // no change: no log, no notice, no cost
+      if (!hit(db.writerHits, me, 10, 3600000)) throw fail('Too many tries — please wait a while and try again', '54000');
+      c.leaders_only = v;
+      logAction(p_conversation, me, 'writers', null, !v ? 'Everyone can write' : c.is_alliance ? 'Only R5/R4 can write' : 'Only the owner and leaders can write');
+      for (const x of membersOf(p_conversation)) if (x.user_id !== me) notify(x.user_id, 'conversations');
     },
     message_reactors(me, { p_message }) {
       const m = db.messages.find((x) => x.id === p_message);
@@ -624,7 +726,7 @@
         if (!db.convos.get(m.conversation_id)?.is_group || mine < 4 || theirs >= mine) throw fail('You can only delete your own messages', '42501');
         logAction(m.conversation_id, me, 'delete', m.sender_id, (m.body || '') + (m.art_text ? `${m.body ? '\n' : ''}🎨 ${m.art_title || 'Art'}` : ''));
       }
-      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
+      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null, announced_at: null, announced_by: null });
       db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
       touch(m);
       touchReplies(m.id);
@@ -687,7 +789,7 @@
       requireAdmin(me);
       const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
       if (m) {
-        Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
+        Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null, announced_at: null, announced_by: null });
         db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
         touch(m);
         touchReplies(m.id);
@@ -703,7 +805,7 @@
     db.calls.push({ uid, name, args });
     const injected = db.failNext.get(name);
     if (injected) { db.failNext.delete(name); throw fail(injected.message, injected.code || 'P0001'); }
-    const fn = RPC[name];
+    const fn = noAnnounce && ANNOUNCE_FNS.has(name) ? null : RPC[name];
     if (!fn) throw fail(`Could not find the function public.${name}`, 'PGRST202');
     if (!uid) throw fail(`permission denied for function ${name}`, '42501');
     return fn(uid, args || {});
@@ -870,7 +972,8 @@
         return reply(200, { ok: true, username });
       }
       if (inv.group_id && db.convos.get(inv.group_id)?.is_group && !isMember(inv.group_id, id)) {
-        db.members.push({ conversation_id: inv.group_id, user_id: id, role: 'member', joined_at: iso(), last_read_at: iso() });
+        const t = iso();
+        db.members.push({ conversation_id: inv.group_id, user_id: id, role: 'member', joined_at: t, last_read_at: t });
       }
       return reply(200, { ok: true, username });
     }
@@ -892,7 +995,11 @@
       for (const m of db.members.filter((x) => x.user_id === target)) removeMembership(m.conversation_id, target);
       db.friendships = db.friendships.filter((f) => f.a !== target && f.b !== target);
       db.blocks = db.blocks.filter((b) => b.blocker !== target && b.blocked !== target);
-      for (const m of db.messages) if (m.sender_id === target) m.sender_id = null;
+      // like the foreign keys (on delete set null): nothing is renumbered, no signal goes out
+      for (const m of db.messages) {
+        if (m.sender_id === target) m.sender_id = null;
+        if (m.announced_by === target) m.announced_by = null;
+      }
       db.profiles.delete(target);
       db.users.delete(target);
       return reply(200, { ok: true });
