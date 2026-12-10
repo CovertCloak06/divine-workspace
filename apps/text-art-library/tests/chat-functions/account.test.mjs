@@ -21,7 +21,17 @@ function fakeSupabase({ key = SECRET } = {}) {
       ['EXPIRED1', { use_count: 0, max_uses: 1, revoked_at: null, expires_at: '2020-01-01T00:00:00Z' }],
       ['TEAMCODE', { use_count: 3, max_uses: 25, revoked_at: null, expires_at: null }],
       ['TEAMFULL', { use_count: 25, max_uses: 25, revoked_at: null, expires_at: null }],
+      ['JOINLINK', { use_count: 2, max_uses: 100, revoked_at: null, expires_at: null, kind: 'join' }],
+      ['STARTICE', { use_count: 0, max_uses: 1, revoked_at: null, expires_at: null, kind: 'alliance' }],
     ]),
+    // what chat_link_info answers (only live join / "New alliance" codes)
+    links: new Map([
+      ['JOINLINK', { kind: 'join', name: 'Wolves', tag: 'iCe', state: 1234, approval: true }],
+      ['STARTICE', { kind: 'alliance', name: 'Bears', tag: null, state: null, approval: false }],
+    ]),
+    hits: [],          // edge_hit buckets asked for
+    deny: null,        // a bucket prefix edge_hit refuses (a rate limit reached)
+    limitsDown: false, // edge_hit itself failing
     profiles: new Map([
       [ADMIN, { id: ADMIN, username: 'alice', is_admin: true }],
       [MEMBER, { id: MEMBER, username: 'bob', is_admin: false }],
@@ -40,6 +50,12 @@ function fakeSupabase({ key = SECRET } = {}) {
     const headers = new Headers(init.headers || {});
     const method = (init.method || 'GET').toUpperCase();
     db.calls.push({ method, path: u.pathname + u.search, headers, body: init.body });
+    if (u.pathname === '/rest/v1/rpc/edge_hit') {
+      const b = JSON.parse(init.body);
+      db.hits.push(b);
+      if (db.limitsDown) return reply(500, { msg: 'down' });
+      return reply(200, !(db.deny && b.p_bucket.startsWith(db.deny)));
+    }
     if (db.failNext) { const f = db.failNext; db.failNext = null; if (f === 'throw') throw new Error('network down'); return reply(f, { msg: 'upstream error' }); }
     assert.equal(u.origin, BASE, 'only talks to the project');
     if (u.pathname === '/auth/v1/user') {
@@ -51,6 +67,10 @@ function fakeSupabase({ key = SECRET } = {}) {
     if (key.startsWith('sb_')) assert.equal(headers.get('Authorization'), null, 'new keys never go on Authorization');
     else assert.equal(headers.get('Authorization'), `Bearer ${key}`, 'legacy keys also go on Authorization');
     const eq = (name) => { const v = u.searchParams.get(name); return v?.startsWith('eq.') ? v.slice(3) : null; };
+    if (u.pathname === '/rest/v1/rpc/chat_link_info') {
+      const info = db.links.get(JSON.parse(init.body).p_code);
+      return reply(200, info ? [info] : []);
+    }
     if (u.pathname === '/rest/v1/invites') {
       const row = db.invites.get(eq('code'));
       return reply(200, row ? [row] : []);
@@ -264,4 +284,72 @@ test('bad requests and upstream failures get plain answers', async () => {
   sb2.db.failNext = 500;
   const r2 = await call({ action: 'signup', invite: 'GOODCODE', username: 'gina', password: 'longenough' }, { sb: sb2 });
   assert.equal(r2.res.status, 503);
+});
+
+/* ---------------- alliances: link info, join codes, rate limits ---------------- */
+
+function postFrom(body, ip) {
+  return new Request(`${BASE}/functions/v1/chat-account`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': ip, 'x-forwarded-for': `${ip}, 10.0.0.1` },
+    body: JSON.stringify(body),
+  });
+}
+
+test('link info names the alliance of a live join link — and says nothing about anything else', async () => {
+  const { res, data } = await call({ action: 'link_info', code: 'join-link' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(data, { ok: true, kind: 'join', name: 'Wolves', tag: 'iCe', state: 1234, approval: true });
+  for (const code of ['GOODCODE', 'NOPE9999', 'bad']) {
+    const r = await call({ action: 'link_info', code });
+    assert.equal(r.res.status, 404, code);
+    assert.match(r.data.error, /doesn’t work any more/);
+    assert.equal(Object.keys(r.data).length, 1, 'one plain refusal, nothing else');
+  }
+});
+
+test('a join link signs up only from the join screen (join: true) and needs an in-game name', async () => {
+  const old = await call({ action: 'signup', invite: 'JOINLINK', username: 'nina', password: 'longenough', displayName: 'Nina' });
+  assert.equal(old.res.status, 400);
+  assert.match(old.data.error, /Open the join link/);
+  const noName = await call({ action: 'signup', invite: 'JOINLINK', username: 'nina', password: 'longenough', join: true });
+  assert.equal(noName.res.status, 400);
+  assert.equal(noName.data.field, 'displayName');
+  const ok = await call({ action: 'signup', invite: 'JOINLINK', username: 'nina', password: 'longenough', displayName: 'Nina', join: true });
+  assert.equal(ok.res.status, 200, JSON.stringify(ok.data));
+  const start = await call({ action: 'signup', invite: 'STARTICE', username: 'olaf', password: 'longenough', displayName: 'Olaf', join: true });
+  assert.equal(start.res.status, 200, JSON.stringify(start.data));
+});
+
+test('rate limits: per connection (hashed, never the address itself) and per code; checked before anything else', async () => {
+  const sb = fakeSupabase();
+  const r = await handle(postFrom({ action: 'signup', invite: 'GOODCODE', username: 'pia', password: 'longenough' }, '203.0.113.9'), ENV, sb.fetchFn);
+  assert.equal(r.status, 200);
+  const buckets = sb.db.hits.map((h) => h.p_bucket);
+  assert.ok(buckets.some((b) => b.startsWith('su:')) && buckets.some((b) => b.startsWith('sd:')) && buckets.includes('sc:GOODCODE'), buckets.join(' '));
+  assert.ok(buckets.every((b) => !b.includes('203.0.113.9')), 'no address is ever sent or stored');
+  // the same connection on another call lands in the same bucket; another connection doesn't
+  const sb2 = fakeSupabase();
+  await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '203.0.113.9'), ENV, sb2.fetchFn);
+  await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '203.0.113.9'), ENV, sb2.fetchFn);
+  await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '198.51.100.7'), ENV, sb2.fetchFn);
+  const li = sb2.db.hits.map((h) => h.p_bucket);
+  assert.equal(li[0], li[1]);
+  assert.notEqual(li[0], li[2]);
+  // over the limit: refused, and no account attempt or username check happens
+  const sb3 = fakeSupabase();
+  sb3.db.deny = 'su:';
+  const over = await handle(postFrom({ action: 'signup', invite: 'GOODCODE', username: 'alice', password: 'longenough' }, '203.0.113.9'), ENV, sb3.fetchFn);
+  assert.equal(over.status, 429);
+  assert.ok(!sb3.db.calls.some((c) => c.path.startsWith('/rest/v1/profiles') || c.path.startsWith('/auth/v1/admin')), 'no username probe past the limit');
+  const sb4 = fakeSupabase();
+  sb4.db.deny = 'li:';
+  assert.equal((await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '203.0.113.9'), ENV, sb4.fetchFn)).status, 429);
+});
+
+test('if the limits can\'t be checked, sign-ups still work', async () => {
+  const sb = fakeSupabase();
+  sb.db.limitsDown = true;
+  const { res } = await call({ action: 'signup', invite: 'GOODCODE', username: 'quin', password: 'longenough' }, { sb });
+  assert.equal(res.status, 200);
 });

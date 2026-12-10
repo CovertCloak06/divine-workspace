@@ -876,6 +876,16 @@
     body.btn-shape-pill .modal-close { border-radius: 999px !important; }
   </style>
 
+  <!-- wos125: an alliance join link (#join=CODE) — take the code out of the address bar
+       BEFORE anything else (error reporting included) can see it; chat/boot.js picks it up. -->
+  <script>
+    (function () {
+      var m = /(?:^#|[#&])join=([A-Za-z0-9-]{8,9})/.exec(location.hash || '');
+      if (!m) return;
+      try { sessionStorage.setItem('frostline:join', m[1].replace('-', '').toUpperCase()); } catch (e) { /* storage blocked */ }
+      try { history.replaceState(history.state, '', location.pathname + location.search); } catch (e) { /* old browser */ }
+    })();
+  </script>
   <!-- Sentry (per handoff spec) -->
   <script
     src="https://js.sentry-cdn.com/fba278ff873cc085e61605613d505c18.min.js"
@@ -883,9 +893,26 @@
   <script>
     if (window.Sentry && Sentry.onLoad) {
       Sentry.onLoad(function () {
+        // never send a join code (in case one was typed into the address bar later)
+        var scrub = function (v) { return typeof v === 'string' ? v.replace(/join=[A-Za-z0-9-]+/g, 'join=…') : v; };
+        var clean = function (ev) {
+          try {
+            if (ev && ev.request && ev.request.url) ev.request.url = scrub(ev.request.url);
+            if (ev && ev.transaction) ev.transaction = scrub(ev.transaction);
+            if (ev && ev.breadcrumbs) ev.breadcrumbs.forEach(function (b) { if (b && b.data) { b.data.to = scrub(b.data.to); b.data.from = scrub(b.data.from); b.data.url = scrub(b.data.url); } if (b) b.message = scrub(b.message); });
+          } catch (e) { /* send as is */ }
+          return ev;
+        };
         Sentry.init({
           dsn: "https://fba278ff873cc085e61605613d505c18@o4509789486710784.ingest.us.sentry.io/4511452288581632",
           tracesSampleRate: 0.1,
+          beforeSend: clean,
+          beforeSendTransaction: clean,
+          beforeBreadcrumb: function (b) {
+            if (b && b.data) { b.data.to = scrub(b.data.to); b.data.from = scrub(b.data.from); b.data.url = scrub(b.data.url); }
+            if (b) b.message = scrub(b.message);
+            return b;
+          },
         });
       });
     }

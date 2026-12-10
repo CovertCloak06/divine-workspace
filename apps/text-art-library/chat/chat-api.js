@@ -135,14 +135,30 @@ export class ChatApi extends EventTarget {
     return this.loadProfile();
   }
 
-  /** Join with an invite code, then sign straight in. */
-  async signUp({ invite, username, password, displayName }) {
+  /** What a join link / "New alliance" code is for: { kind, name, tag, state, approval },
+   *  or null when it doesn't work (one plain answer for every reason). */
+  async linkInfo(code) {
+    const res = await this.fetch(ACCOUNT_FN, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY },
+      body: JSON.stringify({ action: 'link_info', code: normInvite(code) }),
+    });
+    let body = null;
+    try { body = await res.json(); } catch { /* not JSON */ }
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(body?.error || 'Chat could not be reached — try again');
+    return body;
+  }
+
+  /** Join with an invite code, then sign straight in. `join`: an alliance link or "New
+   *  alliance" code from the join screen. */
+  async signUp({ invite, username, password, displayName, join = false }) {
     const res = await this.fetch(ACCOUNT_FN, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY },
       body: JSON.stringify({
         action: 'signup', invite: normInvite(invite), username: normUsername(username),
-        password, displayName: String(displayName ?? '').trim(),
+        password, displayName: String(displayName ?? '').trim(), ...(join ? { join: true } : {}),
       }),
     });
     let body = null;
@@ -190,6 +206,8 @@ export class ChatApi extends EventTarget {
       : await call;
     if (error) {
       if (isAuthError(error) && this.user) this.emit('auth-problem', error);
+      // the account is waiting to be let into an alliance: the app shows the waiting screen
+      if (/waiting for an r5\/r4/i.test(String(error.message ?? '')) && this.user) this.emit('waiting', error);
       throw error;
     }
     return data;
@@ -254,7 +272,35 @@ export class ChatApi extends EventTarget {
   }
   setDisplayName(name) { return this.rpc('set_display_name', { p_name: name }); }
 
+  // ---- alliances: joining ----
+  /** Use a join link or "New alliance" code while signed in: { status: 'member'|'waiting'|'owner', conversation_id }. */
+  requestJoin(code) { return this.rpc('request_join', { p_code: normInvite(code) }).then((r) => (Array.isArray(r) ? r[0] : r) || null); }
+  cancelJoin(conversationId) { return this.rpc('cancel_join_request', { p_conversation: conversationId }); }
+  myJoinRequests() { return this.rpc('my_join_requests').then((r) => r || []); }
+
+  // ---- alliances: R5/R4 ----
+  joinRequests(conversationId) { return this.rpc('group_join_requests', { p_conversation: conversationId }).then((r) => r || []); }
+  /** Approve (accept) or decline; userIds null = everyone waiting. Resolves how many. */
+  decideJoin(conversationId, userIds, accept) {
+    return this.rpc('decide_join_requests', { p_conversation: conversationId, p_users: userIds, p_accept: !!accept });
+  }
+  joinLink(conversationId) { return this.rpc('get_join_link', { p_conversation: conversationId }).then((r) => (Array.isArray(r) ? r[0] : r) || null); }
+  /** days 0 = until stopped. */
+  makeJoinLink(conversationId, people, days, approval = true) {
+    return this.rpc('make_join_link', { p_conversation: conversationId, p_people: people, p_days: days, p_approval: !!approval });
+  }
+  stopJoinLink(conversationId) { return this.rpc('stop_join_link', { p_conversation: conversationId }); }
+  setAllianceTag(conversationId, tag, state) {
+    return this.rpc('set_alliance_tag', { p_conversation: conversationId, p_tag: tag || null, p_state: state || null });
+  }
+
   // ---- admin ----
+  createAlliance(name, tag, state) { return this.rpc('admin_create_alliance', { p_name: name, p_tag: tag || null, p_state: state || null }); }
+  alliances() { return this.rpc('admin_list_alliances').then((r) => r || []); }
+  setOwner(conversationId, userId) { return this.rpc('admin_set_owner', { p_conversation: conversationId, p_user: userId }); }
+  adminRemoveFromGroup(conversationId, userId) { return this.rpc('admin_remove_from_group', { p_conversation: conversationId, p_user: userId }); }
+  stopAlliance(conversationId) { return this.rpc('admin_stop_alliance', { p_conversation: conversationId }); }
+
   createInvite(note, days, maxUses = 1, groupId = null) {
     return this.rpc('admin_create_invite', { p_note: note || null, p_days: days, p_max_uses: maxUses, p_group: groupId });
   }
