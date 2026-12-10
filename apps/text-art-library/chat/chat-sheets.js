@@ -1,12 +1,13 @@
 // Frostline chat — the sheets that slide up over a conversation: what you can do with a
-// message (react, reply, copy, pin…), who reacted, the chat's pinned messages, and the
-// 🎨 art drawer for sending gallery art without leaving the chat.
+// message (react, reply, copy, pin, announce…), who reacted, and the 🎨 art drawer for
+// sending gallery art without leaving the chat. (The 📣/📌 sheet and "Seen by" live in
+// chat-board.js.)
 import { REACTIONS, friendlyError } from './chat-api.js';
-import { h, clear, nameOf, nameColor, messageTime } from './chat-dom.js';
-import { wosArt } from './chat-message.js';
+import { h, clear, nameOf } from './chat-dom.js';
 import { recentArt } from './chat-store.js';
 
-function sheetHead(title, done) {
+/** A sheet's title row with its × button. */
+export function sheetHead(title, done) {
   return h('div', { class: 'chat-sheet-head' },
     h('h3', { class: 'chat-sheet-title', text: title }),
     h('button', { class: 'chat-icon-btn chat-sheet-close', type: 'button', 'aria-label': 'Close', title: 'Close', onclick: () => done(null) },
@@ -15,9 +16,10 @@ function sheetHead(title, done) {
 
 /**
  * The message menu. Resolves { action, emoji? } or null.
- * opts: { mine, canPin, canWrite }
+ * opts: { mine, canPin, canWrite (react), canReply (defaults to canWrite; false for members
+ *   of a leaders-only chat), canModDelete, canAnnounce, canUndoAnnounce, canSeeSeen }
  */
-export function messageSheet(app, m, { mine, canPin, canWrite, canModDelete = false }) {
+export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModDelete = false, canAnnounce = false, canUndoAnnounce = false, canSeeSeen = false }) {
   return app.openSheet((done) => {
     const myEmoji = (m.reactions || []).find((r) => r.me)?.e || null;
     const bar = h('div', { class: 'cm-react-bar', role: 'group', 'aria-label': 'React' },
@@ -30,10 +32,13 @@ export function messageSheet(app, m, { mine, canPin, canWrite, canModDelete = fa
       h('span', { class: 'chat-sheet-icon', 'aria-hidden': 'true', text: icon }), h('span', { text: label }));
     const has = (m.reactions || []).length > 0;
     const items = [
-      canWrite ? item('↩', 'Reply', 'reply') : null,
+      (canReply ?? canWrite) ? item('↩', 'Reply', 'reply') : null,
       m.art_text ? item('📋', 'Copy for WoS', 'copyArt') : null,
       m.body ? item('📄', 'Copy text', 'copy') : null,
       canPin ? item('📌', m.pinned_at ? 'Unpin' : 'Pin to the top of the chat', m.pinned_at ? 'unpin' : 'pin') : null,
+      canAnnounce ? item('📣', 'Announce', 'announce') : null,
+      canUndoAnnounce ? item('📣', 'Undo announcement', 'unannounce') : null,
+      canSeeSeen ? item('👁', 'Seen by…', 'seen') : null,
       has ? item('👀', 'See who reacted', 'reactors') : null,
       mine ? item('🗑', 'Delete for everyone', 'delete', 'danger') : null,
       !mine && canModDelete ? item('🗑', 'Delete (as leader)', 'delete', 'danger') : null,
@@ -69,46 +74,6 @@ export function reactorsSheet(app, m) {
     }).catch((e) => { clear(list).append(h('p', { class: 'chat-error', text: friendlyError(e) })); });
     return { body: [sheetHead('Reactions', done), list] };
   }, { label: 'Who reacted' });
-}
-
-/**
- * The chat's pinned messages. Resolves { action: 'goto'|'unpin', id } or null.
- * Pinned art is the alliance's "art kit": copy it for WoS right here.
- */
-export function pinsSheet(app, { convoId, canPin, isGroup, senderName }) {
-  return app.openSheet((done) => {
-    const list = h('div', { class: 'chat-pins', text: 'Loading…' });
-    app.api.pins(convoId).then((rows) => {
-      clear(list);
-      if (!rows.length) { list.append(h('p', { class: 'chat-dim', text: 'Nothing is pinned any more.' })); return; }
-      for (const m of rows) {
-        if (m.sender_id && m.sender_id !== app.me.id && app.blockedIds.has(m.sender_id)) {
-          list.append(h('div', { class: 'chat-pin' }, h('span', { class: 'cm-deleted', text: 'Pinned message from someone you blocked' })));
-          continue;
-        }
-        const copyBtn = m.art_text ? h('button', { class: 'chat-btn small cm-art-copy', type: 'button', text: '📋 Copy for WoS' }) : null;
-        copyBtn?.addEventListener('click', () => app.copyArtForWos(m, copyBtn));
-        list.append(h('div', { class: 'chat-pin' },
-          h('div', { class: 'chat-pin-head' },
-            h('span', { class: 'chat-pin-who', text: senderName(m), style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null }),
-            h('span', { class: 'chat-dim', text: ` · ${messageTime(m.created_at)}` })),
-          m.body ? h('div', { class: 'chat-pin-text', text: m.body }) : null,
-          m.art_text ? h('div', { class: 'cm-art-title', text: `🎨 ${m.art_title || 'Art'}` }) : null,
-          m.art_text ? wosArt(m.art_text) : null,
-          h('div', { class: 'cm-art-actions' },
-            copyBtn,
-            h('button', { class: 'chat-btn small', type: 'button', text: 'Show in chat', onclick: () => done({ action: 'goto', id: Number(m.id) }) }),
-            canPin ? h('button', { class: 'chat-btn small', type: 'button', text: 'Unpin', onclick: () => done({ action: 'unpin', id: Number(m.id) }) }) : null)));
-      }
-    }).catch((e) => { clear(list).append(h('p', { class: 'chat-error', text: friendlyError(e) })); });
-    return {
-      body: [
-        sheetHead('📌 Pinned', done),
-        isGroup ? h('p', { class: 'chat-dim chat-pins-hint', text: 'Pinned art is your group’s art kit — copy it for WoS any time.' }) : null,
-        list,
-      ],
-    };
-  }, { label: 'Pinned messages', cls: 'is-tall' });
 }
 
 const PAGE = 40;

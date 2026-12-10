@@ -1,9 +1,16 @@
 // Frostline chat — how one message looks: the bubble, the message it replies to,
-// @mentions, reactions, pins, and shared art drawn like the WoS chat bubble.
-// Everything a member typed goes on the page with textContent (never as HTML).
+// @mentions, reactions, pins, announcements (📣 cards), and shared art drawn like the
+// WoS chat bubble. Everything a member typed goes on the page with textContent (never as HTML).
 import { h, nameOf, nameColor, messageTime, rankChip } from './chat-dom.js';
 
 const MENTION_RE = /@([A-Za-z0-9_]{3,20})/g;
+
+/** A short line for "replying to …", the top bar and the 📣/📌 sheet. */
+export function previewOf(m) {
+  if (m.deleted_at) return 'Message deleted';
+  if (m.body) return m.body.length > 90 ? `${m.body.slice(0, 90)}…` : m.body;
+  return `🎨 ${m.art_title || 'Art'}`;
+}
 
 /** Message text with "@username" of people in this chat picked out (yours stands out). */
 export function bodyText(text, { usernames, myUsername }) {
@@ -137,10 +144,34 @@ function artBlock(m, ctx) {
       canOpen ? h('button', { class: 'chat-btn small', type: 'button', text: 'Open in gallery', onclick: (e) => { e.stopPropagation(); ctx.openInGallery(m.art_id); } }) : null));
 }
 
+/** "📣 Announcement", or "📣 Announced by NAME" when someone else announced it and is
+ *  still in the chat (an announcer who left, or whose account is gone, is not named). */
+function announceHead(m, ctx) {
+  const by = m.announced_by && m.announced_by !== m.sender_id && ctx.nameOfId ? ctx.nameOfId(m.announced_by) : null;
+  return h('div', { class: 'cm-announce-head' }, by ? ['📣 Announced by ', h('bdi', { text: by })] : '📣 Announcement');
+}
+
+/** Under an announcement: 📋 Copy for WoS (its exact text) and, for R5/R4, 👁 Seen by…. */
+function announceActions(m, ctx) {
+  const btns = [];
+  if (m.body && ctx.copyForWos) {
+    const copy = h('button', { class: 'chat-btn small cm-announce-copy', type: 'button', text: m.art_text ? '📋 Copy text' : '📋 Copy for WoS' });
+    copy.addEventListener('click', (e) => { e.stopPropagation(); ctx.copyForWos(m, copy); });
+    btns.push(copy);
+  }
+  if (ctx.canSeeSeen && ctx.canSeeSeen(m)) {
+    btns.push(h('button', { class: 'chat-btn small cm-announce-seen', type: 'button', text: '👁 Seen by…', onclick: (e) => { e.stopPropagation(); ctx.onSeen(m); } }));
+  }
+  return btns.length ? h('div', { class: 'cm-announce-actions' }, btns) : null;
+}
+
 /**
- * One message. ctx: { me, myUsername, isGroup, usernames:Set, blockedIds:Set, senderOf(m),
+ * One message. ctx: { me, myUsername, isGroup, isAlliance, leadersOnly, usernames:Set,
+ *   blockedIds:Set, senderOf(m), roleOf(uid), nameOfId(uid) → name|null (members only),
  *   onOpen(m), onReact(m, emoji|null), onReactors(m), onQuote(id), onReply(m),
- *   copyArt(m, btn), canOpenPiece(id), openInGallery(id) }
+ *   copyArt(m, btn), copyForWos(m, btn), canSeeSeen(m), onSeen(m),
+ *   canOpenPiece(id), openInGallery(id) }
+ * leadersOnly: every leader message is an announcement there, so cards skip the 📣 head.
  */
 export function messageEl(m, prev, ctx) {
   const mine = m.sender_id === ctx.me;
@@ -152,19 +183,23 @@ export function messageEl(m, prev, ctx) {
     && ((Array.isArray(m.mentions) && m.mentions.includes(ctx.me)) || (m.reply_sender_id === ctx.me && !m.reply_deleted));
   const bubble = h('div', { class: 'cm-bubble' });
   const live = !m.deleted_at && !blocked;
+  const ann = live && !!m.announced_at;
   if (m.deleted_at) bubble.append(h('span', { class: 'cm-deleted', text: 'Message deleted' }));
   else if (blocked) bubble.append(h('span', { class: 'cm-deleted', text: 'Message from someone you blocked' }));
   else {
+    if (ann && !ctx.leadersOnly) bubble.append(announceHead(m, ctx));
     if (m.reply_to || m.reply_deleted) bubble.append(quoteEl(m, ctx));
     if (m.body) bubble.append(bodyText(m.body, ctx));
     if (m.art_text) bubble.append(artBlock(m, ctx));
+    const actions = ann ? announceActions(m, ctx) : null;
+    if (actions) bubble.append(actions);
   }
   const sender = ctx.senderOf(m);
   const meta = h('div', { class: 'cm-meta' },
     live && m.pinned_at ? h('span', { class: 'cm-pin-mark', title: 'Pinned', 'aria-label': 'Pinned', text: '📌 ' }) : null,
     messageTime(m.created_at));
   const el = h('div', {
-    class: `cm-msg ${mine ? 'mine' : 'theirs'}${m.art_text && live ? ' has-art' : ''}${forMe ? ' for-me' : ''}${sameRun ? ' same-run' : ''}`,
+    class: `cm-msg ${mine ? 'mine' : 'theirs'}${m.art_text && live ? ' has-art' : ''}${ann ? ' is-announce' : ''}${forMe ? ' for-me' : ''}${sameRun ? ' same-run' : ''}`,
     dataset: { id: String(m.id) },
   },
   showName ? h('div', { class: 'cm-sender', style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null },
@@ -177,7 +212,8 @@ export function messageEl(m, prev, ctx) {
     bubble.setAttribute('tabindex', '0');
     bubble.setAttribute('role', 'group');
     bubble.setAttribute('aria-roledescription', 'message');
-    bubble.setAttribute('aria-label', `${mine ? 'You' : nameOf(sender)} — press Enter to react, reply and more`);
+    const who = mine ? 'You' : nameOf(sender);
+    bubble.setAttribute('aria-label', `${ann ? `Announcement from ${who}` : who} — press Enter to react, reply and more`);
     const open = () => ctx.onOpen(m);
     bubble.addEventListener('click', open);
     bubble.addEventListener('contextmenu', (e) => { e.preventDefault(); open(); });

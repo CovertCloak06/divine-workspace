@@ -33,7 +33,8 @@ async function open(opts, el = null) {
 /* ---------- the menu (☰): what the chat part shows, for who ----------
  * One writer: paintMenu(). At page load it knows only whether this device has a saved
  * chat login; after that it follows the 'frostline:chat-state' event that chat-ui.js
- * sends once it knows more (signed in as …, waiting, admin, alliances, counts). */
+ * sends once it knows more (signed in as …, waiting, admin, alliances with their counts
+ * for you — new announcements included — "a new announcement" and requests waiting). */
 const SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info']);
 const rowOf = (go) => document.querySelector(`#drawer-sections [data-chat-go="${go}"]`);
 const count = (n) => (n > 99 ? '99+' : String(n));
@@ -121,7 +122,7 @@ function paintMenu(d = {}) {
       if (!a || typeof a.id !== 'string') continue;
       const tag = typeof a.tag === 'string' ? a.tag.slice(0, 3) : '';
       const title = String(a.title || 'Alliance');
-      box.append(menuRow({ go: 'alliance', id: a.id, ico: tag || '🛡', isTag: !!tag, label: title, sub: 'Alliance chat', badge: num(a.forMe) }));
+      box.append(menuRow({ go: 'alliance', id: a.id, ico: tag || '🛡', isTag: !!tag, label: title, sub: num(a.announce) ? '📣 New announcement' : 'Alliance chat', badge: num(a.forMe) }));
       if (a.leader) {
         box.append(menuRow({ go: 'alliance-info', id: a.id, ico: '📋', label: 'Requests & join link', sub: title, badge: num(a.pending) }));
       }

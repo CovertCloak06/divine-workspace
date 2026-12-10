@@ -3,7 +3,7 @@
 // Conversation screens live in chat-convo.js; friends, settings, admin and sharing art
 // live in chat-people.js.
 import { ChatApi, loadLibrary, friendlyError, isAuthError, normInvite, USERNAME_RE, hasSavedSession } from './chat-api.js';
-import { h, clear, add, avatar, nameOf, shortTime, field, busy, rankOf } from './chat-dom.js';
+import { h, clear, add, avatar, nameOf, shortTime, field, busy, rankOf, copyText } from './chat-dom.js';
 import { conversationScreen, conversationInfoScreen } from './chat-convo.js';
 import { friendsScreen, newChatScreen, settingsScreen, shareScreen, adminScreen } from './chat-people.js';
 import { Outbox, drafts, recentArt } from './chat-store.js';
@@ -473,10 +473,20 @@ export class ChatApp {
   }
 
   incomingCount() { return this.friends.filter((f) => f.status === 'pending' && f.incoming).length; }
-  /** What is meant for you: everything in one-to-one chats; in groups only @mentions of
-   *  you and replies to you (group chatter alone never adds to the count). */
+  /** What is meant for you: everything in one-to-one chats; in groups @mentions of you,
+   *  replies to you and new announcements (the database counts each message once, in
+   *  for_me); group chatter alone never adds to the count. */
   forMeCount() { return this.convos.reduce((n, c) => n + Number(c.for_me ?? c.unread ?? 0) + Number(c.pending_requests || 0), 0); }
+  /** Group chatter that is not for you (no mention, reply or new announcement): a quiet dot. */
   quietUnread() { return this.convos.some((c) => c.unread && !Number(c.for_me ?? c.unread)); }
+
+  /** May I write in this chat? One-to-one: only while friends. A group: yes, unless only
+   *  the owner/R5 and leaders/R4 write there and I am a member. */
+  mayWrite(c) {
+    if (!c) return false;
+    if (!c.is_group) return !!c.other_user && this.friendStatus(c.other_user) === 'friend';
+    return !(c.leaders_only && rankOf(c.my_role) < 4);
+  }
 
   /** The calm badge: the menu button (☰) and Chat inside the menu count only what is
    *  meant for you. Group chatter shows as a quiet dot on Chat inside the menu, nowhere else. */
@@ -499,7 +509,7 @@ export class ChatApp {
   }
 
   /** Tell the menu (☰, chat/boot.js) who is signed in and what is waiting for them:
-   *  name, admin, friend requests, alliances (R5/R4: requests waiting). Sent only when
+   *  name, admin, friend requests, alliances (new announcements; R5/R4: requests waiting). Sent only when
    *  something changed. Alliance rows only when the chats list really has alliance
    *  details (an older database doesn't). */
   publishState({ force = false } = {}) {
@@ -513,6 +523,7 @@ export class ChatApp {
         title: this.convoName(c),
         tag: typeof c.alliance_tag === 'string' ? c.alliance_tag : '',
         forMe: Number(c.for_me ?? c.unread ?? 0) || 0,
+        announce: Number(c.new_announcements) || 0,          // "📣 New announcement" on its row
         pending: Number.isFinite(Number(c.pending_requests)) ? Number(c.pending_requests) : 0,
         leader: rankOf(c.my_role) >= 4,
       })).slice(0, 2)
@@ -668,7 +679,6 @@ export class ChatApp {
   /** Copy art the way the gallery does (spaces become game-safe spaces). */
   async copyArt(text, btn) {
     if (typeof this.host.copyArt === 'function') { await this.host.copyArt(text, btn); return; }
-    const { copyText } = await import('./chat-dom.js');
     await copyText(text);
     this.toast('Copied');
   }
@@ -679,9 +689,17 @@ export class ChatApp {
     if (!text) return;
     if (btn && typeof this.host.copyArt === 'function') await this.host.copyArt(text, btn);
     else if (typeof this.host.copyArt === 'function') await this.host.copyArt(text, document.createElement('button'));
-    else { const { copyText } = await import('./chat-dom.js'); await copyText(text); }
+    else await copyText(text);
     if (m.art_id) this.rememberArt(m.art_id);
     this.toast('Copied — paste it in WoS chat');
+  }
+
+  /** An announcement for WoS: its text exactly as written (plain spaces, so it still wraps
+   *  in the game) — no 📣 header, no "Announced by". Art alone is copied the art way. */
+  async copyForWos(m, btn) {
+    if (!m.body) { await this.copyArtForWos(m, btn); return; }
+    await copyText(m.body);
+    this.toast('Copied — paste it in WoS');
   }
 
   /** Art you sent or copied here shows first under Recent in the art drawer. */
@@ -934,9 +952,12 @@ export function homeScreen(app) {
     const preview = c.last_preview ? `${mine ? 'You: ' : ''}${c.last_preview}` : (c.is_group ? `${c.member_count} people` : 'No messages yet');
     const forMe = Number(c.for_me ?? c.unread ?? 0);
     const quiet = !forMe && c.unread > 0;
-    const count = forMe
-      ? h('span', { class: `chat-unread${c.is_group ? ' is-mention' : ''}`, text: `${c.is_group ? '@' : ''}${forMe > 99 ? '99+' : forMe}`, 'aria-label': c.is_group ? `${forMe} for you` : `${forMe} unread` })
-      : quiet ? h('span', { class: 'chat-unread-dot', 'aria-label': 'New messages' }) : null;
+    const n = forMe > 99 ? '99+' : forMe;
+    const count = forMe && Number(c.new_announcements) > 0
+      ? h('span', { class: 'chat-unread is-announce', text: `📣${n}`, 'aria-label': `${forMe} for you — new announcement` })
+      : forMe
+        ? h('span', { class: `chat-unread${c.is_group ? ' is-mention' : ''}`, text: `${c.is_group ? '@' : ''}${n}`, 'aria-label': c.is_group ? `${forMe} for you` : `${forMe} unread` })
+        : quiet ? h('span', { class: 'chat-unread-dot', 'aria-label': 'New messages' }) : null;
     return h('button', { class: `chat-row${forMe ? ' has-unread' : ''}${quiet ? ' is-quiet' : ''}`, type: 'button', dataset: { id: c.id }, onclick: () => app.go(conversationScreen, { id: c.id }) },
       avatar(c.is_group ? c.id : c.other_user, name, { group: c.is_group }),
       h('span', { class: 'chat-row-main' },

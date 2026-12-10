@@ -565,8 +565,8 @@ export function shareScreen(app, { art }) {
     if (!app.loaded.convos) { listEl.append(app.loadingNote('convos')); return; }
     if (!app.loaded.friends) { listEl.append(app.loadingNote('friends')); return; }
     const dmWith = new Set(app.convos.filter((c) => !c.is_group && c.other_user).map((c) => c.other_user));
-    const canWrite = (c) => c.is_group || (c.other_user && app.friendStatus(c.other_user) === 'friend');
-    const chats = app.convos.filter(canWrite);
+    // (not a group where only the owner/R5 and leaders/R4 write, when you are a member there)
+    const chats = app.convos.filter((c) => app.mayWrite(c));
     const friendsNoChat = app.friends.filter((f) => f.status === 'accepted' && !dmWith.has(f.user_id));
     if (!chats.length && !friendsNoChat.length) {
       listEl.append(h('p', { class: 'chat-dim', text: 'Add a friend first, then you can send them art.' }),

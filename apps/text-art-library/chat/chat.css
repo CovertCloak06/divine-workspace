@@ -773,3 +773,39 @@ select.chat-input { appearance: auto; }
 .chat-tag-row { display: flex; gap: 8px; }
 .chat-tag-input { flex: 1 1 0; min-width: 0; }
 .chat-alliance-row { flex-wrap: wrap; }
+
+/* =====================================================================
+   wos129 — Wave 2 step 3: announcements, who can write, seen by
+   ===================================================================== */
+/* the one top bar: a new announcement is warm; the latest pin and "📣 Announcements" stay calm */
+.cm-topbar.is-announce { background: #2a2110; border-bottom-color: rgba(255, 209, 102, 0.35); }
+.cm-topbar.is-announce:hover { background: #33280f; }
+.cm-topbar.is-announce .cm-pinbar-n { color: #ffd166; }
+/* an announcement card: a thin gold frame and a warm tint (unlike .for-me's left bar; both can apply) */
+.cm-msg.is-announce .cm-bubble {
+  border: 1px solid rgba(255, 209, 102, 0.55);
+  background: linear-gradient(0deg, rgba(255, 209, 102, 0.08), rgba(255, 209, 102, 0.08)), var(--c-theirs);
+}
+.cm-msg.mine.is-announce .cm-bubble { background: linear-gradient(0deg, rgba(255, 209, 102, 0.1), rgba(255, 209, 102, 0.1)), var(--c-mine); }
+.cm-announce-head { font-size: 12px; font-weight: 800; color: #ffd166; margin-bottom: 4px; overflow-wrap: anywhere; }
+.cm-msg.mine .cm-announce-head { color: #ffe2a0; }
+.cm-announce-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.cm-announce-actions .chat-btn { min-height: 32px; padding: 5px 10px; font-size: 12.5px; }
+/* the 📣/📌 sheet and its items */
+.chat-board-tabs { flex: 0 0 auto; }
+.chat-board-tabs .chat-seg-btn { padding: 0 6px; }
+.chat-board-body, .chat-board-pane { display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 0; }
+.chat-pin.is-announce { border-color: rgba(255, 209, 102, 0.5); }
+.chat-pin-head { overflow-wrap: anywhere; }
+/* "Seen by" (R5/R4 only): names, never times */
+.chat-seen-hint { margin: 0; font-size: 13px; }
+.chat-seen { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 0; }
+.chat-seen-section { margin-top: 8px; }
+.chat-seen-list .chat-person { padding: 6px 4px; }
+/* the chats list: a new announcement counts like a mention (red) */
+.chat-unread.is-announce { background: #e5484d; }
+/* a member of a leaders-only group: a calm note, not a warning */
+.cm-notice.is-info { background: rgba(74, 159, 212, 0.14); border-color: rgba(124, 196, 240, 0.4); color: #d4ecff; }
+/* group info: who can write */
+.chat-writers { margin: 4px 0 2px; }
+section.chat-writers { gap: 8px; }

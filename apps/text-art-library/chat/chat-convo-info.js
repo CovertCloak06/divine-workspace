@@ -95,6 +95,30 @@ export function conversationInfoScreen(app, { id }) {
   }
 
 
+  /** "Who can write": the owner/R5 picks Everyone or only the owner and leaders (R5/R4 in
+   *  alliances); everyone else sees one line saying which it is. */
+  function writersSection(c) {
+    const ally = !!c.is_alliance;
+    const few = ally ? 'Only R5/R4' : 'Only the owner and leaders';
+    const on = !!c.leaders_only;
+    if (c.my_role !== 'owner') return h('p', { class: 'chat-dim chat-writers', text: `Who can write: ${on ? few : 'Everyone'}` });
+    const pick = async (value) => {
+      if (value === on) return;
+      const ask = value
+        ? `${ally ? 'Only R5/R4' : 'Only the owner and leaders'} will be able to write here. Everything they write becomes an announcement. Members can still read, react and report. Earlier messages stay as they are.`
+        : 'Everyone will be able to write here again. Earlier messages stay as they are.';
+      if (!(await app.confirm(ask, { ok: 'Change' }))) return;
+      try { await api.setWhoCanWrite(id, value); await app.refreshConvos(); draw(); app.toast('Saved'); } catch (e) { app.toast(friendlyError(e)); }
+    };
+    const choice = (label, value) => h('button', {
+      class: `chat-choice${on === value ? ' is-on' : ''}`, type: 'button', role: 'radio', 'aria-checked': String(on === value), text: label, onclick: () => pick(value),
+    });
+    return h('section', { class: 'chat-section chat-writers' },
+      h('h3', { class: 'chat-section-title', text: 'Who can write' }),
+      h('div', { class: 'chat-choice-row', role: 'radiogroup', 'aria-label': 'Who can write' }, choice('Everyone', false), choice(few, true)),
+      h('p', { class: 'chat-dim chat-hint', text: `${few}: everything they write becomes an announcement. Members can still read, react and report.` }));
+  }
+
   function draw() {
     const c = convo();
     clear(wrap);
@@ -140,6 +164,7 @@ export function conversationInfoScreen(app, { id }) {
           },
         }));
       }
+      if ('leaders_only' in c) wrap.append(writersSection(c));      // (an older database has no such setting)
       wrap.append(h('h3', { class: 'chat-section-title', text: `People (${people.length || c.member_count})` }));
       if (leader) wrap.append(h('p', { class: 'chat-dim chat-hint', text: 'Tap someone to change their rank or remove them.' }));
       const listEl = h('div', { class: 'chat-people' });

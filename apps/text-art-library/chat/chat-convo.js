@@ -1,13 +1,15 @@
 // Frostline chat — one conversation: the messages (with replies, reactions, @mentions,
-// pins and art), the "new messages" line and "3 new ↓" pill, and the message box with
-// its outbox (messages show at once and wait for signal by themselves).
-// The chat's info page and "add people" live in chat-convo-info.js.
+// pins, announcements and art), the "new messages" line and "3 new ↓" pill, and the
+// message box with its outbox (messages show at once and wait for signal by themselves).
+// The chat's info page and "add people" live in chat-convo-info.js; the top bar, the
+// 📣/📌 sheet and "Seen by" in chat-board.js.
 import { friendlyError } from './chat-api.js';
 import { h, clear, nameOf, copyText, rankOf } from './chat-dom.js';
 import { iconBtn } from './chat-ui.js';
-import { messageEl, pendingEl } from './chat-message.js';
+import { messageEl, pendingEl, previewOf } from './chat-message.js';
 import { createComposer } from './chat-composer.js';
-import { messageSheet, reactorsSheet, pinsSheet, artDrawer } from './chat-sheets.js';
+import { messageSheet, reactorsSheet, artDrawer } from './chat-sheets.js';
+import { createTopBar, boardSheet, seenSheet } from './chat-board.js';
 import { conversationInfoScreen } from './chat-convo-info.js';
 
 export { conversationInfoScreen, addMembersScreen } from './chat-convo-info.js';
@@ -23,13 +25,6 @@ function dayLabel(iso) {
   if (same(d, now)) return 'Today';
   if (same(d, y)) return 'Yesterday';
   return d.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric', ...(d.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}) });
-}
-
-/** A short line for "replying to …" and the pin bar. */
-function previewOf(m) {
-  if (m.deleted_at) return 'Message deleted';
-  if (m.body) return m.body.length > 90 ? `${m.body.slice(0, 90)}…` : m.body;
-  return `🎨 ${m.art_title || 'Art'}`;
 }
 
 /** Your reaction set to `emoji` (or taken back with null), as the counts would then be. */
@@ -76,7 +71,8 @@ export function conversationScreen(app, { id }) {
   const list = h('div', { class: 'cm-list' });
   const olderBtn = h('button', { class: 'chat-btn small cm-older', type: 'button', text: 'Show earlier messages', hidden: true, onclick: () => loadOlderClick() });
   const scroller = h('div', { class: 'cm-scroll', role: 'log', 'aria-label': 'Messages' }, olderBtn, list);
-  const pinBar = h('button', { class: 'cm-pinbar', type: 'button', hidden: true, onclick: () => openPins() });
+  // the one top bar: a new announcement, else the latest pin, else "📣 Announcements"
+  const board = createTopBar(app, { me, convo, msgs: () => msgs, readAtOpen: lastReadAtOpen, onOpen: (tab) => openBoard(tab) });
   // R5/R4 of an alliance: people waiting to be let in
   const askBar = h('button', { class: 'cm-askbar', type: 'button', hidden: true, onclick: () => app.go(conversationInfoScreen, { id }) });
   const pill = h('button', { class: 'cm-new-pill', type: 'button', hidden: true, onclick: () => { toBottom(true); hidePill(); } });
@@ -93,7 +89,7 @@ export function conversationScreen(app, { id }) {
   composer.refreshArt();
   s.focus = composer.input;
   s.actions = [iconBtn('ⓘ', 'Chat info', () => app.go(conversationInfoScreen, { id }), { cls: 'cm-info-btn' })];
-  s.body = h('div', { class: 'cm-wrap' }, askBar, pinBar, h('div', { class: 'cm-scroll-wrap' }, scroller, pill), notice, composer.el);
+  s.body = h('div', { class: 'cm-wrap' }, askBar, board.el, h('div', { class: 'cm-scroll-wrap' }, scroller, pill), notice, composer.el);
 
   const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   const toBottom = (smooth = false) => {
@@ -126,6 +122,7 @@ export function conversationScreen(app, { id }) {
    *  their change numbers move "caught up to" forward (an older page must not: it may be
    *  newer than changes not fetched yet). `changesOnly`: skip history not on screen yet. */
   function merge(rows, { changesOnly = false, advance = true } = {}) {
+    board.note(rows);            // the top bar keeps every announcement it hears of (also history not on screen)
     let changed = false;
     const byId = new Map(msgs.map((m) => [m.id, m]));
     const oldest = msgs.length ? msgs[0].id : Number.POSITIVE_INFINITY;
@@ -173,23 +170,55 @@ export function conversationScreen(app, { id }) {
   }
   const nameFor = (m) => (m.sender_id === me ? 'You' : nameOf(senderOf(m)));
 
-  const canWrite = () => !composer.hidden && !gone;
+  const myRank = () => rankOf(convo()?.my_role);
+  /** Why you can't write here at all (removed; one-to-one: unfriended, blocked, gone), or ''. */
+  function writeBlock() {
+    const c = convo();
+    if (gone) return 'You are no longer in this chat.';
+    if (c && !c.is_group) {
+      const other = c.other_user;
+      const name = app.convoName(c);
+      if (!other) return 'This member is no longer in Frostline chat.';
+      if (app.blockedIds.has(other)) return `You blocked ${name}. Unblock them in Friends to chat again.`;
+      if (app.loaded.friends && app.friendStatus(other) !== 'friend') return `You and ${name} aren’t friends right now. Add them again to keep chatting.`;
+    }
+    return '';
+  }
+  /** React, pin, announce. */
+  const canWrite = () => !gone && !writeBlock();
+  /** A member of a group where only the owner/R5 and leaders/R4 write: read, react, report. */
+  const readOnly = () => isGroup() && !!convo()?.leaders_only && myRank() < 4;
+  /** The message box, Reply and swipe-to-reply. */
+  const canSend = () => canWrite() && !readOnly();
   const canPin = () => {
     const c = convo();
     return canWrite() && (!c?.is_group || c.my_role === 'owner' || c.my_role === 'leader');
   };
+  /** The database has announcements (an older one has no announce at all). */
+  const hasAnnounceDb = () => !!convo() && 'leaders_only' in convo();
+  const canAnnounce = () => isGroup() && hasAnnounceDb() && canWrite() && myRank() >= 4;
+  /** Nobody undoes the announcement of an equal or higher rank (the R5 undoes any; an R4
+   *  their own, or one whose announcer left or lost rank). */
+  const canUndo = (m) => canAnnounce() && !!m.announced_at
+    && (m.announced_by === me || !m.announced_by || myRank() > rankOf(people.get(m.announced_by)?.role));
+  const canSeeSeen = (m) => canAnnounce() && !!m.announced_at && !m.deleted_at;
+  const nameOfId = (uid) => (uid === me ? 'You' : people.has(uid) ? nameOf(people.get(uid)) : null);
 
-  // what each message needs to draw itself (isGroup / usernames / blockedIds refreshed per draw)
+  // what each message needs to draw itself (isGroup / leadersOnly / usernames / blockedIds refreshed per draw)
   const ctx = {
-    me, myUsername, isGroup: false, usernames: new Set(), blockedIds: new Set(),
+    me, myUsername, isGroup: false, leadersOnly: false, usernames: new Set(), blockedIds: new Set(),
     senderOf,
     roleOf: (uid) => (isGroup() && uid ? people.get(uid)?.role || null : null),
+    nameOfId,
     onOpen: (m) => openMessage(m),
     onReact: (m, emoji) => react(m, emoji),
     onReactors: (m) => reactorsSheet(app, m),
     onQuote: (mid) => jumpTo(mid),
-    onReply: (m) => { if (canWrite()) startReply(m); },
+    onReply: (m) => { if (canSend()) startReply(m); },
     copyArt: (m, btn) => app.copyArtForWos(m, btn),
+    copyForWos: (m, btn) => app.copyForWos(m, btn),
+    canSeeSeen,
+    onSeen: (m) => openSeen(m),
     canOpenPiece: (pid) => typeof app.host.hasPiece === 'function' && app.host.hasPiece(pid),
     openInGallery: (pid) => { app.close(); app.host.openPiece(pid); },
     retry: (item) => app.outbox.retry(item.client_id),
@@ -212,6 +241,7 @@ export function conversationScreen(app, { id }) {
     if (!loaded) { list.append(h('div', { class: 'chat-center chat-dim', text: 'Loading messages…' })); return; }
     ctx.isGroup = isGroup();
     ctx.isAlliance = !!convo()?.is_alliance;
+    ctx.leadersOnly = isGroup() && !!convo()?.leaders_only;
     ctx.usernames = usernames();
     ctx.blockedIds = app.blockedIds;
     const pend = pendingItems();
@@ -229,7 +259,8 @@ export function conversationScreen(app, { id }) {
     }
     for (const item of pend) list.append(pendingEl(item, ctx));
     olderBtn.hidden = !hasMore;
-    updatePinBar();
+    updateAskBar();
+    board.update(gone);
   }
 
   function updateAskBar() {
@@ -238,36 +269,20 @@ export function conversationScreen(app, { id }) {
     askBar.textContent = n ? `🛡 ${n} want${n === 1 ? 's' : ''} to join · Review` : '';
   }
 
-  function updatePinBar() {
-    updateAskBar();
-    const c = convo();
-    const n = Number(c?.pin_count || 0);
-    pinBar.hidden = !n || gone;
-    if (!n) return;
-    const hidden = (m) => m.sender_id && m.sender_id !== me && app.blockedIds.has(m.sender_id);
-    const latest = msgs.filter((m) => m.pinned_at && !m.deleted_at && !hidden(m)).sort((a, b) => Date.parse(b.pinned_at) - Date.parse(a.pinned_at))[0];
-    clear(pinBar).append(
-      h('span', { class: 'cm-pinbar-icon', 'aria-hidden': 'true', text: '📌' }),
-      h('span', { class: 'cm-pinbar-text', text: latest ? previewOf(latest) : (c.is_group ? 'Pinned messages and art' : 'Pinned messages') }),
-      h('span', { class: 'cm-pinbar-n', text: n === 1 ? '1 pinned' : `${n} pinned` }));
-    pinBar.setAttribute('aria-label', `${n} pinned — show them`);
-  }
-
-  /** Who can't be written to (removed / unfriended / blocked), shown above the composer. */
+  /** Above the message box: why you can't write here (removed / unfriended / blocked), or —
+   *  calmly — that only the owner/R5 and leaders/R4 write in this group. */
   function updateNotice() {
     const c = convo();
-    let text = '';
-    if (gone) text = 'You are no longer in this chat.';
-    else if (c && !c.is_group) {
-      const other = c.other_user;
-      const name = app.convoName(c);
-      if (!other) text = 'This member is no longer in Frostline chat.';
-      else if (app.blockedIds.has(other)) text = `You blocked ${name}. Unblock them in Friends to chat again.`;
-      else if (app.loaded.friends && app.friendStatus(other) !== 'friend') text = `You and ${name} aren’t friends right now. Add them again to keep chatting.`;
-    }
+    const block = writeBlock();
+    const info = !block && readOnly();
+    const text = block || (info ? `${c.is_alliance ? 'Only R5/R4' : 'Only the owner and leaders'} can write here. You can still read, react, and report a message to the admins.` : '');
     notice.textContent = text;
     notice.hidden = !text;
-    composer.hidden = !!text;
+    notice.classList.toggle('is-info', info);
+    composer.hidden = !canSend();
+    const label = isGroup() && !!c?.leaders_only && myRank() >= 4 ? 'Write an announcement' : 'Message';
+    composer.input.placeholder = label;
+    composer.input.setAttribute('aria-label', label);
   }
 
   async function markRead() {
@@ -275,7 +290,7 @@ export function conversationScreen(app, { id }) {
     try {
       await api.markRead(id);
       const c = convo();                 // the list may have been refreshed meanwhile
-      if (c && (c.unread || c.for_me)) { c.unread = 0; c.for_me = 0; app.updateBadge(); }
+      if (c && (c.unread || c.for_me || c.new_announcements)) { c.unread = 0; c.for_me = 0; c.new_announcements = 0; app.updateBadge(); }
       // a list refresh asked before this read would bring the old counts back: drop it
       app.gen.convos += 1;
       app.debounce('convos', () => app.refreshConvos(), 300);
@@ -292,12 +307,16 @@ export function conversationScreen(app, { id }) {
     if (loading) return;
     loading = true;
     try {
-      const [p, rows] = await Promise.all([api.people(id), api.messages(id, { limit: PAGE })]);
+      // announcements only when something new is waiting (the top bar shows the newest;
+      // without them it falls back to the pin, so they never stop the chat from opening)
+      const [p, rows, news] = await Promise.all([api.people(id), api.messages(id, { limit: PAGE }),
+        Number(at0?.new_announcements) > 0 ? api.announcements(id).catch(() => []) : []]);
       setPeople(p);
       msgs = [];
       olderChanges = new Map();
       lastSeq = 0;
       merge(rows);
+      board.note(news);
       hasMore = rows.length === PAGE;
       // open at your first unread message: fetch a little further back if it is older
       let first = findFirstUnread();
@@ -393,12 +412,15 @@ export function conversationScreen(app, { id }) {
   function onOutboxSent(e) {
     const { item, id: newId } = e.detail;
     if (item.convo !== id) return;
+    const auto = isGroup() && !!convo()?.leaders_only && myRank() >= 4;
     // shown at once; the real row (with its change number) replaces it on the next catch-up
     merge([{
       id: newId, seq: -1, sender_id: me, body: item.body, art_id: item.art?.id ?? null, art_title: item.art?.title ?? null,
       art_text: item.art?.art ?? null, created_at: item.created_at, deleted_at: null, reply_to: item.reply_to,
       reply_sender_id: null, reply_sender_name: item.reply_name, reply_preview: item.reply_preview, reply_deleted: false,
       mentions: null, pinned_at: null, reactions: [], client_id: item.client_id,
+      // in a leaders-only chat every R5/R4 message is an announcement (the server stamps it so too)
+      announced_at: auto ? item.created_at : null, announced_by: auto ? me : null,
     }], { advance: false });
     const wasNear = nearBottom();
     draw();
@@ -455,9 +477,28 @@ export function conversationScreen(app, { id }) {
     s.poll();
   }
 
-  async function openPins() {
-    const c = convo();
-    const res = await pinsSheet(app, { convoId: id, canPin: canPin(), isGroup: !!c?.is_group, senderName: nameFor });
+  /** 📣 Announce (or take it back), shown at once and confirmed by the next catch-up. */
+  async function setAnnounce(m, on) {
+    const before = patch(m.id, () => ({ announced_at: on ? new Date().toISOString() : null, announced_by: on ? me : null }));
+    draw();
+    try {
+      await api.announce(m.id, on);
+      app.toast(on ? 'Announced — everyone sees it at the top of the chat' : 'No longer an announcement');
+    } catch (e) {
+      if (before) unpatch(before);
+      draw();
+      app.toast(friendlyError(e));
+    }
+    await app.refreshConvos();
+    s.poll();
+  }
+
+  /** The 📣 / 📌 sheet (one-to-one chats: pins only). */
+  async function openBoard(tab) {
+    const res = await boardSheet(app, {
+      convoId: id, tab, isGroup: isGroup(), isAlliance: !!convo()?.is_alliance, canPin: canPin(),
+      canUndo, canSeeSeen, senderName: nameFor, nameOfId,
+    });
     if (!res) return;
     if (res.action === 'goto') jumpTo(res.id);
     if (res.action === 'unpin') {
@@ -465,7 +506,11 @@ export function conversationScreen(app, { id }) {
       await app.refreshConvos();
       s.poll();
     }
+    if (res.action === 'unannounce') setAnnounce(msgs.find((x) => x.id === res.id) || { id: res.id }, false);
+    if (res.action === 'seen') openSeen(res.m);
   }
+
+  const openSeen = (m) => seenSheet(app, m, { isAlliance: !!convo()?.is_alliance });
 
   /** A leader may delete messages of lower ranks in a group (never equal or higher). */
   function canModDelete(m) {
@@ -477,7 +522,10 @@ export function conversationScreen(app, { id }) {
 
   async function openMessage(m) {
     const mine = m.sender_id === me;
-    const res = await messageSheet(app, m, { mine, canPin: canPin(), canWrite: canWrite(), canModDelete: canModDelete(m) });
+    const res = await messageSheet(app, m, {
+      mine, canPin: canPin(), canWrite: canWrite(), canReply: canSend(), canModDelete: canModDelete(m),
+      canAnnounce: canAnnounce() && !m.deleted_at && !m.announced_at, canUndoAnnounce: canUndo(m), canSeeSeen: canSeeSeen(m),
+    });
     if (!res) return;
     const cur = msgs.find((x) => x.id === m.id) || m;
     switch (res.action) {
@@ -487,6 +535,12 @@ export function conversationScreen(app, { id }) {
       case 'copyArt': app.copyArtForWos(cur, null); break;
       case 'pin': setPin(cur, true); break;
       case 'unpin': setPin(cur, false); break;
+      case 'announce':
+        if (!(await app.confirm('Announce this message? Everyone sees it at the top of the chat, and it counts as new for them until they open the chat. You can undo it. Up to 10 a day.', { ok: 'Announce' }))) return;
+        setAnnounce(cur, true);
+        break;
+      case 'unannounce': setAnnounce(cur, false); break;
+      case 'seen': openSeen(cur); break;
       case 'reactors': reactorsSheet(app, cur); break;
       case 'delete': {
         const ask = mine ? 'Delete this message for everyone?'
@@ -537,6 +591,8 @@ export function conversationScreen(app, { id }) {
         after = Number(batch[batch.length - 1].seq);
         if (pages >= 4) { restart = true; break; }
       }
+      // announcements made meanwhile — also of older messages not on screen
+      const gained = board.note(rows);
       if (gone) { gone = false; updateNotice(); }            // added back to the chat
       if (restart) {
         const fresh = await api.messages(id, { limit: PAGE });
@@ -556,14 +612,18 @@ export function conversationScreen(app, { id }) {
       }
       const wasNear = nearBottom();
       const before = new Set(msgs.map((m) => m.id));
+      // an announcement that arrives while you look at the chat counts as read
+      let read = gained > 0;
       if (merge(rows, { changesOnly: true })) {
         const arrived = msgs.filter((m) => !before.has(m.id) && m.sender_id !== me && !m.deleted_at);
         const mineArrived = msgs.some((m) => !before.has(m.id) && m.sender_id === me);
         draw();
         if (wasNear || (mineArrived && !arrived.length)) toBottom();
         else if (arrived.length) { newCount += arrived.length; updatePill(); }
-        if (arrived.length) markRead();
+        if (arrived.length) read = true;
       }
+      board.update(gone);         // (an undo of history not on screen clears the bar too)
+      if (read) markRead();
     } catch (e) {
       if (/not in this chat/i.test(String(e.message))) { gone = true; updateNotice(); }
     } finally {
@@ -577,7 +637,8 @@ export function conversationScreen(app, { id }) {
     if (what === 'convos') {
       const c = convo();
       if (c) app.setTitle(s, app.convoName(c));
-      updatePinBar();
+      updateAskBar();
+      board.update(gone);
       // someone's rank or the member list changed: names and chips catch up
       const now = c ? `${c.people_changed_at || ''}|${c.my_role}|${c.member_count}` : '';
       if (c && ready && now !== seenPeople) {
