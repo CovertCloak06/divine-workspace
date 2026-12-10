@@ -47,6 +47,16 @@ const NAME_COLORS = ['#7cc4f0', '#6ee7b7', '#f9a8d4', '#fcd34d', '#c4b5fd', '#fd
 /** The colour of a member's name in group chats. */
 export function nameColor(seed) { return NAME_COLORS[hash(String(seed || '')) % NAME_COLORS.length]; }
 
+/** 5 = owner, 4 = leader, 1 = member, 0 = not in the group (as the database's group_rank). */
+export const rankOf = (role) => (role === 'owner' ? 5 : role === 'leader' ? 4 : role ? 1 : 0);
+
+/** A small rank chip next to a name in a group: owner / leader (R5 / R4 in alliances). */
+export function rankChip(role, { alliance = false } = {}) {
+  if (role !== 'owner' && role !== 'leader') return null;
+  const label = alliance ? (role === 'owner' ? 'R5' : 'R4') : role;
+  return h('span', { class: `chat-rank is-${role}`, text: label, title: role === 'owner' ? 'Group owner' : 'Group leader' });
+}
+
 /** A round initial badge, colored per member (or a group icon). */
 export function avatar(seed, label, { group = false, size = 40 } = {}) {
   const letter = group ? '👥' : (Array.from(String(label || '?').trim())[0] || '?').toUpperCase();

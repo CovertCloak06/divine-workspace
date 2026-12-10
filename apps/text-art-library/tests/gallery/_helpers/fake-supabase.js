@@ -26,6 +26,7 @@
     hang: new Set(),                                       // rpc names whose replies never come
     loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
     reactions: [],                                         // { message_id, user_id, emoji, created_at }
+    log: [],                                               // the group log: { id, conversation_id, actor, action, target, detail, created_at }
   };
   window.__fakeChat = db;
 
@@ -42,6 +43,17 @@
     || db.members.some((a) => a.user_id === me && isMember(a.conversation_id, id));
   const requireMember = (uid) => { if (!uid || !db.profiles.has(uid)) throw fail('Sign in first', '28000'); return uid; };
   const requireAdmin = (uid) => { requireMember(uid); if (!isAdmin(uid)) throw fail('Admins only', '42501'); return uid; };
+  const rankIn = (cid, uid) => { const r = db.members.find((m) => m.conversation_id === cid && m.user_id === uid)?.role; return r === 'owner' ? 5 : r === 'leader' ? 4 : r ? 1 : 0; };
+  const requireRank = (cid, uid, min) => {
+    requireMember(uid);
+    if (!db.convos.get(cid)?.is_group || rankIn(cid, uid) < min) {
+      throw fail(min >= 5 ? 'Only the group\'s owner can do that' : 'Only the group\'s owner or leaders can do that', '42501');
+    }
+    return uid;
+  };
+  const logAction = (cid, actor, action, target, detail = null) => {
+    db.log.push({ id: db.log.length + 1, conversation_id: cid, actor, action, target, detail: detail === null ? null : String(detail).slice(0, 2000), created_at: iso() });
+  };
   const dmPartner = (key, me) => { const [x, y] = key.split(':'); return x === me ? y : x; };
 
   function emit(table, type, row) { for (const ch of db.channels) ch._deliver(table, type, row); }
@@ -203,20 +215,49 @@
       return c.id;
     },
     add_group_members(me, { p_conversation, p_members }) {
-      const owner = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me && m.role === 'owner');
-      if (!owner || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      requireRank(p_conversation, me, 4);
       for (const u of p_members || []) {
         if (!u || u === me || isMember(p_conversation, u)) continue;
         if (!areFriends(me, u) || blockedBetween(me, u)) throw fail('You can only add your friends', '42501');
         db.members.push({ conversation_id: p_conversation, user_id: u, role: 'member', joined_at: iso(), last_read_at: iso() });
+        logAction(p_conversation, me, 'add', u);
         notify(u, 'conversations');
       }
     },
     remove_group_member(me, { p_conversation, p_user }) {
-      const owner = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me && m.role === 'owner');
-      if (!owner || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      requireRank(p_conversation, me, 4);
       if (p_user === me) throw fail('Use Leave instead', '22023');
-      if (removeMembership(p_conversation, p_user)) notify(p_user, 'conversations');
+      const row = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === p_user);
+      if (!row) return;
+      if (row.role !== 'member') throw fail('Take away their leader rank first', '42501');
+      if (removeMembership(p_conversation, p_user)) { logAction(p_conversation, me, 'remove', p_user); notify(p_user, 'conversations'); }
+    },
+    set_group_role(me, { p_conversation, p_user, p_role }) {
+      requireMember(me);
+      if (!['owner', 'leader', 'member'].includes(p_role)) throw fail('Pick owner, leader or member', '22023');
+      if (p_user === me) throw fail('You can\'t change your own rank', '22023');
+      if (rankIn(p_conversation, me) !== 5 || !db.convos.get(p_conversation)?.is_group) throw fail('Only the group\'s owner can do that', '42501');
+      const row = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === p_user);
+      if (!row) throw fail('They are not in this group', 'P0002');
+      if (row.role === p_role) return;
+      if (p_role === 'owner') {
+        db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me).role = 'leader';
+        row.role = 'owner';
+        logAction(p_conversation, me, 'handover', p_user);
+      } else {
+        row.role = p_role;
+        logAction(p_conversation, me, p_role === 'leader' ? 'promote' : 'demote', p_user);
+      }
+      notify(p_user, 'conversations');
+    },
+    group_log_list(me, { p_conversation }) {
+      requireMember(me);
+      if (rankIn(p_conversation, me) < 4 && !isAdmin(me)) throw fail('Only the group\'s owner or leaders can do that', '42501');
+      const prof = (id) => (id ? db.profiles.get(id) : null);
+      return db.log.filter((x) => x.conversation_id === p_conversation).slice().reverse().slice(0, 100).map((x) => ({
+        id: x.id, created_at: x.created_at, action: x.action, actor: x.actor, actor_username: prof(x.actor)?.username ?? null, actor_name: prof(x.actor)?.display_name ?? null,
+        target: x.target, target_username: prof(x.target)?.username ?? null, target_name: prof(x.target)?.display_name ?? null, detail: x.detail,
+      }));
     },
     rename_group(me, { p_conversation, p_name }) {
       const owner = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me && m.role === 'owner');
@@ -347,8 +388,14 @@
     },
     delete_message(me, { p_message }) {
       requireMember(me);
-      const m = db.messages.find((x) => x.id === p_message && x.sender_id === me && !x.deleted_at);
+      const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
       if (!m) throw fail('You can only delete your own messages', '42501');
+      if (m.sender_id !== me) {
+        const mine = rankIn(m.conversation_id, me);
+        const theirs = m.sender_id ? rankIn(m.conversation_id, m.sender_id) : 0;
+        if (!db.convos.get(m.conversation_id)?.is_group || mine < 4 || theirs >= mine) throw fail('You can only delete your own messages', '42501');
+        logAction(m.conversation_id, me, 'delete', m.sender_id, (m.body || '') + (m.art_text ? `${m.body ? '\n' : ''}🎨 ${m.art_title || 'Art'}` : ''));
+      }
       Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
       db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
       touch(m);
@@ -603,7 +650,7 @@
   // seed.persist: keep the backend across page reloads in this tab ("the phone closed the app")
   const PERSIST = '__fakeChatDb';
   const MAPS = ['users', 'profiles', 'invites', 'convos'];
-  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions'];
+  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log'];
   let saved = null;
   if (seed.persist) {
     try { saved = JSON.parse(sessionStorage.getItem(PERSIST) || 'null'); } catch { saved = null; }

@@ -17,7 +17,7 @@ function sheetHead(title, done) {
  * The message menu. Resolves { action, emoji? } or null.
  * opts: { mine, canPin, canWrite }
  */
-export function messageSheet(app, m, { mine, canPin, canWrite }) {
+export function messageSheet(app, m, { mine, canPin, canWrite, canModDelete = false }) {
   return app.openSheet((done) => {
     const myEmoji = (m.reactions || []).find((r) => r.me)?.e || null;
     const bar = h('div', { class: 'cm-react-bar', role: 'group', 'aria-label': 'React' },
@@ -35,7 +35,9 @@ export function messageSheet(app, m, { mine, canPin, canWrite }) {
       m.body ? item('📄', 'Copy text', 'copy') : null,
       canPin ? item('📌', m.pinned_at ? 'Unpin' : 'Pin to the top of the chat', m.pinned_at ? 'unpin' : 'pin') : null,
       has ? item('👀', 'See who reacted', 'reactors') : null,
-      mine ? item('🗑', 'Delete for everyone', 'delete', 'danger') : item('⚑', 'Report to the admins', 'report'),
+      mine ? item('🗑', 'Delete for everyone', 'delete', 'danger') : null,
+      !mine && canModDelete ? item('🗑', 'Delete (as leader)', 'delete', 'danger') : null,
+      !mine ? item('⚑', 'Report to the admins', 'report') : null,
     ];
     const preview = m.body ? m.body : (m.art_title ? `🎨 ${m.art_title}` : '');
     return {

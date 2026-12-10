@@ -671,3 +671,26 @@ select.chat-input { appearance: auto; }
 .cm-drawer-name { font: 800 12px/1.2 'Nunito', system-ui, sans-serif; color: #1b2433; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-drawer-more { grid-column: 1 / -1; justify-self: center; }
 .cm-drawer-foot { flex: 0 0 auto; }
+
+/* =====================================================================
+   wos125 — Wave 2 step 1: ranks, person sheet, group log
+   ===================================================================== */
+.chat-rank {
+  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 6px; vertical-align: 1px;
+  font: 800 10.5px/1.5 'Nunito', system-ui, sans-serif; letter-spacing: 0.02em; text-transform: uppercase;
+  background: rgba(124, 196, 240, 0.18); color: #bfe4ff; border: 1px solid rgba(124, 196, 240, 0.35);
+}
+.chat-rank.is-owner { background: rgba(255, 209, 102, 0.18); color: #ffe2a0; border-color: rgba(255, 209, 102, 0.45); }
+.cm-sender .chat-rank { font-size: 9.5px; }
+.chat-person.is-tappable { cursor: pointer; border-radius: 12px; -webkit-tap-highlight-color: transparent; }
+.chat-person.is-tappable:hover { background: rgba(124, 196, 240, 0.07); }
+.chat-person.is-tappable:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: 2px; }
+.chat-person-more { flex: 0 0 auto; width: 32px; text-align: center; color: var(--c-dim); font-size: 20px; font-weight: 800; }
+.chat-info-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-sheet-who { flex: 1 1 auto; min-width: 0; }
+.chat-sheet-who .chat-sheet-title { overflow-wrap: anywhere; }
+.chat-log { gap: 2px; }
+.chat-log-row { padding: 10px 4px; border-bottom: 1px solid var(--c-line); }
+.chat-log-what { font-weight: 700; overflow-wrap: anywhere; }
+.chat-log-detail { margin-top: 4px; padding: 6px 8px; border-radius: 8px; background: #0a1628; color: #cfe2f5; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: auto; }
+.chat-log-when { font-size: 12px; margin-top: 2px; }

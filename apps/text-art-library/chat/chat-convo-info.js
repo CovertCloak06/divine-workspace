@@ -1,10 +1,17 @@
 // Frostline chat — a chat's info page (people, rename, leave, block…) and adding
 // people to a group.
 import { friendlyError } from './chat-api.js';
-import { h, clear, avatar, nameOf, busy } from './chat-dom.js';
+import { h, clear, avatar, nameOf, busy, shortTime, rankOf, rankChip } from './chat-dom.js';
 import { homeScreen } from './chat-ui.js';
 
-const RANK = { owner: ' · owner', leader: ' · leader' };
+const LOG_WORDS = {
+  add: (a, t) => `${a} added ${t}`,
+  remove: (a, t) => `${a} removed ${t}`,
+  promote: (a, t) => `${a} made ${t} a leader`,
+  demote: (a, t) => `${a} took away ${t}'s leader rank`,
+  handover: (a, t) => `${a} handed the group to ${t}`,
+  delete: (a, t) => `${a} deleted a message from ${t}`,
+};
 
 /* ---------------- chat info ---------------- */
 export function conversationInfoScreen(app, { id }) {
@@ -26,9 +33,91 @@ export function conversationInfoScreen(app, { id }) {
     return h('div', { class: 'chat-person' },
       avatar(p.user_id, nameOf(p), { size: 36 }),
       h('span', { class: 'chat-person-main' },
-        h('span', { class: 'chat-person-name', text: nameOf(p) + (p.user_id === me ? ' (you)' : '') }),
-        h('span', { class: 'chat-person-sub', text: `@${p.username}${RANK[p.role] || ''}` })),
+        h('span', { class: 'chat-person-name' }, h('bdi', { text: nameOf(p) }), p.user_id === me ? ' (you)' : '', rankChip(p.role)),
+        h('span', { class: 'chat-person-sub', text: `@${p.username}` })),
       extra || null);
+  }
+
+  /** What I may do to this person, given both ranks (nobody acts on equal or higher rank). */
+  function allowedActions(p) {
+    const c = convo();
+    const mine = rankOf(c?.my_role);
+    const theirs = rankOf(p.role);
+    if (p.user_id === me || mine < 4) return [];
+    const out = [];
+    if (mine === 5 && theirs === 1) out.push(['promote', '⭐', 'Make leader']);
+    if (mine === 5 && theirs === 4) out.push(['demote', '↓', 'Take away leader rank']);
+    if (mine === 5) out.push(['handover', '👑', 'Hand the group over']);
+    if (theirs === 1) out.push(['remove', '🚪', 'Remove from group', 'danger']);
+    return out;
+  }
+
+  function personSheet(p) {
+    const acts = allowedActions(p);
+    return app.openSheet((done) => ({
+      body: [
+        h('div', { class: 'chat-sheet-head' },
+          avatar(p.user_id, nameOf(p), { size: 40 }),
+          h('div', { class: 'chat-sheet-who' },
+            h('div', { class: 'chat-sheet-title' }, h('bdi', { text: nameOf(p) }), rankChip(p.role)),
+            h('div', { class: 'chat-dim', text: `@${p.username}` }))),
+        acts.length ? h('div', { class: 'chat-sheet-list' }, acts.map(([action, icon, label, cls]) =>
+          h('button', { class: `chat-sheet-item ${cls || ''}`.trim(), type: 'button', onclick: () => done(action) },
+            h('span', { class: 'chat-sheet-icon', 'aria-hidden': 'true', text: icon }), h('span', { text: label }))))
+          : h('p', { class: 'chat-dim', text: 'Nothing you can change for this person.' }),
+      ],
+    }), { label: nameOf(p) });
+  }
+
+  async function actOn(p) {
+    const c = convo();
+    const action = await personSheet(p);
+    if (!action || !c) return;
+    const who = `${nameOf(p)} (@${p.username})`;
+    try {
+      if (action === 'promote') { await api.setRole(id, p.user_id, 'leader'); app.toast(`${nameOf(p)} is now a leader`); }
+      if (action === 'demote') { await api.setRole(id, p.user_id, 'member'); app.toast(`${nameOf(p)} is a member again`); }
+      if (action === 'remove') {
+        if (!(await app.confirm(`Remove ${who} from “${c.name}”?`, { ok: 'Remove', danger: true }))) return;
+        await api.removeMember(id, p.user_id);
+        app.toast('Removed');
+      }
+      if (action === 'handover') {
+        if (!(await app.confirm(`Hand “${c.name}” over to ${who}? They become the owner and you become a leader.`, { ok: 'Next', danger: true }))) return;
+        const typed = await app.prompt(`To be sure, type their sign-in name: ${p.username}`, {
+          ok: 'Hand over', placeholder: p.username, maxlength: 20,
+          validate: (v) => (v.trim().toLowerCase().replace(/^@/, '') === p.username ? null : 'That isn’t their sign-in name'),
+        });
+        if (typed === null) return;
+        await api.setRole(id, p.user_id, 'owner');
+        app.toast(`${nameOf(p)} is now the owner`);
+      }
+    } catch (e) { app.toast(friendlyError(e)); }
+    await app.refreshConvos();
+    await loadPeople();
+  }
+
+  function logSheet() {
+    return app.openSheet((done) => {
+      const list = h('div', { class: 'chat-sheet-list chat-log', text: 'Loading…' });
+      api.groupLog(id).then((rows) => {
+        clear(list);
+        if (!rows.length) { list.append(h('p', { class: 'chat-dim', text: 'Nothing yet. Leader actions show here for 90 days.' })); return; }
+        for (const r of rows) {
+          const a = r.actor === me ? 'You' : nameOf({ username: r.actor_username, display_name: r.actor_name });
+          const t = r.target === me ? 'you' : nameOf(r.target_username ? { username: r.target_username, display_name: r.target_name } : null);
+          const say = LOG_WORDS[r.action] || ((x, y) => `${x} → ${y}`);
+          list.append(h('div', { class: 'chat-log-row' },
+            h('div', { class: 'chat-log-what', text: say(a, t) }),
+            r.detail ? h('div', { class: 'chat-log-detail', text: r.detail }) : null,
+            h('div', { class: 'chat-dim chat-log-when', text: shortTime(r.created_at) })));
+        }
+      }).catch((e) => { clear(list).append(h('p', { class: 'chat-error', text: friendlyError(e) })); });
+      return { body: [h('div', { class: 'chat-sheet-head' }, h('h3', { class: 'chat-sheet-title', text: 'Group log' }),
+        h('button', { class: 'chat-icon-btn chat-sheet-close', type: 'button', 'aria-label': 'Close', onclick: () => done(null) }, h('span', { 'aria-hidden': 'true', text: '×' }))),
+      h('p', { class: 'chat-dim', text: 'Who added, removed, promoted or deleted what — the last 90 days. Only the owner and leaders see this.' }),
+      list] };
+    }, { label: 'Group log', cls: 'is-tall' });
   }
 
   function draw() {
@@ -54,20 +143,29 @@ export function conversationInfoScreen(app, { id }) {
           },
         }));
       }
+      const leader = rankOf(c.my_role) >= 4;
       wrap.append(h('h3', { class: 'chat-section-title', text: `People (${people.length || c.member_count})` }));
+      if (leader) wrap.append(h('p', { class: 'chat-dim chat-hint', text: 'Tap someone to change their rank or remove them.' }));
       const listEl = h('div', { class: 'chat-people' });
       for (const p of people) {
-        const canRemove = owner && p.user_id !== me;
-        listEl.append(personRow(p, canRemove ? h('button', {
-          class: 'chat-btn small', type: 'button', text: 'Remove',
-          onclick: async () => {
-            if (!(await app.confirm(`Remove ${nameOf(p)} from “${c.name}”?`, { ok: 'Remove', danger: true }))) return;
-            try { await api.removeMember(id, p.user_id); await loadPeople(); app.refreshConvos(); app.toast('Removed'); } catch (e) { app.toast(friendlyError(e)); }
-          },
-        }) : null));
+        const acts = allowedActions(p);
+        const row = personRow(p, acts.length ? h('span', { class: 'chat-person-more', 'aria-hidden': 'true', text: '⋯' }) : null);
+        if (acts.length) {
+          row.classList.add('is-tappable');
+          row.setAttribute('role', 'button');
+          row.setAttribute('tabindex', '0');
+          row.setAttribute('aria-label', `${nameOf(p)} — options`);
+          row.addEventListener('click', () => actOn(p));
+          row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); actOn(p); } });
+        }
+        listEl.append(row);
       }
       wrap.append(listEl);
-      if (owner) wrap.append(h('button', { class: 'chat-btn primary', type: 'button', text: '＋ Add people', onclick: () => app.go(addMembersScreen, { id }) }));
+      if (leader) {
+        wrap.append(h('div', { class: 'chat-info-actions' },
+          h('button', { class: 'chat-btn primary', type: 'button', text: '＋ Add people', onclick: () => app.go(addMembersScreen, { id }) }),
+          h('button', { class: 'chat-btn', type: 'button', text: '📜 Group log', onclick: () => logSheet() })));
+      }
       wrap.append(h('button', {
         class: 'chat-btn danger wide', type: 'button', text: 'Leave group',
         onclick: async () => {

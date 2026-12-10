@@ -959,6 +959,104 @@ siteSuite('chat', (env) => {
     assert.deepEqual(errors, []);
   });
 
+
+  /* ---------------- wave 2, step 1: ranks ---------------- */
+
+  test('ranks: the owner taps a person to make them a leader; chips show who is owner and leader', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const gid = await aliceGroup(page);
+    await say(page, 'bob', gid, 'hi from bob');
+    await page.click('.chat-row:has-text("Wolves")');
+    await page.waitForSelector('.cm-msg >> text=hi from bob');
+    await page.click('.cm-info-btn');
+    await page.waitForSelector('.chat-person:has-text("Alice") .chat-rank.is-owner:text-is("owner")');
+    await page.click('.chat-person.is-tappable:has-text("Bob W")');
+    await page.waitForSelector('.chat-sheet-wrap.open');
+    assert.deepEqual(await page.$$eval('.chat-sheet-item span:last-child', (els) => els.map((e) => e.textContent)),
+      ['Make leader', 'Hand the group over', 'Remove from group']);
+    await page.click('.chat-sheet-item:has-text("Make leader")');
+    await toast(page, /Bob W is now a leader/);
+    await page.waitForSelector('.chat-person:has-text("Bob W") .chat-rank.is-leader');
+    assert.equal(await page.locator('.chat-person.is-tappable:has-text("Alice")').count(), 0, 'you cannot act on yourself');
+    await page.click('.chat-back');
+    await say(page, 'bob', gid, 'leading now');
+    await page.waitForSelector('.cm-sender:has-text("Bob W") .chat-rank.is-leader');
+    assert.equal(await backend(page, (g) => window.__fakeChat.members.find((m) => m.conversation_id === g && m.user_id === window.__fakeChat.idOf('bob')).role, gid), 'leader');
+    assert.deepEqual(errors, []);
+  });
+
+  test('a leader adds a friend, removes a member and deletes a member\'s message (kept in the group log) — never the owner\'s', async () => {
+    const { page, errors } = await chatApp(env);
+    const gid = await backend(page, () => {
+      const f = window.__fakeChat;
+      const g = f.as('alice').rpc('create_group', { p_name: 'Wolves', p_members: [f.idOf('bob'), f.idOf('carol')] });
+      f.as('alice').rpc('set_group_role', { p_conversation: g, p_user: f.idOf('bob'), p_role: 'leader' });
+      f.befriend('bob', 'dave');
+      f.as('alice').rpc('send_message', { p_conversation: g, p_body: 'owner rules' });
+      f.as('carol').rpc('send_message', { p_conversation: g, p_body: 'rude words' });
+      return g;
+    });
+    await signIn(page, 'bob');
+    await page.click('.chat-row:has-text("Wolves")');
+    await page.waitForSelector('.cm-msg >> text=rude words');
+    await menuOn(page, 'owner rules');
+    assert.equal(await page.locator('.chat-sheet-item:has-text("Delete")').count(), 0, 'no delete on the owner\'s message');
+    await page.keyboard.press('Escape');
+    await menuOn(page, 'rude words');
+    await page.click('.chat-sheet-item:has-text("Delete (as leader)")');
+    assert.match(await page.textContent('.chat-dialog-msg'), /A copy stays in the group log/);
+    await page.click('.chat-dialog-buttons button:text-is("Delete")');
+    await page.waitForSelector('.cm-msg.theirs .cm-deleted >> text=Message deleted');
+    await page.click('.cm-info-btn');
+    await page.waitForSelector('.chat-person:has-text("Alice") .chat-rank.is-owner');
+    assert.equal(await page.locator('.chat-person.is-tappable:has-text("Alice")').count(), 0, 'a leader cannot act on the owner');
+    await page.click('.chat-person.is-tappable:has-text("carol")');
+    assert.deepEqual(await page.$$eval('.chat-sheet-item span:last-child', (els) => els.map((e) => e.textContent)), ['Remove from group']);
+    await page.click('.chat-sheet-item:has-text("Remove from group")');
+    await page.click('.chat-dialog-buttons button:text-is("Remove")');
+    await toast(page, /Removed/);
+    await page.waitForFunction(() => !document.querySelector('.chat-person:has(.chat-person-sub)') || ![...document.querySelectorAll('.chat-person-sub')].some((e) => e.textContent === '@carol'));
+    await page.click('button:has-text("Add people")');
+    await page.click('.chat-pick:has-text("Dave")');
+    await page.click('.chat-page > button:has-text("Add")');
+    await toast(page, /Added/);
+    await page.click('button:has-text("Group log")');
+    await page.waitForSelector('.chat-log-row');
+    const log = await page.$$eval('.chat-log-row', (els) => els.map((e) => e.textContent));
+    assert.ok(log.some((t) => /You added Dave/.test(t)), 'adds are logged');
+    assert.ok(log.some((t) => /You removed carol/.test(t)), 'removals are logged');
+    assert.ok(log.some((t) => /You deleted a message from carol/.test(t) && /rude words/.test(t)), 'the deleted text is kept as evidence');
+    assert.ok(log.some((t) => /Alice made you a leader/.test(t)), 'rank changes are logged');
+    assert.deepEqual(errors, []);
+  });
+
+  test('hand-over takes two steps (type their sign-in name); the old owner becomes a leader', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const gid = await aliceGroup(page);
+    await say(page, 'bob', gid, 'hello group');
+    await page.click('.chat-row:has-text("Wolves")');
+    await page.click('.cm-info-btn');
+    await page.click('.chat-person.is-tappable:has-text("Bob W")');
+    await page.click('.chat-sheet-item:has-text("Hand the group over")');
+    assert.match(await page.textContent('.chat-dialog-msg'), /Bob W \(@bob\).*you become a leader/);
+    await page.click('.chat-dialog-buttons button:text-is("Next")');
+    await page.fill('.chat-dialog input', 'carol');
+    await page.click('.chat-dialog-buttons button:text-is("Hand over")');
+    await page.waitForSelector('.chat-dialog .chat-error >> text=That isn’t their sign-in name');
+    await page.fill('.chat-dialog input', '@Bob');
+    await page.click('.chat-dialog-buttons button:text-is("Hand over")');
+    await toast(page, /Bob W is now the owner/);
+    await page.waitForSelector('.chat-person:has-text("Bob W") .chat-rank.is-owner');
+    await page.waitForSelector('.chat-person:has-text("Alice") .chat-rank.is-leader');
+    assert.equal(await page.locator('button:has-text("Rename group")').count(), 0, 'the old owner has no owner buttons');
+    assert.equal(await page.locator('.chat-person.is-tappable').count(), 1, 'as a leader, alice can still act on carol (a member) only');
+    const roles = await backend(page, (g) => window.__fakeChat.members.filter((m) => m.conversation_id === g).map((m) => m.role).sort(), gid);
+    assert.deepEqual(roles, ['leader', 'member', 'owner'], 'still exactly one owner');
+    assert.deepEqual(errors, []);
+  });
+
   test('the chat fits a small phone (320px) and a desktop without sideways scrolling', async () => {
     for (const [width, height] of [[320, 640], [1280, 800]]) {
       const { page, errors } = await chatApp(env, { width, height });

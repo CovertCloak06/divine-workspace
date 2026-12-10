@@ -226,6 +226,10 @@ export class ChatApi extends EventTarget {
   addMembers(conversationId, ids) { return this.rpc('add_group_members', { p_conversation: conversationId, p_members: ids }); }
   removeMember(conversationId, userId) { return this.rpc('remove_group_member', { p_conversation: conversationId, p_user: userId }); }
   renameGroup(conversationId, name) { return this.rpc('rename_group', { p_conversation: conversationId, p_name: name }); }
+  /** The owner sets someone's rank: 'leader', 'member', or 'owner' (hand the group over). */
+  setRole(conversationId, userId, role) { return this.rpc('set_group_role', { p_conversation: conversationId, p_user: userId, p_role: role }); }
+  /** The group's log of leader actions (owner, leaders, admins). */
+  groupLog(conversationId) { return this.rpc('group_log_list', { p_conversation: conversationId }).then((r) => r || []); }
   leave(conversationId) { return this.rpc('leave_conversation', { p_conversation: conversationId }); }
   /** Send a message. `clientId` (made on the phone) makes re-sending from the outbox
    *  safe: the database hands back the same message instead of making a second one. */

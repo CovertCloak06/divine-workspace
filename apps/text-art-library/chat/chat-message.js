@@ -1,7 +1,7 @@
 // Frostline chat — how one message looks: the bubble, the message it replies to,
 // @mentions, reactions, pins, and shared art drawn like the WoS chat bubble.
 // Everything a member typed goes on the page with textContent (never as HTML).
-import { h, nameOf, nameColor, messageTime } from './chat-dom.js';
+import { h, nameOf, nameColor, messageTime, rankChip } from './chat-dom.js';
 
 const MENTION_RE = /@([A-Za-z0-9_]{3,20})/g;
 
@@ -150,7 +150,8 @@ export function messageEl(m, prev, ctx) {
     class: `cm-msg ${mine ? 'mine' : 'theirs'}${m.art_text && live ? ' has-art' : ''}${forMe ? ' for-me' : ''}${sameRun ? ' same-run' : ''}`,
     dataset: { id: String(m.id) },
   },
-  showName ? h('div', { class: 'cm-sender', text: nameOf(sender), style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null }) : null,
+  showName ? h('div', { class: 'cm-sender', style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null },
+    h('bdi', { text: nameOf(sender) }), rankChip(ctx.roleOf ? ctx.roleOf(m.sender_id) : null)) : null,
   bubble,
   live ? reactionsEl(m, ctx) : null,
   meta);

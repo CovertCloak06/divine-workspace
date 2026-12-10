@@ -3,7 +3,7 @@
 // its outbox (messages show at once and wait for signal by themselves).
 // The chat's info page and "add people" live in chat-convo-info.js.
 import { friendlyError } from './chat-api.js';
-import { h, clear, nameOf, copyText } from './chat-dom.js';
+import { h, clear, nameOf, copyText, rankOf } from './chat-dom.js';
 import { iconBtn } from './chat-ui.js';
 import { messageEl, pendingEl } from './chat-message.js';
 import { createComposer } from './chat-composer.js';
@@ -181,6 +181,7 @@ export function conversationScreen(app, { id }) {
   const ctx = {
     me, myUsername, isGroup: false, usernames: new Set(), blockedIds: new Set(),
     senderOf,
+    roleOf: (uid) => (isGroup() && uid ? people.get(uid)?.role || null : null),
     onOpen: (m) => openMessage(m),
     onReact: (m, emoji) => react(m, emoji),
     onReactors: (m) => reactorsSheet(app, m),
@@ -450,9 +451,17 @@ export function conversationScreen(app, { id }) {
     }
   }
 
+  /** A leader may delete messages of lower ranks in a group (never equal or higher). */
+  function canModDelete(m) {
+    if (!isGroup() || m.sender_id === me || gone) return false;
+    const mine = rankOf(convo()?.my_role);
+    const theirs = m.sender_id ? rankOf(people.get(m.sender_id)?.role) : 0;
+    return mine >= 4 && theirs < mine;
+  }
+
   async function openMessage(m) {
     const mine = m.sender_id === me;
-    const res = await messageSheet(app, m, { mine, canPin: canPin(), canWrite: canWrite() });
+    const res = await messageSheet(app, m, { mine, canPin: canPin(), canWrite: canWrite(), canModDelete: canModDelete(m) });
     if (!res) return;
     const cur = msgs.find((x) => x.id === m.id) || m;
     switch (res.action) {
@@ -464,7 +473,9 @@ export function conversationScreen(app, { id }) {
       case 'unpin': setPin(cur, false); break;
       case 'reactors': reactorsSheet(app, cur); break;
       case 'delete': {
-        if (!(await app.confirm('Delete this message for everyone?', { ok: 'Delete', danger: true }))) return;
+        const ask = mine ? 'Delete this message for everyone?'
+          : `Delete this message from ${nameFor(cur)} for everyone? A copy stays in the group log.`;
+        if (!(await app.confirm(ask, { ok: 'Delete', danger: true }))) return;
         try {
           await api.deleteMessage(cur.id);
           patch(cur.id, () => ({ deleted_at: new Date().toISOString(), body: null, art_text: null, art_title: null, art_id: null, pinned_at: null, reactions: [], mentions: null }));
@@ -545,11 +556,19 @@ export function conversationScreen(app, { id }) {
     }
   };
 
+  let seenRole = at0?.my_role;
+  let seenCount = at0?.member_count;
   s.onData = (what) => {
     if (what === 'convos') {
       const c = convo();
       if (c) app.setTitle(s, app.convoName(c));
       updatePinBar();
+      // someone's rank or the member list changed: names and chips catch up
+      if (c && ready && (c.my_role !== seenRole || c.member_count !== seenCount)) {
+        seenRole = c.my_role;
+        seenCount = c.member_count;
+        api.people(id).then((p) => { setPeople(p); draw(); }).catch(() => {});
+      }
     }
     // blocking / unblocking changes what is shown; other friend updates leave the list alone
     if (what === 'friends' && loaded && app.blockedChanged) draw();
@@ -566,6 +585,8 @@ export function conversationScreen(app, { id }) {
       if (!savedScroll || savedScroll.atBottom) toBottom(); else scroller.scrollTop = savedScroll.top;
       s.poll();
       markRead();
+      // ranks or people may have changed while you were away (e.g. on the info page)
+      if (ready) api.people(id).then((p) => { setPeople(p); if (app.top() === s) draw(); }).catch(() => {});
     }
   };
   /** Back in the tab: catch up, and count what is on screen as read. */
