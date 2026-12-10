@@ -31,6 +31,8 @@ async function open(opts) {
 
 window.FrostlineChat = {
   open: () => open({}),
+  /** An alliance join link / code: the join screen (or one tap, when signed in). */
+  join: (code) => open({ join: code }),
   /** art: { id, title, art } — opens chat on "Send to…" for that piece. */
   shareArt: (art) => open({ share: art }),
 };
@@ -41,6 +43,12 @@ if (btn) {
     open({});
   });
 }
+
+// Opened from an alliance join link: index.html already took the code out of the address
+// bar (before anything could log it) and left it here for one use.
+let joinCode = null;
+try { joinCode = sessionStorage.getItem('frostline:join'); sessionStorage.removeItem('frostline:join'); } catch { /* blocked */ }
+if (joinCode && /^[A-Z0-9]{8}$/.test(joinCode)) open({ join: joinCode });
 
 if (hasSavedSession()) {
   const start = () => loadUi().then((chat) => chat.startBackground()).catch(() => {});

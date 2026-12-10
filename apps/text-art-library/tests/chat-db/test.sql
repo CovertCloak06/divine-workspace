@@ -1230,7 +1230,7 @@ reset role;
 select set_config('request.jwt.claim.sub', :'kx', false);
 set role authenticated;
 select t.raises($$select public.set_display_name('Frostline Admin')$$, 'isn''t allowed', 'members can''t call themselves admin');
-select public.set_display_name(E'[ICE] Wolf​‮ ✓');
+select public.set_display_name(E'[ICE] Wolf\u200B\u202E ✓');
 select t.ok((select display_name = 'Wolf' from public.my_profile()), 'tags, invisible characters and ticks are taken out of names');
 reset role;
 select set_config('request.jwt.claim.sub', :'ka', false);

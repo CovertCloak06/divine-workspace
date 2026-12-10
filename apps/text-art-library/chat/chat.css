@@ -699,3 +699,53 @@ select.chat-input { appearance: auto; }
 .chat-log-what { font-weight: 700; overflow-wrap: anywhere; }
 .chat-log-detail { margin-top: 4px; padding: 6px 8px; border-radius: 8px; background: #0a1628; color: #cfe2f5; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: auto; }
 .chat-log-when { font-size: 12px; margin-top: 2px; }
+
+/* =====================================================================
+   wos125 — Wave 2 step 2: alliances (join screen, waiting, links, requests)
+   ===================================================================== */
+.chat-join-head { display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; padding: 4px 0 6px; }
+.chat-join-badge {
+  min-width: 64px; height: 64px; padding: 0 10px; border-radius: 18px; display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(180deg, #2f86c6, #1d5f93); color: #fff; font: 800 22px/1 'Fredoka', 'Nunito', system-ui, sans-serif;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.chat-join-title { font: 700 20px/1.25 'Fredoka', 'Nunito', system-ui, sans-serif; color: #fff; overflow-wrap: anywhere; }
+.chat-join-signin { border-style: dashed; }
+.chat-or { margin: 6px 0 0; text-align: center; }
+.chat-fineprint { font-size: 12px; text-align: center; margin-top: 4px; }
+.chat-pass-row { display: flex; gap: 8px; align-items: center; }
+.chat-pass-row .chat-input { flex: 1 1 auto; min-width: 0; }
+.chat-pass-toggle { flex: 0 0 auto; min-width: 64px; }
+.chat-signin-name[readonly] { color: #cfe2f5; background: #0f1f36; }
+.chat-signin-edit { flex: 0 0 auto; }
+.chat-signin-card .chat-invite-code { font-size: 24px; letter-spacing: 0.02em; overflow-wrap: anywhere; }
+.chat-waiting-list { display: flex; flex-direction: column; gap: 10px; margin: 4px 0 10px; }
+.chat-waiting-row { padding: 12px; border-radius: 12px; background: var(--c-raise, #172b47); border: 1px solid var(--c-line); display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.chat-waiting-row.is-declined { border-color: rgba(229, 72, 77, 0.45); }
+.chat-waiting-name { font-weight: 800; color: #fff; overflow-wrap: anywhere; }
+.chat-field-label { font-weight: 800; margin-bottom: 6px; }
+.chat-choice-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-choice {
+  min-height: 40px; padding: 0 14px; border-radius: 20px; border: 1.5px solid var(--c-line); background: #0a1628;
+  color: #dcefff; font: 800 14px/1 'Nunito', system-ui, sans-serif; cursor: pointer;
+}
+.chat-choice.is-on { background: var(--c-accent); border-color: var(--c-accent); color: #fff; }
+.chat-choice:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: 2px; }
+.chat-more { margin: 2px 0; }
+.chat-more summary { cursor: pointer; color: var(--c-accent-2); font-weight: 800; padding: 6px 0; }
+.chat-open-warn { border-color: rgba(255, 209, 102, 0.5) !important; }
+.chat-open-warn[hidden] { display: none; }
+.chat-joinlink-card .chat-invite-code { font-size: 24px; }
+.chat-request { align-items: flex-start; }
+.chat-request.is-declined { opacity: 0.75; }
+.chat-request-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.chat-flag { display: block; margin-top: 4px; font-size: 12px; font-weight: 800; color: #ffd166; overflow-wrap: anywhere; }
+.cm-askbar {
+  flex: 0 0 auto; width: 100%; padding: 9px 12px; border: 0; border-bottom: 1px solid rgba(255, 209, 102, 0.35);
+  background: rgba(255, 209, 102, 0.14); color: #ffe2a0; font: 800 14px/1.2 'Nunito', system-ui, sans-serif; text-align: left; cursor: pointer;
+}
+.cm-askbar[hidden] { display: none; }
+.cm-askbar:focus-visible { outline: 2px solid #ffd166; outline-offset: -2px; }
+.chat-tag-row { display: flex; gap: 8px; }
+.chat-tag-input { flex: 1 1 0; min-width: 0; }
+.chat-alliance-row { flex-wrap: wrap; }

@@ -168,7 +168,7 @@ export function messageEl(m, prev, ctx) {
     dataset: { id: String(m.id) },
   },
   showName ? h('div', { class: 'cm-sender', style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null },
-    h('bdi', { text: nameOf(sender) }), rankChip(ctx.roleOf ? ctx.roleOf(m.sender_id) : null)) : null,
+    h('bdi', { text: nameOf(sender) }), rankChip(ctx.roleOf ? ctx.roleOf(m.sender_id) : null, { alliance: !!ctx.isAlliance })) : null,
   bubble,
   live ? reactionsEl(m, ctx) : null,
   meta);

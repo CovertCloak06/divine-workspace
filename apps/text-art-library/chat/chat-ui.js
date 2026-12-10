@@ -7,6 +7,7 @@ import { h, clear, add, avatar, nameOf, shortTime, field, busy } from './chat-do
 import { conversationScreen } from './chat-convo.js';
 import { friendsScreen, newChatScreen, settingsScreen, shareScreen } from './chat-people.js';
 import { Outbox, drafts, recentArt } from './chat-store.js';
+import { joinScreen, joinConfirmScreen, waitingScreen, extractCode, allianceTitle } from './chat-alliance.js';
 
 let instance = null;
 /** The one chat controller for this page. */
@@ -43,6 +44,11 @@ export class ChatApp {
     this.historyPushed = false;
     this.host = window.FrostlineHost || {};
     this.outbox = new Outbox(this);
+    this.pendingJoin = null;      // a join link waiting for sign-in
+    this.msgSeq = {};             // per chat: the last "list can have changed" number seen
+    // screens other modules open (no import cycles)
+    this.authScreen = authScreen;
+    this.homeScreen = homeScreen;
     document.addEventListener('visibilitychange', () => this.onVisibility());
     window.addEventListener('popstate', () => this.onPopState());
   }
@@ -66,6 +72,7 @@ export class ChatApp {
         });
         api.addEventListener('signed-out', () => this.onSignedOut({ note: 'You were signed out. Sign in again to keep chatting.' }));
         api.addEventListener('auth-problem', () => this.onAuthProblem());
+        api.addEventListener('waiting', () => { if (this.isOpen() && this.top()?.kind !== 'waiting') this.reset(waitingScreen); });
         this.api = api;
         return api;
       }).catch((e) => { this.apiPromise = null; throw e; });
@@ -80,7 +87,9 @@ export class ChatApp {
     this.buildShell();
     if (opts.share) this.pendingShare = opts.share;
     this.show();
+    if (opts.join) { await this.openJoin(opts.join); return; }
     if (this.me && this.ready) {
+      if (this.me.pending) { this.reset(waitingScreen); return; }
       this.outbox.load(this.me.id);
       if (this.pendingShare) this.startShare();
       else if (!this.stack.length || this.top().kind === 'auth') this.reset(homeScreen);
@@ -101,12 +110,44 @@ export class ChatApp {
     this.afterSignIn();
   }
 
+
+  /** An alliance join link (or "New alliance" code): show who it's for, then the join
+   *  screen (new account), the one-tap confirm (signed in), or why it doesn't work. */
+  async openJoin(code) {
+    this.reset(loadingScreen);
+    let info = null;
+    try {
+      const api = await this.getApi();
+      if (!this.ready) { await api.init(); this.ready = true; }
+      info = await api.linkInfo(code);
+    } catch (e) {
+      this.reset(problemScreen, { message: friendlyError(e), retry: () => this.open({ join: code }) });
+      return;
+    }
+    if (!info) {
+      this.reset(problemScreen, {
+        message: 'This link doesn’t work any more — ask your R5/R4 in the game for the new one.',
+        retry: () => (this.me ? this.reset(this.me.pending ? waitingScreen : homeScreen) : this.reset(authScreen, { mode: 'signin' })),
+        retryLabel: 'Go to chat',
+      });
+      return;
+    }
+    if (this.me) this.reset(joinConfirmScreen, { code, info });
+    else this.reset(joinScreen, { code, info });
+  }
+
+  /** After joining: straight into that chat. */
+  openConversation(id) {
+    this.reset(homeScreen);
+    if (id) this.go(conversationScreen, { id });
+  }
+
   /** For members who are signed in: fill the unread badge without opening anything. */
   async startBackground() {
     try {
       const api = await this.getApi();
       if (!this.ready) { await api.init(); this.ready = true; }
-      if (!this.me) return;
+      if (!this.me || this.me.pending) return;     // a waiting account holds no live connection
       this.outbox.load(this.me.id);
       api.startLive();
       await this.refreshAll();
@@ -114,7 +155,21 @@ export class ChatApp {
     } catch { /* the badge is a nicety: stay quiet */ }
   }
 
-  afterSignIn() {
+  afterSignIn({ joinedCode = null } = {}) {
+    if (this.me?.pending) {                 // waiting to be let into an alliance
+      this.api.stopLive();
+      this.reset(waitingScreen);
+      return;
+    }
+    if (this.pendingJoin && !joinedCode) {  // signed in from a join link's screen: finish joining
+      const code = this.pendingJoin;
+      this.pendingJoin = null;
+      this.outbox.load(this.me.id);
+      this.api.startLive();
+      this.refreshAll();
+      this.openJoin(code);
+      return;
+    }
     this.outbox.load(this.me.id);
     this.api.startLive();
     this.loaded = { convos: false, friends: false };
@@ -345,6 +400,7 @@ export class ChatApp {
 
   convoName(c) {
     if (!c) return 'Chat';
+    if (c.is_group && c.is_alliance) return allianceTitle({ name: c.name, tag: c.alliance_tag });
     if (c.is_group) return c.name || 'Group';
     if (!c.other_user) return 'Removed member';
     return nameOf({ display_name: c.other_display_name, username: c.other_username });
@@ -353,7 +409,7 @@ export class ChatApp {
   incomingCount() { return this.friends.filter((f) => f.status === 'pending' && f.incoming).length; }
   /** What is meant for you: everything in one-to-one chats; in groups only @mentions of
    *  you and replies to you (group chatter alone never adds to the count). */
-  forMeCount() { return this.convos.reduce((n, c) => n + Number(c.for_me ?? c.unread ?? 0), 0); }
+  forMeCount() { return this.convos.reduce((n, c) => n + Number(c.for_me ?? c.unread ?? 0) + Number(c.pending_requests || 0), 0); }
   quietUnread() { return this.convos.some((c) => c.unread && !Number(c.for_me ?? c.unread)); }
 
   /** The calm badge: the menu button (☰) and Chat inside the menu count only what is
@@ -391,6 +447,12 @@ export class ChatApp {
    *  the changes; the chats list refreshes shortly after. */
   onSignal(sig) {
     if (!sig || !this.me) return;
+    // a reaction (or other in-message change) moves seq but not msg_seq: the open chat
+    // fetches it, but the chats list has nothing new to show
+    const cid = sig.conversation_id;
+    const ms = Number(sig.msg_seq || 0);
+    const listChanged = !ms || ms > (this.msgSeq[cid] || 0);
+    if (ms) this.msgSeq[cid] = Math.max(ms, this.msgSeq[cid] || 0);
     const s = this.isOpen() && !document.hidden ? this.top() : null;
     if (s && s.convoId === sig.conversation_id && s.onSignal) {
       // the open chat fetches just its changes; the chats list catches up when you go back
@@ -398,6 +460,7 @@ export class ChatApp {
       this.convosStale = true;
       return;
     }
+    if (!listChanged) return;
     // the list (and the badge) catch up shortly — at most once every 2 s while chat is
     // closed, so a busy chat doesn't refetch it on every message (and never starves it)
     if (this.isOpen()) this.debounce('convos', () => this.refreshConvos(), 600);
@@ -621,25 +684,25 @@ function loadingScreen() {
   return { kind: 'loading', title: 'Chat', body: h('div', { class: 'chat-center' }, h('div', { class: 'chat-spinner', 'aria-hidden': 'true' }), h('p', { text: 'Opening chat…' })) };
 }
 
-function problemScreen(_app, { message, retry }) {
+function problemScreen(_app, { message, retry, retryLabel = 'Try again' }) {
   return {
     kind: 'problem',
     title: 'Chat',
     body: h('div', { class: 'chat-center' },
       h('p', { class: 'chat-error', text: message }),
-      h('button', { class: 'chat-btn primary', type: 'button', text: 'Try again', onclick: retry })),
+      h('button', { class: 'chat-btn primary', type: 'button', text: retryLabel, onclick: retry })),
   };
 }
 
 /** Sign in, or join with an invite code. */
-export function authScreen(app, { mode = 'signin', note = '' } = {}) {
+export function authScreen(app, { mode = 'signin', note = '', username = '' } = {}) {
   const s = { kind: 'auth', title: 'Frostline Chat' };
   const wrap = h('div', { class: 'chat-auth' });
   const tabs = h('div', { class: 'chat-seg', role: 'tablist' });
   const formHolder = h('div');
   const share = app.pendingShare;
   const banner = h('p', { class: 'chat-note', role: 'status', hidden: true });
-  let prefillUser = '';
+  let prefillUser = username || '';
   add(wrap,
     h('div', { class: 'chat-auth-hero' },
       h('div', { class: 'chat-auth-icon', 'aria-hidden': 'true', text: '💬' }),
@@ -680,7 +743,9 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
   }
 
   function joinForm() {
-    const code = h('input', { class: 'chat-input chat-code', name: 'invite', autocomplete: 'off', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false', maxlength: 12, placeholder: 'ABCD-2345', required: true, autofocus: true });
+    const code = h('input', { class: 'chat-input chat-code', name: 'invite', autocomplete: 'off', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false', maxlength: 400, placeholder: 'ABCD-2345 or a join link', required: true, autofocus: true });
+    // a pasted join link or a whole WoS message: keep just the code
+    code.addEventListener('change', () => { const c = extractCode(code.value); if (c) code.value = `${c.slice(0, 4)}-${c.slice(4)}`; });
     const user = h('input', { class: 'chat-input', name: 'username', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: 20, required: true });
     const disp = h('input', { class: 'chat-input', name: 'display', autocomplete: 'nickname', maxlength: 40 });
     const pass = h('input', { class: 'chat-input', name: 'new-password', type: 'password', autocomplete: 'new-password', required: true, minlength: 8 });
@@ -688,16 +753,17 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
     const submit = h('button', { class: 'chat-btn primary wide', type: 'submit', text: 'Join Frostline chat' });
     const fields = { invite: code, username: user, password: pass };
     const form = h('form', { class: 'chat-form', novalidate: true },
-      field('Invite code', code),
+      field('Invite code or join link', code),
       field('Pick a username', user, '3–20 lowercase letters, numbers or _ — friends add you by this name.'),
-      field('Your name (optional)', disp, 'Shown in chats. You can change it later.'),
+      field('Your name in WoS (optional)', disp, 'Shown in chats. You can change it later.'),
       field('Pick a password', pass, 'At least 8 characters.'),
       showToggle(pass), err, submit);
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       err.textContent = '';
       for (const f of Object.values(fields)) f.classList.remove('invalid');
-      const problem = !/^[A-Z0-9]{8}$/.test(normInvite(code.value)) ? ['invite', 'Invite codes are 8 letters and numbers']
+      const typed = extractCode(code.value) || normInvite(code.value);
+      const problem = !/^[A-Z0-9]{8}$/.test(typed) ? ['invite', 'Invite codes are 8 letters and numbers']
         : !USERNAME_RE.test(user.value.trim().toLowerCase()) ? ['username', 'Usernames are 3–20 lowercase letters, numbers or _']
           : pass.value.length < 8 ? ['password', 'Passwords need at least 8 characters'] : null;
       if (problem) {
@@ -708,7 +774,10 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
       }
       busy(submit, async () => {
         try {
-          await (await app.getApi()).signUp({ invite: code.value, username: user.value, password: pass.value, displayName: disp.value });
+          // an alliance link's code: the alliance's own join screen instead
+          const info = await (await app.getApi()).linkInfo(typed).catch(() => null);
+          if (info) { app.reset(joinScreen, { code: typed, info }); return; }
+          await (await app.getApi()).signUp({ invite: typed, username: user.value, password: pass.value, displayName: disp.value });
           app.afterSignIn();
           app.toast('Welcome to Frostline chat!');
         } catch (e2) {
@@ -731,7 +800,7 @@ export function authScreen(app, { mode = 'signin', note = '' } = {}) {
   }
 
   function draw() {
-    clear(tabs).append(tabBtn('signin', 'Sign in'), tabBtn('join', 'I have an invite'));
+    clear(tabs).append(tabBtn('signin', 'Sign in'), tabBtn('join', 'I have a code'));
     clear(formHolder).append(mode === 'join' ? joinForm() : signInForm());
     if (s === app.top()) requestAnimationFrame(() => s.focus && !window.matchMedia('(pointer: coarse)').matches && s.focus.focus());
   }

@@ -3,15 +3,8 @@
 import { friendlyError } from './chat-api.js';
 import { h, clear, avatar, nameOf, busy, shortTime, rankOf, rankChip } from './chat-dom.js';
 import { homeScreen } from './chat-ui.js';
+import { joinLinkSection, requestsSection, groupLogSheet } from './chat-alliance.js';
 
-const LOG_WORDS = {
-  add: (a, t) => `${a} added ${t}`,
-  remove: (a, t) => `${a} removed ${t}`,
-  promote: (a, t) => `${a} made ${t} a leader`,
-  demote: (a, t) => `${a} took away ${t}'s leader rank`,
-  handover: (a, t) => `${a} handed the group to ${t}`,
-  delete: (a, t) => `${a} deleted a message from ${t}`,
-};
 
 /* ---------------- chat info ---------------- */
 export function conversationInfoScreen(app, { id }) {
@@ -33,7 +26,7 @@ export function conversationInfoScreen(app, { id }) {
     return h('div', { class: 'chat-person' },
       avatar(p.user_id, nameOf(p), { size: 36 }),
       h('span', { class: 'chat-person-main' },
-        h('span', { class: 'chat-person-name' }, h('bdi', { text: nameOf(p) }), p.user_id === me ? ' (you)' : '', rankChip(p.role)),
+        h('span', { class: 'chat-person-name' }, h('bdi', { text: nameOf(p) }), p.user_id === me ? ' (you)' : '', rankChip(p.role, { alliance: !!convo()?.is_alliance })),
         h('span', { class: 'chat-person-sub', text: `@${p.username}` })),
       extra || null);
   }
@@ -45,9 +38,10 @@ export function conversationInfoScreen(app, { id }) {
     const theirs = rankOf(p.role);
     if (p.user_id === me || mine < 4) return [];
     const out = [];
-    if (mine === 5 && theirs === 1) out.push(['promote', '⭐', 'Make leader']);
-    if (mine === 5 && theirs === 4) out.push(['demote', '↓', 'Take away leader rank']);
-    if (mine === 5) out.push(['handover', '👑', 'Hand the group over']);
+    const ally = !!convo()?.is_alliance;
+    if (mine === 5 && theirs === 1) out.push(['promote', '⭐', ally ? 'Make R4' : 'Make leader']);
+    if (mine === 5 && theirs === 4) out.push(['demote', '↓', ally ? 'Take away R4' : 'Take away leader rank']);
+    if (mine === 5) out.push(['handover', '👑', ally ? 'Hand the alliance over (make R5)' : 'Hand the group over']);
     if (theirs === 1) out.push(['remove', '🚪', 'Remove from group', 'danger']);
     return out;
   }
@@ -59,7 +53,7 @@ export function conversationInfoScreen(app, { id }) {
         h('div', { class: 'chat-sheet-head' },
           avatar(p.user_id, nameOf(p), { size: 40 }),
           h('div', { class: 'chat-sheet-who' },
-            h('div', { class: 'chat-sheet-title' }, h('bdi', { text: nameOf(p) }), rankChip(p.role)),
+            h('div', { class: 'chat-sheet-title' }, h('bdi', { text: nameOf(p) }), rankChip(p.role, { alliance: !!convo()?.is_alliance })),
             h('div', { class: 'chat-dim', text: `@${p.username}` }))),
         acts.length ? h('div', { class: 'chat-sheet-list' }, acts.map(([action, icon, label, cls]) =>
           h('button', { class: `chat-sheet-item ${cls || ''}`.trim(), type: 'button', onclick: () => done(action) },
@@ -75,7 +69,8 @@ export function conversationInfoScreen(app, { id }) {
     if (!action || !c) return;
     const who = `${nameOf(p)} (@${p.username})`;
     try {
-      if (action === 'promote') { await api.setRole(id, p.user_id, 'leader'); app.toast(`${nameOf(p)} is now a leader`); }
+      const ally = !!c.is_alliance;
+      if (action === 'promote') { await api.setRole(id, p.user_id, 'leader'); app.toast(`${nameOf(p)} is now ${ally ? 'an R4' : 'a leader'}`); }
       if (action === 'demote') { await api.setRole(id, p.user_id, 'member'); app.toast(`${nameOf(p)} is a member again`); }
       if (action === 'remove') {
         if (!(await app.confirm(`Remove ${who} from “${c.name}”?`, { ok: 'Remove', danger: true }))) return;
@@ -83,42 +78,22 @@ export function conversationInfoScreen(app, { id }) {
         app.toast('Removed');
       }
       if (action === 'handover') {
-        if (!(await app.confirm(`Hand “${c.name}” over to ${who}? They become the owner and you become a leader.`, { ok: 'Next', danger: true }))) return;
+        const msg = ally ? `Hand ${app.convoName(c)} over to ${who}? They become R5 and you become an R4.`
+          : `Hand “${c.name}” over to ${who}? They become the owner and you become a leader.`;
+        if (!(await app.confirm(msg, { ok: 'Next', danger: true }))) return;
         const typed = await app.prompt(`To be sure, type their sign-in name: ${p.username}`, {
           ok: 'Hand over', placeholder: p.username, maxlength: 20,
           validate: (v) => (v.trim().toLowerCase().replace(/^@/, '') === p.username ? null : 'That isn’t their sign-in name'),
         });
         if (typed === null) return;
         await api.setRole(id, p.user_id, 'owner');
-        app.toast(`${nameOf(p)} is now the owner`);
+        app.toast(`${nameOf(p)} is now ${ally ? 'the R5' : 'the owner'}`);
       }
     } catch (e) { app.toast(friendlyError(e)); }
     await app.refreshConvos();
     await loadPeople();
   }
 
-  function logSheet() {
-    return app.openSheet((done) => {
-      const list = h('div', { class: 'chat-sheet-list chat-log', text: 'Loading…' });
-      api.groupLog(id).then((rows) => {
-        clear(list);
-        if (!rows.length) { list.append(h('p', { class: 'chat-dim', text: 'Nothing yet. Leader actions show here for 90 days.' })); return; }
-        for (const r of rows) {
-          const a = r.actor === me ? 'You' : nameOf({ username: r.actor_username, display_name: r.actor_name });
-          const t = r.target === me ? 'you' : nameOf(r.target_username ? { username: r.target_username, display_name: r.target_name } : null);
-          const say = LOG_WORDS[r.action] || ((x, y) => `${x} → ${y}`);
-          list.append(h('div', { class: 'chat-log-row' },
-            h('div', { class: 'chat-log-what', text: say(a, t) }),
-            r.detail ? h('div', { class: 'chat-log-detail', text: r.detail }) : null,
-            h('div', { class: 'chat-dim chat-log-when', text: shortTime(r.created_at) })));
-        }
-      }).catch((e) => { clear(list).append(h('p', { class: 'chat-error', text: friendlyError(e) })); });
-      return { body: [h('div', { class: 'chat-sheet-head' }, h('h3', { class: 'chat-sheet-title', text: 'Group log' }),
-        h('button', { class: 'chat-icon-btn chat-sheet-close', type: 'button', 'aria-label': 'Close', onclick: () => done(null) }, h('span', { 'aria-hidden': 'true', text: '×' }))),
-      h('p', { class: 'chat-dim', text: 'Who added, removed, promoted or deleted what — the last 90 days. Only the owner and leaders see this.' }),
-      list] };
-    }, { label: 'Group log', cls: 'is-tall' });
-  }
 
   function draw() {
     const c = convo();
@@ -129,7 +104,8 @@ export function conversationInfoScreen(app, { id }) {
     wrap.append(h('div', { class: 'chat-info-head' },
       avatar(c.is_group ? c.id : c.other_user, name, { group: c.is_group, size: 64 }),
       h('div', { class: 'chat-info-name', text: name }),
-      !c.is_group && c.other_username ? h('div', { class: 'chat-dim', text: `@${c.other_username}` }) : null));
+      !c.is_group && c.other_username ? h('div', { class: 'chat-dim', text: `@${c.other_username}` }) : null,
+      c.is_alliance ? h('div', { class: 'chat-dim', text: `Alliance${c.alliance_state ? ` · State ${c.alliance_state}` : ''}` }) : null));
 
     if (c.is_group) {
       const owner = c.my_role === 'owner';
@@ -144,6 +120,25 @@ export function conversationInfoScreen(app, { id }) {
         }));
       }
       const leader = rankOf(c.my_role) >= 4;
+      if (c.is_alliance && leader) {
+        const refresh = () => app.refreshConvos();
+        wrap.append(requestsSection(app, c, { onChange: () => { loadPeople(); refresh(); } }));
+        wrap.append(joinLinkSection(app, c, { isR5: c.my_role === 'owner', onChange: refresh }));
+      }
+      if (c.is_alliance && c.my_role === 'owner') {
+        wrap.append(h('button', {
+          class: 'chat-btn', type: 'button', text: 'Alliance tag and state',
+          onclick: async () => {
+            const tag = await app.prompt('Alliance tag (3 letters or numbers, exactly as in WoS)', { value: c.alliance_tag || '', ok: 'Next', maxlength: 3,
+              validate: (v) => (!v.trim() || /^[A-Za-z0-9]{3}$/.test(v.trim()) ? null : 'A tag is 3 letters or numbers') });
+            if (tag === null) return;
+            const st = await app.prompt('State number (optional)', { value: c.alliance_state ? String(c.alliance_state) : '', ok: 'Save', maxlength: 5, type: 'text',
+              validate: (v) => (!v.trim() || /^\d{1,5}$/.test(v.trim()) ? null : 'A state is a number') });
+            if (st === null) return;
+            try { await api.setAllianceTag(id, tag.trim(), st.trim() ? Number(st.trim()) : null); await app.refreshConvos(); draw(); app.toast('Saved'); } catch (e) { app.toast(friendlyError(e)); }
+          },
+        }));
+      }
       wrap.append(h('h3', { class: 'chat-section-title', text: `People (${people.length || c.member_count})` }));
       if (leader) wrap.append(h('p', { class: 'chat-dim chat-hint', text: 'Tap someone to change their rank or remove them.' }));
       const listEl = h('div', { class: 'chat-people' });
@@ -164,7 +159,7 @@ export function conversationInfoScreen(app, { id }) {
       if (leader) {
         wrap.append(h('div', { class: 'chat-info-actions' },
           h('button', { class: 'chat-btn primary', type: 'button', text: '＋ Add people', onclick: () => app.go(addMembersScreen, { id }) }),
-          h('button', { class: 'chat-btn', type: 'button', text: '📜 Group log', onclick: () => logSheet() })));
+          h('button', { class: 'chat-btn', type: 'button', text: '📜 Group log', onclick: () => groupLogSheet(app, id) })));
       }
       wrap.append(h('button', {
         class: 'chat-btn danger wide', type: 'button', text: 'Leave group',

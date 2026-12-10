@@ -3,6 +3,7 @@
 import { friendlyError, normUsername, USERNAME_RE } from './chat-api.js';
 import { h, clear, add, avatar, nameOf, shortTime, field, busy, copyText } from './chat-dom.js';
 import { conversationScreen } from './chat-convo.js';
+import { allianceTitle, joinUrl, joinMessage, groupLogSheet } from './chat-alliance.js';
 
 function personMain(p, sub) {
   return h('span', { class: 'chat-person-main' },
@@ -265,9 +266,9 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
   const paint = (t, ...nodes) => { if (t === ticket) clear(pane).append(...nodes); };
   function draw() {
     const t = ++ticket;
-    clear(tabs).append(tabBtn('invites', 'Invites'), tabBtn('members', 'Members'), tabBtn('reports', 'Reports'), tabBtn('room', 'Room'));
+    clear(tabs).append(tabBtn('invites', 'Invites'), tabBtn('alliances', 'Alliances'), tabBtn('members', 'Members'), tabBtn('reports', 'Reports'), tabBtn('room', 'Room'));
     clear(pane).append(h('p', { class: 'chat-dim', text: 'Loading…' }));
-    ({ invites: drawInvites, members: drawMembers, reports: drawReports, room: drawRoom })[tab](t).catch((e) => {
+    ({ invites: drawInvites, alliances: drawAlliances, members: drawMembers, reports: drawReports, room: drawRoom })[tab](t).catch((e) => {
       paint(t, h('p', { class: 'chat-error', text: friendlyError(e) }));
     });
   }
@@ -410,9 +411,98 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
         }));
       }
       listEl.append(h('div', { class: 'chat-person chat-person-wrap' }, avatar(m.id, nameOf(m), { size: 36 }),
-        personMain(m, `@${m.username}${m.is_admin ? ' · admin' : ''}${self ? ' · you' : ''}`), actions));
+        personMain(m, `@${m.username}${m.is_admin ? ' · admin' : ''}${m.pending ? ' · waiting to be let into an alliance' : ''}${self ? ' · you' : ''}`), actions));
     }
     paint(t, h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: `Members (${rows.length})` }), listEl));
+  }
+
+  /* Alliances: start one (a one-use code for its R5 — you never join it), see them all,
+     and fix the rare problem (set the R5, read the log, stop being an alliance). */
+  async function drawAlliances(t) {
+    const nameIn = h('input', { class: 'chat-input', maxlength: 40, placeholder: 'Alliance name (as in WoS)', 'aria-label': 'Alliance name' });
+    const tagIn = h('input', { class: 'chat-input chat-tag-input', maxlength: 3, placeholder: 'Tag', 'aria-label': 'Alliance tag (3 letters or numbers)', autocapitalize: 'off', spellcheck: 'false' });
+    const stateIn = h('input', { class: 'chat-input chat-tag-input', maxlength: 5, placeholder: 'State #', inputmode: 'numeric', 'aria-label': 'State number' });
+    const make = h('button', { class: 'chat-btn primary wide', type: 'button', text: 'Make a code for its R5' });
+    const result = h('div');
+    const codeCard = (code, info, lead) => {
+      const card = h('div', { class: 'chat-invite-card' },
+        h('div', { class: 'chat-dim', text: lead }),
+        h('div', { class: 'chat-invite-code', text: `${code.slice(0, 4)}-${code.slice(4)}` }),
+        h('div', { class: 'chat-info-actions' },
+          h('button', { class: 'chat-btn primary', type: 'button', text: '📋 Copy message', onclick: async () => { await copyText(joinMessage(code, info).replace(/^Join/, 'Start')); app.toast('Copied — send it to the R5'); } }),
+          h('button', { class: 'chat-btn', type: 'button', text: 'Copy link', onclick: async () => { await copyText(joinUrl(code)); app.toast('Link copied'); } })));
+      return card;
+    };
+    make.addEventListener('click', () => busy(make, async () => {
+      const name = nameIn.value.trim();
+      const tag = tagIn.value.trim();
+      const st = stateIn.value.trim();
+      if (!name) { app.toast('Give the alliance a name'); nameIn.focus(); return; }
+      if (tag && !/^[A-Za-z0-9]{3}$/.test(tag)) { app.toast('A tag is 3 letters or numbers'); tagIn.focus(); return; }
+      if (st && !/^\d{1,5}$/.test(st)) { app.toast('A state is a number'); stateIn.focus(); return; }
+      try {
+        const code = await api.createAlliance(name, tag, st ? Number(st) : null);
+        nameIn.value = ''; tagIn.value = ''; stateIn.value = '';
+        clear(result).append(codeCard(code, { name, tag }, 'Send this to the alliance’s R5 (works once, for 30 days). Whoever uses it becomes R5:'));
+        await listAlliances();
+      } catch (e) { app.toast(friendlyError(e)); }
+    }));
+    const listEl = h('div', { class: 'chat-people' });
+    let members = null;
+    async function memberByUsername(u) {
+      if (!members) members = await api.members();
+      return members.find((m) => m.username === normUsername(u)) || null;
+    }
+    async function listAlliances() {
+      const rows = await api.alliances();
+      clear(listEl);
+      if (!rows.length) { listEl.append(h('p', { class: 'chat-dim', text: 'No alliances yet.' })); return; }
+      for (const a of rows) {
+        if (a.start_code) {
+          listEl.append(h('div', { class: 'chat-person chat-person-wrap' },
+            personMain({ display_name: allianceTitle(a), username: '' }, `waiting for its R5 · code ${a.start_code.slice(0, 4)}-${a.start_code.slice(4)} · until ${shortTime(a.start_expires_at)}`),
+            h('span', { class: 'chat-person-actions' },
+              h('button', { class: 'chat-btn small', type: 'button', text: 'Copy', onclick: async () => { await copyText(joinMessage(a.start_code, a).replace(/^Join/, 'Start')); app.toast('Copied'); } }),
+              h('button', { class: 'chat-btn small danger', type: 'button', text: 'Cancel', onclick: async () => { try { await api.revokeInvite(a.start_code); await listAlliances(); } catch (e) { app.toast(friendlyError(e)); } } }))));
+          continue;
+        }
+        const facts = [`R5 ${a.owner_name || a.owner_username || '—'}${a.owner_username ? ` (@${a.owner_username})` : ''}`, `${a.members} people`,
+          a.link_live ? 'join link on' : 'no join link', a.waiting ? `${a.waiting} waiting` : null].filter(Boolean).join(' · ');
+        listEl.append(h('div', { class: 'chat-person chat-person-wrap chat-alliance-row' },
+          personMain({ display_name: allianceTitle(a), username: '' }, facts),
+          a.owner_changed_auto_at ? h('span', { class: 'chat-flag', text: `⚠ R5 changed automatically on ${shortTime(a.owner_changed_auto_at)} (the old R5’s account was removed)` }) : null,
+          h('span', { class: 'chat-person-actions' },
+            h('button', {
+              class: 'chat-btn small', type: 'button', text: 'Set R5',
+              onclick: async () => {
+                const u = await app.prompt(`Who should be R5 of ${allianceTitle(a)}? Type their sign-in name (they must be in the alliance). The old R5 becomes an R4.`, { ok: 'Set R5', placeholder: 'sign-in name', maxlength: 21 });
+                if (u === null) return;
+                try {
+                  const m = await memberByUsername(u);
+                  if (!m) { app.toast('No member with that sign-in name'); return; }
+                  await api.setOwner(a.id, m.id);
+                  app.toast(`@${m.username} is now R5`);
+                  await listAlliances();
+                } catch (e) { app.toast(friendlyError(e)); }
+              },
+            }),
+            h('button', { class: 'chat-btn small', type: 'button', text: 'Log', onclick: () => groupLogSheet(app, a.id) }),
+            h('button', {
+              class: 'chat-btn small danger', type: 'button', text: 'Stop',
+              onclick: async () => {
+                if (!(await app.confirm(`Stop ${allianceTitle(a)} being an alliance? The group stays, but its join link stops and nobody is left waiting.`, { ok: 'Stop', danger: true }))) return;
+                try { await api.stopAlliance(a.id); await listAlliances(); } catch (e) { app.toast(friendlyError(e)); }
+              },
+            }))));
+      }
+    }
+    await listAlliances();
+    paint(t,
+      h('section', { class: 'chat-section' },
+        h('h3', { class: 'chat-section-title', text: 'Start an alliance' }),
+        h('p', { class: 'chat-dim', text: 'You make one code for its R5. They (or an existing member) use it and become R5 — you don’t join. After that, its R5/R4 run it: join link, letting people in, ranks.' }),
+        nameIn, h('div', { class: 'chat-tag-row' }, tagIn, stateIn), make, result),
+      h('section', { class: 'chat-section' }, h('h3', { class: 'chat-section-title', text: 'Alliances' }), listEl));
   }
 
   async function drawReports(t) {

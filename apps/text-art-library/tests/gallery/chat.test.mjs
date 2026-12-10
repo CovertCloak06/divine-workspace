@@ -131,7 +131,7 @@ siteSuite('chat', (env) => {
     const { page, errors } = await chatApp(env, { seed: { invites: ['JOINME23', 'USEDUP99'] } });
     await backend(page, () => { window.__fakeChat.invites.get('USEDUP99').use_count = 1; });
     await openChat(page);
-    await page.click('.chat-seg-btn >> text=I have an invite');
+    await page.click('.chat-seg-btn >> text=I have a code');
     const fnCalls = () => backend(page, () => window.__fakeChat.calls.filter((c) => c.name === 'fn.signup').length);
     await page.fill('.chat-form input[name=invite]', 'abc');
     await page.fill('.chat-form input[name=username]', 'erin');
@@ -533,7 +533,7 @@ siteSuite('chat', (env) => {
   test('joining, when the automatic sign-in fails, sends you to Sign in (the invite is not wasted again)', async () => {
     const { page, errors } = await chatApp(env);
     await openChat(page);
-    await page.click('.chat-seg-btn >> text=I have an invite');
+    await page.click('.chat-seg-btn >> text=I have a code');
     await page.fill('.chat-form input[name=invite]', 'JOINME23');
     await page.fill('.chat-form input[name=username]', 'erin');
     await page.fill('.chat-form input[name=new-password]', 'erinpass1');

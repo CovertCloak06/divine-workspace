@@ -77,6 +77,8 @@ export function conversationScreen(app, { id }) {
   const olderBtn = h('button', { class: 'chat-btn small cm-older', type: 'button', text: 'Show earlier messages', hidden: true, onclick: () => loadOlderClick() });
   const scroller = h('div', { class: 'cm-scroll', role: 'log', 'aria-label': 'Messages' }, olderBtn, list);
   const pinBar = h('button', { class: 'cm-pinbar', type: 'button', hidden: true, onclick: () => openPins() });
+  // R5/R4 of an alliance: people waiting to be let in
+  const askBar = h('button', { class: 'cm-askbar', type: 'button', hidden: true, onclick: () => app.go(conversationInfoScreen, { id }) });
   const pill = h('button', { class: 'cm-new-pill', type: 'button', hidden: true, onclick: () => { toBottom(true); hidePill(); } });
   const notice = h('div', { class: 'cm-notice', hidden: true });
   const composer = createComposer(app, {
@@ -91,7 +93,7 @@ export function conversationScreen(app, { id }) {
   composer.refreshArt();
   s.focus = composer.input;
   s.actions = [iconBtn('ⓘ', 'Chat info', () => app.go(conversationInfoScreen, { id }), { cls: 'cm-info-btn' })];
-  s.body = h('div', { class: 'cm-wrap' }, pinBar, h('div', { class: 'cm-scroll-wrap' }, scroller, pill), notice, composer.el);
+  s.body = h('div', { class: 'cm-wrap' }, askBar, pinBar, h('div', { class: 'cm-scroll-wrap' }, scroller, pill), notice, composer.el);
 
   const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   const toBottom = (smooth = false) => {
@@ -209,6 +211,7 @@ export function conversationScreen(app, { id }) {
     clear(list);
     if (!loaded) { list.append(h('div', { class: 'chat-center chat-dim', text: 'Loading messages…' })); return; }
     ctx.isGroup = isGroup();
+    ctx.isAlliance = !!convo()?.is_alliance;
     ctx.usernames = usernames();
     ctx.blockedIds = app.blockedIds;
     const pend = pendingItems();
@@ -229,7 +232,14 @@ export function conversationScreen(app, { id }) {
     updatePinBar();
   }
 
+  function updateAskBar() {
+    const n = Number(convo()?.pending_requests || 0);
+    askBar.hidden = !n;
+    askBar.textContent = n ? `🛡 ${n} want${n === 1 ? 's' : ''} to join · Review` : '';
+  }
+
   function updatePinBar() {
+    updateAskBar();
     const c = convo();
     const n = Number(c?.pin_count || 0);
     pinBar.hidden = !n || gone;
@@ -562,17 +572,16 @@ export function conversationScreen(app, { id }) {
     }
   };
 
-  let seenRole = at0?.my_role;
-  let seenCount = at0?.member_count;
+  let seenPeople = at0 ? `${at0.people_changed_at || ''}|${at0.my_role}|${at0.member_count}` : '';
   s.onData = (what) => {
     if (what === 'convos') {
       const c = convo();
       if (c) app.setTitle(s, app.convoName(c));
       updatePinBar();
       // someone's rank or the member list changed: names and chips catch up
-      if (c && ready && (c.my_role !== seenRole || c.member_count !== seenCount)) {
-        seenRole = c.my_role;
-        seenCount = c.member_count;
+      const now = c ? `${c.people_changed_at || ''}|${c.my_role}|${c.member_count}` : '';
+      if (c && ready && now !== seenPeople) {
+        seenPeople = now;
         api.people(id).then((p) => { setPeople(p); draw(); }).catch(() => {});
       }
     }
