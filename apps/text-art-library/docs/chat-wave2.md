@@ -1,131 +1,125 @@
-# Frostline chat — Wave 2: Alliances (design)
+# Frostline chat — Wave 2: Alliances (design, v2)
 
-Status: design, before building. Owner decisions so far:
-- Chat keeps **its own sign-in** for now. The art gallery stays fully usable with no
-  account (regulars must never be locked out of art). **Later goal:** one Frostline
-  sign-in for all features (the chat account becomes that account; art stays open
-  without one). Nothing in Wave 2 may make the gallery need a login.
-- Invite-only stays the rule: every account still comes from a code an admin made, or
-  (new) from an **alliance join link** made by that alliance's leaders.
-- The owner and their partner (the site admins) should only get **escalations**;
-  each alliance's leaders run their own group.
+v1 was attacked by four independent critics (abuse/security, WoS alliance practice,
+database fit, scope) and merged into this version. Owner decisions are marked **(owner)**.
 
-## Words
+## Fixed decisions
 
-| Word | Meaning |
-|---|---|
-| Alliance | A group chat an admin has marked as an alliance (optional 2–4 letter tag, e.g. `ICE`). Only alliances get join links made by leaders. |
-| R5 | The group's owner (one per group). |
-| R4 | A leader. The R5 picks them. |
-| Member | Everyone else in the group. |
+- Chat keeps **its own sign-in** for now; the gallery never needs an account. Later goal:
+  one Frostline sign-in for all features (art stays open without one). **(owner)**
+- Invite-only stays: every account comes from an admin code, an admin's "New alliance"
+  code, or an alliance join link.
+- Site admins (the owner and partner) only get **escalations**. **(owner)**
+- **No-approval links:** only the R5 can make one, for at most 20 people and 2 days, with
+  a warning "anyone who sees this gets in". All other links need R5/R4 to let each person
+  in. **(owner)**
+- **Reports about leaders:** about an R4 → that alliance's R5 (never the R4); about the R5
+  → the admins; anything unhandled for 3 days → the admins. **(owner)**
+- **Link life:** approval links last until a leader stops them (1 / 7 / 30 days also
+  offered). **(owner)**
+- Words: R5/R4 **only in alliances**; ordinary groups say owner/leader. One label,
+  "📋 Copy for WoS", everywhere. Plain words for non-native speakers ("People: 12 of
+  100 used", "Works for: 7 days", "R5/R4 let each person in", "Send to Frostline admins",
+  "Stop writing for: 1 hour…").
 
-## 1. Alliance join link (one link for everyone)
+## Build order (each step its own database update, tests and screens)
 
-- R5/R4 of an alliance make a link: **seats** (how many people may use it, 1–200),
-  **expiry** (1 day … 30 days), **leader approval** (ON by default).
-- The link is `https://frostline-art.netlify.app/#join=CODE` (CODE = 8 letters/numbers,
-  same alphabet as invite codes). The `#…` part never reaches any server log.
-- Leaders see each link's seats used, can copy it ("Copy for WoS" text ready to paste
-  in alliance chat) and cancel it.
-- Opening the link:
-  - **No account yet → "Join [ICE] Wolves" screen (≈30 seconds):** in-game name,
-    username (suggested from the in-game name), password. One tap creates the account.
-    - Approval ON: the account starts as **waiting**. It can sign in but sees only
-      "Waiting for an R5/R4 of [ICE] to let you in" (it cannot add friends, make
-      groups or message anyone). Approve → it becomes a normal member and lands in
-      the alliance with the welcome card. Decline → "Not accepted — ask your R5/R4 in
-      the game"; the admin can remove such accounts.
-    - Approval OFF: lands straight in the alliance.
-  - **Already signed in → "Join [ICE] Wolves?"** → a join request (or straight in when
-    approval is off).
-- Seats are used when the account is made / the request is sent (so a declined spam
-  request still costs a seat — leaders can cancel and remake a link).
-- The group's 200-person cap still applies.
-- Before signing up, the screen needs the alliance's name: the `chat-account` Edge
-  Function gets a public `link_info` action (code → alliance name, tag, approval
-  on/off, still valid?). The database stays closed to signed-out visitors (only
-  `keepalive()` is public).
+### Step 1 — Ranks (built first)
+- Owner/R5 makes and unmakes leaders/R4s, hands the group over (two-step confirm showing
+  the @sign-in name; old owner becomes a leader). Exactly one owner (unique index).
+- Leaders add their friends, remove members, delete members' messages. Nobody acts on
+  equal or higher rank; the owner takes a leader's rank away before removing them.
+- Group log (90 days): adds, removals, rank changes, hand-overs, leader deletes (with the
+  deleted text as evidence); readable by the owner, leaders and site admins.
+- Limits: 30 rank changes / removals / leader deletes per hour.
+- Screens: tap a person in group info → a sheet with only the actions your rank allows;
+  owner/leader chips next to names; leader "Delete" in the message menu; the group log.
 
-## 2. Ranks (R5 / R4 / member)
+### Step 2 — Alliance join
+- `invites.kind` ('invite' | 'join' | 'alliance'), `requires_approval` (column default
+  false; the UI defaults new join links to approval ON). Only kind='invite' counts toward
+  the admins' 50-open cap / list / demotion revoke.
+- **Admin → Alliances → New alliance** (name, 3-character tag kept as typed, optional
+  state #): a one-use 'alliance' code/link. Whoever uses it (new account or signed-in
+  member) becomes R5 of a new alliance group (no friend needed, admin never joins). The
+  list shows name, tag, R5, size, link on/off; actions: Set R5, Remove from group, read
+  the log, Stop alliance.
+- **One live join link per alliance**, owned by the alliance (not by the R4 who made it):
+  card in group info "People: 12 of 100 used · works until stopped · R5/R4 let each
+  person in", [Copy link] [Copy message] [New link] [Stop]. Presets for people
+  (20/50/100/200) and time (1/7/30 days/until stopped). Waiting cap ~20 per link;
+  "Decline all and stop".
+- `#join=CODE` is read and removed from the address bar by an inline script **before
+  Sentry loads**; Sentry also scrubs `#join=` in beforeSend/breadcrumbs.
+- **link_info** (Edge Function, code in the POST body): only for a live join/alliance code
+  → alliance name, tag, state, approval on/off; every other case gets the same "This link
+  doesn't work any more — ask your R5/R4 in the game". One SQL check `chat_check_code`
+  is shared by the sign-up gate, request_join and link_info.
+- **Rate limits in Postgres** for the Edge Function (hashed IP + daily salt): sign-up
+  ~3/hour ~10/day per IP, link_info ~30/hour per IP, sign-up ~20/hour per code. The
+  "username taken" answer only after the limits pass.
+- **Join screen** (from the link, or a code/whole WoS message pasted into "I have a
+  code"): "Already on Frostline? Sign in" at the top; then "Your name in WoS" +
+  password (shown, with Hide); the sign-in name is generated (NFKC, accents stripped,
+  symbols dropped, `<tag>_123` fallback for non-Latin names, auto-retry on taken),
+  shown read-only with ✎; afterwards a "Your sign-in" card (copy / screenshot).
+- **Waiting accounts** = no rows anywhere: the new-user trigger makes a join request
+  instead of a membership; triggers refuse memberships/friendships for pending users;
+  `require_member_id()` refuses them with "Waiting for an R5/R4 to let you in" (42501,
+  never a sign-in error); they may only call my_profile, set_display_name,
+  request_join, my_join_requests, cancel. One pending request at a time; can use another
+  link after a decline. The waiting screen holds no live connection (checks on focus and
+  every 60 s), offers "Copy message for alliance chat", home-screen tips and Check again.
+- **Join requests:** one row per (group, person), status pending/approved/declined/
+  removed, decided atomically; shared admit step locks the group and enforces 200.
+  "3 want to join · Review" banner for leaders in the chat + count in their badge;
+  one-tap Approve, Approve all, Decline with confirm and undo ("Let in after all", 14
+  days). Approving verifies the in-game name. A removed person is refused on no-approval
+  links and flagged "⚠ Removed by R4 Kim on 3 Dec" on approval links.
+- **Clean-up:** waiting accounts declined or undecided for 7 days delete themselves
+  (sweep from the daily keep-alive / sign-ups).
+- **Alliance R5 can't Leave** while others remain ("Hand over first"); if the R5's account
+  is deleted anyway, heir = longest-standing R4, else flagged "R5 changed automatically"
+  in Admin → Alliances.
+- Names are cleaned on the server (no bidi/zero-width characters, no ✓ marks, no
+  "admin/frostline/moderator/official/support" for non-admins, no leading "[XXX]"); badges
+  are chips outside the name; names use `<bdi>`. "Frostline admins never ask for your
+  password."
 
-- R5 can: make/remove R4s, hand over R5 (the old R5 becomes R4), rename, set the
-  group's settings, everything R4 can.
-- R4 can: add friends to the group, remove members (not R4/R5), approve/decline join
-  requests, make/cancel join links, pin, post announcements, delete members'
-  messages in the group, mute members, verify in-game names, see the group's reports.
-- Nobody can act on someone of equal or higher rank (R4 can't remove/mute another R4;
-  only R5 can remove an R4, by first making them a member).
-- Badges `R5` / `R4` next to names in groups; ✓ next to verified in-game names.
+### Step 3 — Announcements
+- Group setting "Who can write": everyone / only R5/R4. In leaders-only groups every
+  leader message is an announcement automatically; in mixed groups a leader uses "📣
+  Announce" in the message menu (undoable, like Pin; ~10 a day).
+- Announcement card with 📋 Copy for WoS; counts as "for you" in the calm badge.
+- One top bar: newest unseen announcement, else latest pin; one sheet with 📣 / 📌 tabs.
+- "Seen by 42 of 61": seen = last_read_at ≥ posted and > joined, sender excluded, members
+  who were there when it was posted; a snapshot (never pushed live); names (seen / not
+  yet, no times) for R5/R4 only, announcements only.
 
-## 3. Announcements (leaders only)
+### Step 4 — Welcome, verify, mentions, people list
+- Welcome card: the R5's text + [📌 Art kit] + [Got it], shown once as the first item in
+  the chat; text fetched only when shown.
+- Verified tick lives on the membership, shown only in that alliance ("Checked by R4 Kim ·
+  3 Dec"), valid only while the in-game name is unchanged; nobody verifies themselves.
+- @mentions by in-game name in any script; render as the person's current in-game name.
+- People list for 100–200: search, sections (Waiting, R5, R4, Members, Can't write).
 
-- R5/R4 can send a message as an **📣 announcement** (a toggle in the message box).
-- Announcements look different (a card), count as "meant for you" for every member
-  (calm badge), and have **📋 Copy for game**.
-- **Seen by 42 of 61** on announcements. Everyone sees the number; only R5/R4 can open
-  the names (seen / not yet). (This is the one place read times are shared, and only
-  as "seen it or not" for announcements.)
-- An 📣 bar at the top of the group lists announcements (like the 📌 pin bar).
-- Group setting **"Who can write"**: everyone (default) or **only R5/R4** — turns any
-  group into a pure announcement channel. Members can still react.
+### Step 5 — Moderation and report routing
+- Mute ("Stop writing for: 1 hour / 1 day / 1 week / until I allow"), members only,
+  enforced in require_can_write (send, react, pin); never blocks report().
+- Report routing per the owner's decision above; reporter shown to leaders as "a member";
+  leaders' buttons "Send to Frostline admins" / "Done"; the reporter can forward a Done
+  report; a removed or muted person can report the leader for 14 days (allowed by the log).
+- Until step 5, all reports go to the admins as today.
 
-## 4. In-game name, verified
-
-- The existing "name shown in chats" becomes **In-game name** (as in WoS).
-- R5/R4 of an alliance you are in (or an admin) can tick **Verified** — "this really
-  is that player". Changing your in-game name removes the tick. Stops impersonators.
-
-## 5. Welcome card
-
-- R5 writes a welcome message (up to 1000 characters) in group settings.
-- Each new member sees it as a card at the top of the group until they tap
-  "Got it", with their rank and quick links (pinned art kit, set your in-game name).
-
-## 6. Leaders moderate their own group
-
-- **Delete** a member's message in the group, **mute** a member in the group (1 hour,
-  1 day, 1 week, or until unmuted — they can read but not write or react), **remove**.
-- **Reports** about messages in a group go to that group's R5/R4 first. The reporter
-  can instead choose "Frostline admins". Leaders can **escalate** a report to the
-  admins. The admin's Reports list shows: escalated group reports, reports sent
-  straight to admins, and all one-to-one/member reports.
-
-## 7. Admin
-
-- New **Groups** tab: every group (name, R5, size); make/unmake **Alliance**, set tag.
-- Members tab shows waiting/declined accounts (remove them there).
-
-## Database (new migration)
-
-- `conversations`: `is_alliance`, `alliance_tag`, `post_policy` (`everyone`|`leaders`),
-  `welcome_text`.
-- `conversation_members`: `muted_until`, `welcome_seen_at`.
-- `messages`: `is_announcement`.
-- `profiles`: `pending` (waiting account), `name_verified_at`, `name_verified_by`.
-- `invites`: `requires_approval`; group links made by R5/R4 of an alliance (not only
-  admins). The sign-up gate accepts a group code when its maker still ranks R4+ in
-  that group and (the maker is an admin or the group is an alliance).
-- New `join_requests` (group, person, code, status pending/approved/declined, who
-  decided, when).
-- `reports`: `group_id`, `to_admins`, `escalated_at`.
-- `events.kind` adds `requests` (live "someone wants to join" for leaders).
-- `require_member_id()` refuses waiting accounts ("Waiting for a leader to let you
-  in"), so every existing function is closed to them automatically; the few they may
-  use (`my_profile`, `my_join_requests`) don't go through it.
-- New functions: `set_group_role`, `transfer_ownership`, `mute_member`,
-  `set_group_settings`, `create_join_link`, `list_join_links`, `revoke_join_link`,
-  `request_join`, `group_join_requests`, `decide_join_request`, `my_join_requests`,
-  `verify_name`, `leader_delete_message`, `group_reports`, `resolve_group_report`,
-  `escalate_report`, `dismiss_welcome`, `message_seen_by`, `get_announcements`,
-  `admin_set_alliance`, `admin_list_groups`.
-- Changed: `send_message` (announcement flag, who-can-write, mute), `react`/`pin`
-  (mute), `add_group_members`/`remove_group_member` (rank rules), `chat_decorate`
-  (announcement + seen count), `my_conversations` (alliance/tag/policy/welcome/
-  waiting requests/muted), `conversation_people` (verified, muted), `report`,
-  `admin_list_reports`, `set_display_name` (clears verification), the sign-up gate and
-  new-user triggers.
+## Migration rules
+Only trailing parameters with defaults and trailing columns; when a return type changes,
+drop and recreate it and every reader that copies its shape in the same update, end with
+the full grant list, call every reader once in the database tests and mirror shapes in
+the test fake. New columns with constant defaults only; never UPDATE messages in a
+migration. Deploy order: database → Edge Function → browser code.
 
 ## Not in Wave 2
-
 Notifications (Wave 3), events/RSVP/polls (Wave 4), name maker/translate/recovery code
-(Wave 5), one Frostline sign-in for everything (later).
+(Wave 5), one Frostline sign-in for everything (later), R4 titles, player IDs, leaders
+adding non-friends to other groups.
