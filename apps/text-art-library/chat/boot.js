@@ -35,7 +35,7 @@ async function open(opts, el = null) {
  * chat login; after that it follows the 'frostline:chat-state' event that chat-ui.js
  * sends once it knows more (signed in as …, waiting, admin, alliances with their counts
  * for you — new announcements included — "a new announcement" and requests waiting). */
-const SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info']);
+const SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info', 'events']);
 const rowOf = (go) => document.querySelector(`#drawer-sections [data-chat-go="${go}"]`);
 const count = (n) => (n > 99 ? '99+' : String(n));
 const num = (n) => (typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0);
@@ -144,8 +144,16 @@ document.getElementById('drawer-sections')?.addEventListener('click', (e) => {
 window.FrostlineChat = {
   open: () => open({}),
   /** One chat screen straight from the menu: new, friends, code, settings, admin,
-   *  alliance (id), alliance-info (id). Anything else opens Chats. */
-  openTo: (screen, id) => open({ screen: SCREENS.has(screen) ? screen : null, id: id || null }),
+   *  alliance (id), alliance-info (id), events (id). Anything else opens Chats. */
+  openTo: (screen, id, extra = {}) => open({
+    screen: SCREENS.has(screen) ? screen : null, id: id || null,
+    // from a Game tool (tools/tools-boot.js): Back there goes back to the tool
+    ...(/^tool:[a-z]{1,12}$/.test(extra?.returnTo || '') ? { returnTo: extra.returnTo, fromTool: !!extra.fromTool } : {}),
+  }),
+  /** This device has a saved chat login (the Game time tool shows "Your alliance's events"). */
+  hasAccount: () => hasSavedSession(),
+  /** My events in all my groups, soonest first; [] when signed out or on any error. */
+  myEvents: () => (hasSavedSession() ? loadUi().then((c) => c.myEvents()).catch(() => []) : Promise.resolve([])),
   /** An alliance join link / code: the join screen (or one tap, when signed in). */
   join: (code) => open({ join: code }),
   /** art: { id, title, art } — opens chat on "Send to…" for that piece. */

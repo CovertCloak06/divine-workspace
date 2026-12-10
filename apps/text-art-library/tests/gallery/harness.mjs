@@ -64,7 +64,7 @@ export function resetBackend({ tabs, library = SEED } = {}) {
 }
 
 /* One browser context + page. unlocked → the editor is signed in from the first paint. */
-export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, likes = null, storage = null, clipboard = false, serviceWorkers = 'block', init = [] } = {}) {
+export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, likes = null, storage = null, clipboard = false, serviceWorkers = 'block', init = [], timezoneId = undefined, locale = undefined, acceptDownloads = true } = {}) {
   const phone = width < 700;
   const ctx = await browser.newContext({
     viewport: { width, height },
@@ -73,6 +73,9 @@ export async function openApp(browser, server, { width = 360, height = 780, unlo
     hasTouch: phone,
     serviceWorkers,
     permissions: clipboard ? ['clipboard-read', 'clipboard-write'] : [],
+    ...(timezoneId ? { timezoneId } : {}),     // (the game-time tests pin a time zone and a 24-hour locale)
+    ...(locale ? { locale } : {}),
+    acceptDownloads,
   });
   await ctx.addInitScript(({ pw, unlock, liked, extra }) => {
     try {
