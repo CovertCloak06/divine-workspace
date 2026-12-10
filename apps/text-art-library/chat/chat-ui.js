@@ -304,7 +304,7 @@ export class ChatApp {
     this.pendingShare = null;
     this.pendingScreen = null;
     forgetJoinCode();
-    this.top()?.onHide?.();
+    this.top()?.onHide?.({ closing: true });     // (the screen stays; opening chat again shows it)
     this.el.classList.remove('open');
     this.el.hidden = true;
     document.documentElement.classList.remove('chat-open');

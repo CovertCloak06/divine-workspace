@@ -626,7 +626,11 @@ select t.raises(format('select public.send_message(%L, %L, p_reply_to => %s)', :
                 'no new replies to a deleted message');
 reset role;
 
--- mentions and the calm count
+-- mentions and the calm count (carol opens the chat first: sending alone is not reading)
+select set_config('request.jwt.claim.sub', :'wc', false);
+set role authenticated;
+select public.mark_read(:'wg');
+reset role;
 select set_config('request.jwt.claim.sub', :'wb', false);
 set role authenticated;
 select public.mark_read(:'wg');
@@ -1796,7 +1800,7 @@ select set_config('request.jwt.claim.sub', :'an4', false);
 set role authenticated;
 select public.send_message(:'ang', 'leader says') as lm1 \gset
 reset role;
-select t.ok((select announced_at = created_at and announced_by = :'an4'::uuid from public.messages where id = :lm1),
+select t.ok((select announced_at >= created_at and announced_by = :'an4'::uuid from public.messages where id = :lm1),
             'whatever a leader writes there is an announcement');
 select t.ok((select count(*) = 10 from public.action_log where user_id = :'an4'::uuid and action = 'announce'),
             'and does not use the 10 a day');
@@ -1804,7 +1808,17 @@ select set_config('request.jwt.claim.sub', :'an5', false);
 set role authenticated;
 select public.send_message(:'ang', 'owner says') as om1 \gset
 reset role;
-select t.ok((select announced_at = created_at and announced_by = :'an5'::uuid from public.messages where id = :om1), 'the owner''s messages too');
+select t.ok((select announced_at >= created_at and announced_by = :'an5'::uuid from public.messages where id = :om1), 'the owner''s messages too');
+-- its time is taken when it is written (holding the chat's lock), not when the send began:
+-- someone who opens the chat while it is being sent still counts it as new
+select set_config('request.jwt.claim.sub', :'an4', false);
+begin;
+set local role authenticated;
+select pg_sleep(0.05);
+select public.send_message(:'ang', 'late stamp') as lm2 \gset
+commit;
+select t.ok((select announced_at > created_at + interval '40 milliseconds' from public.messages where id = :lm2),
+            'an announcement sent in a leaders-only chat gets its time when it is written, not when the send began');
 update public.conversations set is_alliance = true where id = :'ang';
 select set_config('request.jwt.claim.sub', :'anm', false);
 set role authenticated;
@@ -1832,7 +1846,7 @@ select string_agg(id::text, ',' order by id) as lids from public.messages where 
 select md5(string_agg(id || ':' || seq || ':' || announced_at, ',' order by id)) as lhash from public.messages where announced_by = :'an4'::uuid \gset
 select seq as gs_before from public.chat_signals where conversation_id = :'ang' \gset
 delete from auth.users where id = :'an4';
-select t.ok((select count(*) = 7 and bool_and(announced_by is null and announced_at is not null)
+select t.ok((select count(*) = 8 and bool_and(announced_by is null and announced_at is not null)
                from public.messages where id = any (string_to_array(:'lids', ',')::bigint[])), 'the announcements of a removed account stay, without the announcer');
 select t.ok((select count(*) = 0 from public.messages where announced_by = :'an4'::uuid), 'only the announcer is cleared');
 select t.ok((select md5(string_agg(id || ':' || seq || ':' || announced_at, ',' order by id)) = :'lhash'
@@ -1874,6 +1888,43 @@ select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
               and has_function_privilege('authenticated', p.oid, 'execute')) = 60,
             'members can call exactly 60 functions (56 before + 4 new): no stale grant list');
+
+-- sending is not reading: a new announcement stays new until you open the chat, and
+-- "Seen by" does not count you (art shared from the gallery, an outbox message sent later)
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.create_group('Send is not read', array[:'an4b'::uuid, :'anm'::uuid]) as sng \gset
+select public.set_group_role(:'sng', :'an4b', 'leader');
+select public.set_who_can_write(:'sng', true);
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.mark_read(:'sng');
+reset role;
+select set_config('request.jwt.claim.sub', :'an4b', false);
+set role authenticated;
+select public.send_message(:'sng', 'bear at 20:00') as snm \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.set_who_can_write(:'sng', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.send_message(:'sng', 'sharing some art', 'art-1', 'Wolf', 'art here');
+select t.ok((select new_announcements = 1 and for_me >= 1 from public.my_conversations() where id = :'sng'::uuid),
+            'sending a message does not count as having read the announcement');
+reset role;
+select set_config('request.jwt.claim.sub', :'an4b', false);
+set role authenticated;
+select t.ok((select not seen from public.announcement_seen(:snm) where user_id = :'anm'::uuid),
+            'and Seen by does not list someone who only sent a message');
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.mark_read(:'sng');
+select t.ok((select new_announcements = 0 from public.my_conversations() where id = :'sng'::uuid), 'opening the chat does');
+reset role;
 
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');

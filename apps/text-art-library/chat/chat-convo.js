@@ -285,10 +285,14 @@ export function conversationScreen(app, { id }) {
     composer.input.setAttribute('aria-label', label);
   }
 
+  let readThrough = null;         // the newest announcement known when the chat was last marked read
+  let resumed = false;            // chat was closed with this screen on top: opening again is a new visit
   async function markRead() {
     if (document.hidden || !app.isOpen() || app.top() !== s) return;
+    const known = board.newestKnown();
     try {
       await api.markRead(id);
+      if (known !== null) readThrough = Math.max(readThrough ?? known, known);
       const c = convo();                 // the list may have been refreshed meanwhile
       if (c && (c.unread || c.for_me || c.new_announcements)) { c.unread = 0; c.for_me = 0; c.new_announcements = 0; app.updateBadge(); }
       // a list refresh asked before this read would bring the old counts back: drop it
@@ -595,7 +599,13 @@ export function conversationScreen(app, { id }) {
       const gained = board.note(rows);
       if (gone) { gone = false; updateNotice(); }            // added back to the chat
       if (restart) {
-        const fresh = await api.messages(id, { limit: PAGE });
+        // far behind: start again from the newest page — and rebuild the top bar from the
+        // announcements that are live now (an undo in the skipped changes must not linger)
+        const [fresh, live] = await Promise.all([
+          api.messages(id, { limit: PAGE }),
+          hasAnnounceDb() ? api.announcements(id).catch(() => null) : null,
+        ]);
+        if (live) { board.reset(); board.note(live); }
         msgs = [];
         olderChanges = new Map();
         hasMore = fresh.length === PAGE;
@@ -650,8 +660,17 @@ export function conversationScreen(app, { id }) {
     if (what === 'friends' && loaded && app.blockedChanged) draw();
     updateNotice();
   };
-  s.onHide = () => { savedScroll = { top: scroller.scrollTop, atBottom: nearBottom() }; composer.saveDraft(); };
+  s.onHide = ({ closing = false } = {}) => {
+    savedScroll = { top: scroller.scrollTop, atBottom: nearBottom() };
+    composer.saveDraft();
+    if (closing) resumed = true;
+  };
   s.onShow = () => {
+    if (resumed) {               // a new visit: what you read before is no longer "new"
+      resumed = false;
+      firstUnreadId = null;
+      board.newVisit(readThrough);
+    }
     const c = convo();
     if (c) app.setTitle(s, app.convoName(c));
     updateNotice();

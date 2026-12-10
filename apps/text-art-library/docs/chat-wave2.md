@@ -106,7 +106,10 @@ database fit, scope) and merged into this version. Owner decisions are marked **
     the site admins can read it); "Who can write" changes are (10 an hour).
   - Members of a leaders-only chat can still react and report (no message box, no Reply).
   - "Seen" also leaves out whoever announced it, and only counts people who were in the
-    group when it was announced. Opening the chat counts as seen.
+    group when it was announced. Opening the chat counts as seen; sending a message does
+    not (review fix). An announcement sent in a leaders-only chat is timed when it is
+    written, holding the chat's lock — like Announce — so opening the chat during the send
+    still counts it as new.
   - A new announcement counts once in "for you" (also when it mentions you); the top bar
     costs one extra request, only when something new is waiting.
 - Defaults the owner can change later **(owner)**:

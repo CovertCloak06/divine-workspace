@@ -601,12 +601,12 @@
         .map((x) => profileByName(x[1])?.id).filter((u) => u && u !== me && isMember(p_conversation, u)))];
       const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body, art_id: art ? p_art_id : null, art_title: art ? (p_art_title || null) : null, art_text: art, created_at: iso(), deleted_at: null,
         reply_to: p_reply_to, mentions: mentioned.length ? mentioned : null, pinned_at: null, pinned_by: null, client_id: p_client_id };
-      row.announced_at = announce ? row.created_at : null;     // (now() = created_at in the database)
+      // (the database stamps it a moment later, holding the chat's lock: never before created_at)
+      row.announced_at = announce ? iso() : null;
       row.announced_by = announce ? me : null;
       db.messages.push(row);
       c.last_message_at = row.created_at;
-      const mine = db.members.find((m) => m.conversation_id === p_conversation && m.user_id === me);
-      mine.last_read_at = row.created_at;
+      // (sending does not count as reading the chat: only opening it does — mark_read)
       if (other && !isMember(p_conversation, other)) {
         db.members.push({ conversation_id: p_conversation, user_id: other, role: 'member', joined_at: row.created_at, last_read_at: new Date(Date.parse(row.created_at) - 1).toISOString() });
         notify(other, 'conversations');

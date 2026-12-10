@@ -55,6 +55,10 @@ begin
   end if;
   perform pg_advisory_xact_lock(hashtext('chat:seq:' || new.conversation_id::text));
   new.seq := nextval('public.message_seq');
+  -- an announcement sent in a leaders-only chat gets its time only now, holding the chat's
+  -- lock (like announce_message): someone who opens the chat while it is being sent
+  -- still counts it as new
+  if tg_op = 'INSERT' and new.announced_by is not null then new.announced_at := clock_timestamp(); end if;
   return new;
 end;
 $$;
@@ -184,8 +188,9 @@ begin
           case when v_announce then now() end, case when v_announce then me end)
   returning id into v_id;
   update public.conversations set last_message_at = now() where id = p_conversation;
-  update public.conversation_members set last_read_at = now()
-   where conversation_id = p_conversation and user_id = me;
+  -- (sending no longer counts as reading the chat: only opening it does — mark_read. Art
+  -- shared from the gallery or an outbox message sent later must not hide a new
+  -- announcement or show you in "Seen by".)
   if not cv.is_group then
     -- the friend may have removed this chat from their list: bring it back for them
     insert into public.conversation_members (conversation_id, user_id, last_read_at)

@@ -20,7 +20,10 @@ const timeOf = (iso) => (iso ? Date.parse(iso) : Number.NaN);
  *  b) else the latest pin (as the pin bar always did);
  *  c) else "📣 Announcements · See all" when the chat has any;
  *  d) else nothing.
- * Returns { el, note(rows) → how many rows became new and unseen, update(gone) }.
+ * Returns { el, note(rows) → how many rows became new and unseen, update(gone),
+ *   newestKnown() → the newest announcement time it knows (ms) or null,
+ *   newVisit(readThrough) → a new visit (chat closed and opened again): what was read
+ *     before stops being new, reset() → forget everything (then note the live set) }.
  */
 export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
   const known = new Map();       // id → the newest copy of each live announcement this screen has seen
@@ -105,7 +108,18 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
     else if (mode === 'link') onOpen('announce');
   }
 
-  return { el, note, update };
+  /** The newest announcement time this screen knows of (whoever made it). */
+  function newestKnown() {
+    let t = null;
+    for (const r of known.values()) { const v = timeOf(r.announced_at); if (!Number.isNaN(v) && (t === null || v > t)) t = v; }
+    return t;
+  }
+  /** Chat closed and opened again: everything read up to `readThrough` is no longer new. */
+  function newVisit(readThrough) {
+    if (readThrough != null && !Number.isNaN(readThrough)) seenUpTo = Math.max(seenUpTo ?? readThrough, readThrough);
+    update();
+  }
+  return { el, note, update, newestKnown, newVisit, reset: () => known.clear() };
 }
 
 /**
@@ -183,6 +197,13 @@ export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance
     let cur = tab === 'pins' ? 'pins' : 'announce';
     const head = sheetHead(titles[cur], done);
     const tabs = h('div', { class: 'chat-seg chat-board-tabs', role: 'tablist', 'aria-label': 'Announcements and pins' });
+    // the two tab buttons are made once (only their state changes), so the one you just
+    // pressed keeps the keyboard / screen-reader focus
+    const tabBtn = Object.fromEntries(['announce', 'pins'].map((k) => [k, h('button', {
+      class: 'chat-seg-btn', type: 'button', role: 'tab', 'aria-selected': 'false', text: titles[k],
+      onclick: () => { if (k !== cur) show(k); },
+    })]));
+    tabs.append(tabBtn.announce, tabBtn.pins);
     const holder = h('div', { class: 'chat-board-body' });
     const panes = {};            // each tab loads once, the first time it is shown
     const pane = (t) => {
@@ -196,10 +217,7 @@ export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance
     function show(t) {
       cur = t;
       head.querySelector('.chat-sheet-title').textContent = titles[t];
-      clear(tabs).append(...['announce', 'pins'].map((k) => h('button', {
-        class: 'chat-seg-btn', type: 'button', role: 'tab', 'aria-selected': String(k === t), text: titles[k],
-        onclick: () => { if (k !== cur) show(k); },
-      })));
+      for (const [k, b] of Object.entries(tabBtn)) b.setAttribute('aria-selected', String(k === t));
       clear(holder).append(pane(t));      // only the open tab's list is on the page
     }
     show(cur);

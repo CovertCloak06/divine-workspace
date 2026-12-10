@@ -285,6 +285,9 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     mentions you: the red count on ☰, a 📣1 chip on the chats list, and "📣 New announcement" on the
     alliance's row in the menu. Messages you wrote or announced yourself, and those from people you
     blocked, never do. One that arrives while you are looking at the chat counts as read at once.
+    Only opening the chat counts as reading it — sending a message (sharing art from the gallery,
+    or a message waiting in the outbox) does not, so it never hides a new announcement or puts you
+    in "Seen by". Closing chat and opening it again starts a new visit for the top bar.
   - **One top bar.** At the top of a chat: the newest announcement you had not seen when you opened
     it (it stays for the visit until you tap it), else the latest pin, else a quiet "📣 Announcements ·
     See all". Tapping it opens one sheet with two tabs, 📣 Announcements (the latest 30) and 📌 Pinned,

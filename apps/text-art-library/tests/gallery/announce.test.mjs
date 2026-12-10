@@ -325,7 +325,7 @@ siteSuite('announcements', (env) => {
     await say(page, 'bob', b, 'Bear trap at 20:00');
     await page.waitForSelector(card('Bear trap at 20:00'));
     const sent = await stored(page, 'Bear trap at 20:00');
-    assert.equal(sent.announced_at, sent.created_at, 'every leader message here is an announcement');
+    assert.ok(sent.announced_at && Date.parse(sent.announced_at) >= Date.parse(sent.created_at), 'every leader message here is an announcement (timed as it is written)');
     assert.equal(sent.announced_by, ID.bob);
     assert.equal(await page.textContent(`${card('Bear trap at 20:00')} .cm-announce-copy`), '📋 Copy for WoS');
     assert.equal(await page.locator(`${card('Bear trap at 20:00')} .cm-announce-head`).count(), 0, 'no repeated 📣 head in a leaders-only chat');
@@ -517,6 +517,87 @@ siteSuite('announcements', (env) => {
     await page.keyboard.press('Escape');
     await page.waitForFunction((sel) => document.querySelector(`${sel} .drawer-row-sub`)?.textContent === 'Alliance chat' && !document.querySelector(`${sel} .chat-badge`), allianceRow, { timeout: 15000 });
     assert.equal(await headerBadge(page), null);
+    assert.deepEqual(errors, []);
+  });
+
+  /* ---------------- review fixes ---------------- */
+
+  /** bob's group "Bears" with alice: a pinned "rules" and an announced "Bear trap at 20:00". */
+  const bears = (page) => backend(page, () => {
+    const f = window.__fakeChat;
+    const bob = f.as('bob');
+    const gid = bob.rpc('create_group', { p_name: 'Bears', p_members: [f.idOf('alice')] });
+    const rules = bob.rpc('send_message', { p_conversation: gid, p_body: 'rules' });
+    bob.rpc('pin_message', { p_message: rules, p_on: true });
+    const trap = bob.rpc('send_message', { p_conversation: gid, p_body: 'Bear trap at 20:00' });
+    bob.rpc('announce_message', { p_message: trap, p_on: true });
+    return { gid, trap };
+  });
+
+  test('closing chat and opening it again is a new visit: what you read is no longer "New"; only what came meanwhile is', async () => {
+    const { page, errors } = await chatApp(env, { signedInAs: 'alice' });
+    await waitMember(page);
+    const { gid } = await bears(page);
+    await openChat(page);
+    await page.click('.chat-row:has-text("Bears")');
+    await page.waitForSelector('.cm-topbar.is-announce:not([hidden])');
+    const trap = await stored(page, 'Bear trap at 20:00');
+    await page.waitForFunction(({ c, at }) => { const f = window.__fakeChat; return f.members.find((m) => m.conversation_id === c && m.user_id === f.idOf('alice')).last_read_at > at; }, { c: gid, at: trap.announced_at });
+    await page.click('.chat-close');                                      // close chat with × (the screen stays)
+    await page.waitForSelector('#chat-overlay', { state: 'hidden' });
+    await openChat(page);                                                 // ☰ → Chat: the same chat again
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    await page.waitForSelector('.cm-topbar:not(.is-announce) .cm-pinbar-n:text-is("1 pinned")');
+    assert.equal(await page.locator('.cm-new-divider').count(), 0, 'no stale "New messages" line either');
+    // one more while chat is closed: exactly that one is new
+    await page.click('.chat-close');
+    await page.waitForSelector('#chat-overlay', { state: 'hidden' });
+    await backend(page, (c) => { const bob = window.__fakeChat.as('bob'); const r = bob.rpc('send_message', { p_conversation: c, p_body: 'Rally at 21:00' }); bob.rpc('announce_message', { p_message: r, p_on: true }); }, gid);
+    await openChat(page);
+    await page.waitForSelector('.cm-topbar.is-announce .cm-pinbar-text:text-is("Rally at 21:00")');
+    assert.equal((await bar(page)).side, 'New', 'one new announcement — not "2 new"');
+    assert.deepEqual(errors, []);
+  });
+
+  test('far behind (over 1000 changes): the top bar is rebuilt from the announcements that are live now', async () => {
+    const { page, errors } = await chatApp(env, { signedInAs: 'alice' });
+    await waitMember(page);
+    const { gid, trap } = await bears(page);
+    await openChat(page);
+    await page.click('.chat-row:has-text("Bears")');
+    await page.waitForSelector('.cm-topbar.is-announce:not([hidden])');
+    await page.click('.cm-info-btn');                                    // another screen on top: no catching up meanwhile
+    await page.waitForSelector('.chat-panel[data-screen=convo-info]');
+    await backend(page, ({ c, t }) => {
+      const bob = window.__fakeChat.as('bob');
+      for (let i = 0; i < 1005; i++) bob.rpc('send_message', { p_conversation: c, p_body: `filler ${i}` });
+      bob.rpc('announce_message', { p_message: t, p_on: false });     // taken back, after all of that
+    }, { c: gid, t: trap });
+    await page.click('.chat-back');
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    await page.waitForSelector('.cm-msg .cm-text:text-is("filler 1004")', { timeout: 20000 });
+    await page.waitForSelector('.cm-topbar:not(.is-announce) .cm-pinbar-n:text-is("1 pinned")', { timeout: 15000 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('the 📣/📌 tabs keep the keyboard focus when you switch', async () => {
+    const { page, errors } = await chatApp(env, { signedInAs: 'alice' });
+    await waitMember(page);
+    await bears(page);
+    await openChat(page);
+    await page.click('.chat-row:has-text("Bears")');
+    await page.waitForSelector('.cm-topbar.is-announce:not([hidden])');
+    await page.click('.cm-topbar');
+    await page.waitForSelector('.chat-sheet .chat-pin.is-announce');
+    await page.focus('.chat-sheet .chat-seg-btn:text-is("📌 Pinned")');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.chat-sheet .chat-pin:has-text("rules")');
+    const f = await page.evaluate(() => ({ text: document.activeElement?.textContent, selected: document.activeElement?.getAttribute('aria-selected'), inSheet: !!document.activeElement?.closest('.chat-sheet') }));
+    assert.deepEqual(f, { text: '📌 Pinned', selected: 'true', inSheet: true });
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.chat-sheet .chat-pin.is-announce');
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), '📣 Announcements');
     assert.deepEqual(errors, []);
   });
 
