@@ -27,7 +27,8 @@ export function nextStart(ev, nowMs, { startOnly = false } = {}) {
   const dur = startOnly ? 0 : Number(ev.duration_s || 0) * SEC;
   if (!Number.isFinite(first)) return null;
   const every = ev.every_s ? Number(ev.every_s) * SEC : 0;
-  if (!every) return first + dur > nowMs ? first : null;
+  // (as chat_event_next: a start at or after now, or one still running)
+  if (!every) return first >= nowMs || first + dur > nowMs ? first : null;
   const extra = (ev.extra_s || []).map((x) => Number(x) * SEC);
   const maxExtra = extra.length ? Math.max(...extra) : 0;
   const until = ev.until_at ? ms(ev.until_at) : null;
@@ -36,7 +37,7 @@ export function nextStart(ev, nowMs, { startOnly = false } = {}) {
   for (let k = k0; k <= k0 + 2; k++) {
     for (const o of [0, ...extra]) {
       const s = first + k * every + o;
-      if (s + dur > nowMs && (until === null || s <= until) && (best === null || s < best)) best = s;
+      if ((s >= nowMs || s + dur > nowMs) && (until === null || s <= until) && (best === null || s < best)) best = s;
     }
   }
   return best;
@@ -48,7 +49,7 @@ export function nextStarts(ev, nowMs, n = 3) {
   let s = nextStart(ev, nowMs);
   while (s !== null && out.length < n) {
     out.push(s);
-    s = nextStart(ev, s, { startOnly: true });
+    s = nextStart(ev, s + 1, { startOnly: true });      // (the start after this one)
   }
   return out;
 }
@@ -61,7 +62,14 @@ const sameUtcAndLocalDay = (t) => {
   const d = new Date(t);
   return d.getFullYear() === d.getUTCFullYear() && d.getMonth() === d.getUTCMonth() && d.getDate() === d.getUTCDate();
 };
-const localClock = (t) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(t));
+/** The person's own clock time in their phone's own hour cycle: "20:05" on a 24-hour
+ *  phone (always two digits, like the UTC times), "8:05 PM" on a 12-hour one. */
+const localClock = (t) => {
+  const f = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const d = new Date(t);
+  const cycle = f.resolvedOptions().hourCycle;
+  return cycle === 'h23' || cycle === 'h24' ? `${p2(d.getHours())}:${p2(d.getMinutes())}` : f.format(d);
+};
 
 const dayMark = (t) => (sameUtcAndLocalDay(t) ? '' : ` (${DAYS[new Date(t).getDay()]})`);
 /** The person's own time on their phone's own hour cycle, "(Thu)" added when their day
@@ -153,7 +161,7 @@ export const REPEATS = [[86400, 'Every day'], [172800, 'Every 2 days'], [604800,
 export const LASTS = [[600, '10 min'], [1800, '30 min'], [2400, '40 min'], [3600, '1 hour'], [7200, '2 hours'], [14400, '4 hours']];
 
 /* ------------------------------------------------------------ calendar file (.ics) */
-const esc = (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/;/g, '\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+const esc = (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
 const stamp = (t) => { const d = new Date(t); return `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}T${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}Z`; };
 const enc = new TextEncoder();
 /** A line folded at 75 octets (RFC 5545): the next lines start with one space. */

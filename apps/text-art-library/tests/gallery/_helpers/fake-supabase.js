@@ -813,7 +813,7 @@
    *  the earliest start that is still running or upcoming at `after` (ms); dur 0 = the next start. */
   const eventNext = (e, after, dur = e.duration_s) => {
     const first = Date.parse(e.first_at);
-    const end = (s) => s + dur * 1000 > after;
+    const end = (s) => s >= after || s + dur * 1000 > after;     // (as the SQL: at or after, or still running)
     if (!e.every_s) return end(first) ? first : null;
     const until = e.until_at ? Date.parse(e.until_at) : Infinity;
     let best = null;

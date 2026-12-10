@@ -32,10 +32,13 @@ function nextLine(rows, now) {
 
 /* ---------------- the info page's Events part ---------------- */
 export function eventsSection(app, c) {
-  const box = h('section', { class: 'chat-section ev-section', hidden: eventsMissing() });
+  const known = cachedEvents(c.id);
+  // (nothing is shown until the events are known: a database without them never flashes a button)
+  const box = h('section', { class: 'chat-section ev-section', hidden: eventsMissing() || !known });
   if (eventsMissing()) return box;
   const leader = rankOf(c.my_role) >= 4;
   const paint = (rows) => {
+    box.hidden = false;
     clear(box);
     box.append(h('h3', { class: 'chat-section-title', text: 'Events' }));
     if (rows) {
@@ -45,8 +48,7 @@ export function eventsSection(app, c) {
       h('button', { class: 'chat-btn', type: 'button', text: rows ? `📅 Events (${rows.length})` : '📅 Events', onclick: () => app.go(eventsScreen, { id: c.id }) }),
       leader ? h('button', { class: 'chat-btn primary', type: 'button', text: '＋ New event', onclick: () => app.go(eventEditScreen, { id: c.id }) }) : null));
   };
-  const known = cachedEvents(c.id);
-  paint(known);
+  if (known) paint(known);
   loadEvents(app.api, c.id).then((rows) => { if (box.isConnected || !known) paint(rows); }).catch((e) => {
     if (eventsMissing()) box.hidden = true;     // (an older database: no Events at all)
     else if (!known) paint(null);
