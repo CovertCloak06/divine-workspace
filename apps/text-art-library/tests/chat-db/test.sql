@@ -626,7 +626,11 @@ select t.raises(format('select public.send_message(%L, %L, p_reply_to => %s)', :
                 'no new replies to a deleted message');
 reset role;
 
--- mentions and the calm count
+-- mentions and the calm count (carol opens the chat first: sending alone is not reading)
+select set_config('request.jwt.claim.sub', :'wc', false);
+set role authenticated;
+select public.mark_read(:'wg');
+reset role;
 select set_config('request.jwt.claim.sub', :'wb', false);
 set role authenticated;
 select public.mark_read(:'wg');
@@ -1432,6 +1436,494 @@ select public.set_display_name('[A] [B] ' || chr(12304) || 'ICE' || chr(12305) |
 select t.ok((select display_name = 'Wolf' from public.my_profile()), 'nested tags, other ticks and emoji variation marks come out');
 select public.set_display_name('김철수 ' || chr(10240) || chr(12644));
 select t.ok((select display_name = '김철수' from public.my_profile()), 'braille blanks and Hangul fillers come out; real names stay');
+reset role;
+
+\echo '# wave 2, step 3: announcements, who can write, seen by'
+\set an5  '00000000-0000-4000-8000-0000000002a1'
+\set an4  '00000000-0000-4000-8000-0000000002a2'
+\set an4b '00000000-0000-4000-8000-0000000002a3'
+\set anm  '00000000-0000-4000-8000-0000000002a4'
+\set anl  '00000000-0000-4000-8000-0000000002a5'
+\set anx  '00000000-0000-4000-8000-0000000002a6'
+insert into public.invites (code) values ('ANNCE0A1'), ('ANNCE0B1'), ('ANNCE0C1'), ('ANNCE0D1'), ('ANNCE0E1'), ('ANNCE0F1');
+set role supabase_auth_admin;
+select t.signup(:'an5', 'n_owner', 'ANNCE0A1', 'Nora');
+select t.signup(:'an4', 'n_lead', 'ANNCE0B1', 'Leif');
+select t.signup(:'an4b', 'n_lead2', 'ANNCE0C1', 'Lena');
+select t.signup(:'anm', 'n_mem', 'ANNCE0D1', 'Max');
+select t.signup(:'anl', 'n_late', 'ANNCE0E1', 'Lars');
+select t.signup(:'anx', 'n_out', 'ANNCE0F1', 'Olga');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'an5'::uuid, f), greatest(:'an5'::uuid, f), :'an5', 'accepted'
+  from unnest(array[:'an4'::uuid, :'an4b'::uuid, :'anm'::uuid, :'anl'::uuid]) f;
+
+-- shapes
+select t.ok(pg_get_function_result(p) like '%client_id uuid, announced_at timestamp with time zone, announced_by uuid)', 'the message readers end with announced_at, announced_by: ' || p)
+  from unnest(array['public.get_messages(uuid,bigint,integer)', 'public.get_message_changes(uuid,bigint,integer)',
+                    'public.get_pins(uuid)', 'public.get_announcements(uuid)', 'public.chat_decorate(bigint[])']::regprocedure[]) p;
+select t.ok(pg_get_function_result('public.my_conversations()'::regprocedure)
+              like '%pending_requests integer, leaders_only boolean, new_announcements integer, last_announced_at timestamp with time zone)',
+            'the chats list ends with leaders_only, new_announcements, last_announced_at');
+select t.ok(pg_get_function_result('public.announcement_seen(bigint)'::regprocedure)
+              = 'TABLE(user_id uuid, username text, display_name text, role text, seen boolean)'
+            and pg_get_function_result('public.announcement_seen(bigint)'::regprocedure) not like '%timestamp%',
+            'Seen by returns names and a seen flag, never times');
+
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.create_group('Announce test', array[:'an4'::uuid, :'an4b'::uuid, :'anm'::uuid]) as ang \gset
+select public.set_group_role(:'ang', :'an4', 'leader');
+select public.set_group_role(:'ang', :'an4b', 'leader');
+select public.start_dm(:'anm') as andm \gset
+select t.ok((select count(*) = 0 from public.get_announcements(:'ang')), 'no announcements yet');
+reset role;
+
+-- a member cannot announce
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.send_message(:'ang', 'member news') as am1 \gset
+select t.raises(format('select public.announce_message(%s)', :am1), 'owner or leaders can announce', 'a member cannot announce');
+reset role;
+
+-- a leader announces a member's message
+select seq as am1_seq from public.messages where id = :am1 \gset
+select seq as g_seq, msg_seq as g_msg from public.chat_signals where conversation_id = :'ang' \gset
+select last_message_at as g_lma from public.conversations where id = :'ang' \gset
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select public.announce_message(:am1);
+select t.ok((select m.announced_at is not null and m.announced_by = :'an4'::uuid and m.seq > :am1_seq
+               from public.get_messages(:'ang') m where m.id = :am1),
+            'a leader announced the member''s message: announced_at, announced_by and a higher change number');
+select t.ok((select count(*) = 1 from public.get_message_changes(:'ang', :am1_seq) m where m.id = :am1 and m.announced_at is not null),
+            'the change feed carries the announcement');
+select t.ok((select count(*) = 1 from public.get_announcements(:'ang') m where m.id = :am1), 'it is listed as an announcement');
+reset role;
+select t.ok((select msg_seq > :g_msg from public.chat_signals where conversation_id = :'ang'),
+            'announcing reaches every phone and refreshes the chats list (msg_seq moved)');
+select t.ok((select last_message_at = :'g_lma'::timestamptz from public.conversations where id = :'ang'),
+            'announcing does not reorder the chats list');
+
+-- for you: not the sender, not the announcer; the owner yes
+select set_config('request.jwt.claim.sub', :'anm', false);
+select t.ok((select for_me = 0 and new_announcements = 0 from public.my_conversations() where id = :'ang'),
+            'the sender of an announced message gets nothing for it');
+select set_config('request.jwt.claim.sub', :'an4', false);
+select t.ok((select for_me = 0 and new_announcements = 0 from public.my_conversations() where id = :'ang'),
+            'nor does the announcer');
+select set_config('request.jwt.claim.sub', :'an5', false);
+select t.ok((select for_me = 1 and new_announcements = 1
+                    and last_announced_at = (select announced_at from public.messages where id = :am1)
+               from public.my_conversations() where id = :'ang'),
+            'an announcement counts for you');
+
+-- people you blocked do not light your count (they still show as announcements)
+select set_config('request.jwt.claim.sub', :'an4b', false);
+select new_announcements as bl0, for_me as bl_for0 from public.my_conversations() where id = :'ang' \gset
+insert into public.blocks (blocker, blocked) values (:'an4b', :'anm');
+select t.ok((select new_announcements = :bl0 - 1 and for_me = :bl_for0 - 1 from public.my_conversations() where id = :'ang'),
+            'an announcement from someone you blocked does not count for you');
+delete from public.blocks where blocker = :'an4b' and blocked = :'anm';
+select t.ok((select new_announcements = :bl0 and for_me = :bl_for0 from public.my_conversations() where id = :'ang'), 'and counts again when unblocked');
+
+-- Seen by: owner and leaders only
+set role authenticated;
+select t.ok((select count(*) = 0 from public.my_conversations() where id = :'andm' and (new_announcements <> 0 or leaders_only)),
+            'a one-to-one chat has no announcements');
+reset role;
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select t.ok((select count(*) = 2 and bool_and(not seen) and bool_and(user_id in (:'an5'::uuid, :'an4b'::uuid))
+               from public.announcement_seen(:am1)),
+            'Seen by lists the owner and the other leader (not seen yet), not the sender or the announcer');
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select t.raises(format('select * from public.announcement_seen(%s)', :am1), 'owner or leaders', 'a member cannot see who has seen it');
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.mark_read(:'ang');
+reset role;
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select t.ok((select seen from public.announcement_seen(:am1) where user_id = :'an5'::uuid)
+            and (select not seen from public.announcement_seen(:am1) where user_id = :'an4b'::uuid),
+            'after the owner opens the chat: seen for the owner, not for the other leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+select t.ok((select for_me = 0 and new_announcements = 0 from public.my_conversations() where id = :'ang'), 'and the owner''s count is cleared');
+
+-- seen counts are never pushed live
+select seq as sg1 from public.chat_signals where conversation_id = :'ang' \gset
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.mark_read(:'ang');
+reset role;
+select t.ok((select seq = :sg1 from public.chat_signals where conversation_id = :'ang'), 'opening the chat sends no signal (Seen by is never pushed live)');
+
+-- an old message announced later counts for you, not as unread
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.send_message(:'ang', 'old news') as am2 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.mark_read(:'ang');
+reset role;
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select public.announce_message(:am2);
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+select t.ok((select for_me = 1 and unread = 0 and new_announcements = 1 from public.my_conversations() where id = :'ang'),
+            'announced later counts for you, not as unread');
+set role authenticated;
+select set_config('request.jwt.claim.sub', :'an4', false);
+select t.ok((select count(*) = 2 and bool_and(not seen) and bool_and(user_id in (:'anm'::uuid, :'an4b'::uuid)) from public.announcement_seen(:am2)),
+            'someone who opened the chat before it was announced has not seen the announcement');
+reset role;
+
+-- counted once
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.send_message(:'ang', '@n_mem rally') as am3 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select public.announce_message(:am3);
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+select t.ok((select for_me = 2 and new_announcements = 2 and unread = 1 from public.my_conversations() where id = :'ang'),
+            'a mention that is also an announcement counts once');
+
+-- undo rules
+select set_config('request.jwt.claim.sub', :'an4b', false);
+set role authenticated;
+select t.raises(format('select public.announce_message(%s, false)', :am3), 'only undo your own', 'a leader cannot undo another leader''s announcement');
+reset role;
+select seq as am3_seq from public.messages where id = :am3 \gset
+select msg_seq as g_msg2 from public.chat_signals where conversation_id = :'ang' \gset
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select public.announce_message(:am3, false);
+reset role;
+select t.ok((select announced_at is null and announced_by is null and seq > :am3_seq from public.messages where id = :am3),
+            'the leader undid their own announcement (and the message got a new change number)');
+select t.ok((select msg_seq > :g_msg2 from public.chat_signals where conversation_id = :'ang'), 'undoing refreshes every phone too');
+select set_config('request.jwt.claim.sub', :'anm', false);
+select t.ok((select new_announcements = 1 and for_me = 2 from public.my_conversations() where id = :'ang'),
+            'after the undo the mention still counts for you');
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.announce_message(:am3);
+reset role;
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select t.raises(format('select public.announce_message(%s, false)', :am3), 'only undo your own', 'a leader cannot undo the owner''s announcement');
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.send_message(:'ang', 'member news 2') as am4 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select public.announce_message(:am4);
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.announce_message(:am4, false);
+reset role;
+select t.ok((select announced_at is null from public.messages where id = :am4), 'the owner can undo a leader''s announcement');
+select seq as am4_seq from public.messages where id = :am4 \gset
+set role authenticated;
+select public.announce_message(:am4, false);
+reset role;
+select t.ok((select seq = :am4_seq from public.messages where id = :am4), 'undoing something that is not announced does nothing');
+
+-- limit: 10 a day for each leader (counted across all their groups)
+select t.ok((select count(*) = 4 from public.action_log where user_id = :'an4'::uuid and action = 'announce'), 'the leader has used 4 announcements');
+select set_config('t.ang', :'ang', false);
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+do $$
+declare v bigint; i int;
+begin
+  for i in 1..6 loop
+    v := public.send_message(current_setting('t.ang')::uuid, 'fresh ' || i);
+    perform public.announce_message(v);
+  end loop;
+end $$;
+select public.send_message(:'ang', 'one too many') as am11 \gset
+select t.raises(format('select public.announce_message(%s)', :am11), 'up to 10 announcements a day', 'the 11th announcement in a day is refused');
+select t.ok((select announced_at is null from public.get_messages(:'ang') where id = :am11), 'and it did not announce');
+reset role;
+select t.ok((select count(*) = 10 from public.action_log where user_id = :'an4'::uuid and action = 'announce'), 'the leader is at the limit');
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select public.announce_message(:am1);
+reset role;
+select t.ok((select count(*) = 10 from public.action_log where user_id = :'an4'::uuid and action = 'announce'),
+            'announcing an announced message again costs nothing');
+select m.id as fresh1 from public.messages m where m.conversation_id = :'ang' and m.body = 'fresh 1' \gset
+set role authenticated;
+select public.announce_message(:fresh1, false);
+reset role;
+select t.ok((select announced_at is null from public.messages where id = :fresh1), 'at the limit a leader can still undo their own announcement');
+
+-- deleted announcements
+select set_config('request.jwt.claim.sub', :'an4b', false);
+select new_announcements as mem_new from public.my_conversations() where id = :'ang' \gset
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.delete_message(:am2);
+select t.ok((select count(*) = 0 from public.get_announcements(:'ang') where id = :am2), 'a deleted message is no longer listed as an announcement');
+select t.raises(format('select public.announce_message(%s)', :am2), 'was deleted', 'a deleted message cannot be announced');
+reset role;
+select t.ok((select announced_at is null and announced_by is null and deleted_at is not null from public.messages where id = :am2),
+            'deleting a message clears its announcement');
+select set_config('request.jwt.claim.sub', :'an4b', false);
+select t.ok((select new_announcements = :mem_new - 1 and new_announcements > 0 from public.my_conversations() where id = :'ang'), 'and it no longer counts for the people who had not opened the chat');
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select t.raises(format('select * from public.announcement_seen(%s)', :am2), 'not an announcement', 'Seen by on a deleted message is refused');
+reset role;
+
+-- one-to-one chats and outsiders
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.send_message(:'andm', 'dm hi') as amd \gset
+select t.raises(format('select public.announce_message(%s)', :amd), 'only for groups', 'a one-to-one chat has no announcements');
+reset role;
+select set_config('request.jwt.claim.sub', :'anx', false);
+set role authenticated;
+select t.raises(format('select public.announce_message(%s)', :am1), 'not in this chat', 'an outsider cannot announce');
+select t.raises(format('select * from public.get_announcements(%L)', :'ang'), 'not in this chat', 'an outsider cannot list announcements');
+select t.raises(format('select * from public.announcement_seen(%s)', :am1), 'not in this chat', 'an outsider cannot see who has seen it');
+reset role;
+
+-- people who join later are not counted
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.add_group_members(:'ang', array[:'anl'::uuid]);
+reset role;
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.announcement_seen(:am1) where user_id = :'anl'::uuid), 'someone who joined later is not counted');
+reset role;
+select set_config('request.jwt.claim.sub', :'anl', false);
+set role authenticated;
+select public.mark_read(:'ang');
+reset role;
+select t.ok((select new_announcements = 0 from public.my_conversations() where id = :'ang'), 'a new member has no new announcements');
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.announcement_seen(:am1) where user_id = :'anl'::uuid), 'and not after opening the chat either');
+reset role;
+-- joined at the very moment it was announced and never opened since
+update public.conversation_members
+   set joined_at = (select announced_at from public.messages where id = :am1),
+       last_read_at = (select announced_at from public.messages where id = :am1)
+ where conversation_id = :'ang' and user_id = :'anl';
+set role authenticated;
+select t.ok((select count(*) = 1 and bool_and(not seen) from public.announcement_seen(:am1) where user_id = :'anl'::uuid),
+            'someone who joined at that moment and never opened the chat is listed as not seen');
+reset role;
+
+-- pins and order
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.pin_message(:am1);
+select t.ok((select count(*) = 1 from public.get_pins(:'ang') where id = :am1 and announced_at is not null), 'pins carry announced_at');
+select t.ok(array(select id from public.get_announcements(:'ang'))
+              = array(select m.id from public.messages m where m.conversation_id = :'ang' and m.announced_at is not null
+                       and m.deleted_at is null order by m.announced_at desc, m.id desc),
+            'announcements come newest-announced first');
+reset role;
+
+-- belt and braces: a deleted message never shows as an announcement, even if its announcement were left behind
+select m.id as fresh2 from public.messages m where m.conversation_id = :'ang' and m.body = 'fresh 2' \gset
+select set_config('request.jwt.claim.sub', :'an4b', false);
+select new_announcements as dl0 from public.my_conversations() where id = :'ang' \gset
+select max(announced_at) as dl_max from public.messages where conversation_id = :'ang' and announced_at is not null and deleted_at is null and id <> :fresh2 \gset
+update public.messages set announced_at = announced_at + interval '1 hour' where id = :fresh2;
+update public.messages set deleted_at = now() where id = :fresh2;
+select t.ok((select new_announcements = :dl0 - 1 and last_announced_at <> (select announced_at from public.messages where id = :fresh2)
+               from public.my_conversations() where id = :'ang'), 'a deleted message does not count, nor set the last announcement time');
+set role authenticated;
+select t.ok((select count(*) = 0 from public.get_announcements(:'ang') where id = :fresh2), 'and is not listed');
+reset role;
+
+-- who can write
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select t.raises(format('select public.set_who_can_write(%L, true)', :'ang'), 'only the group''s owner can do that', 'a leader cannot change who can write');
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select t.raises(format('select public.set_who_can_write(%L, true)', :'andm'), 'only the group''s owner can do that', 'a one-to-one chat has no such switch');
+reset role;
+select count(*) as ev0 from public.events where user_id = :'anm'::uuid and kind = 'conversations' \gset
+set role authenticated;
+select public.set_who_can_write(:'ang', true);
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+select t.ok((select leaders_only from public.my_conversations() where id = :'ang'), 'members see that the chat is leaders-only');
+select t.ok((select count(*) = :ev0 + 1 from public.events where user_id = :'anm'::uuid and kind = 'conversations'), 'members get one live update');
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select t.ok((select count(*) = 1 and bool_and(detail = 'Only the owner and leaders can write' and actor = :'an5'::uuid)
+               from public.group_log_list(:'ang') where action = 'writers'), 'the change is in the group log');
+reset role;
+select t.ok((select count(*) = 1 from public.action_log where user_id = :'an5'::uuid and action = 'writers'), 'and costs one try');
+set role authenticated;
+select public.set_who_can_write(:'ang', true);
+reset role;
+select t.ok((select count(*) = 1 from public.group_log where conversation_id = :'ang' and action = 'writers')
+            and (select count(*) = :ev0 + 1 from public.events where user_id = :'anm'::uuid and kind = 'conversations')
+            and (select count(*) = 1 from public.action_log where user_id = :'an5'::uuid and action = 'writers'),
+            'setting it to what it already is logs nothing, signals nothing and costs nothing');
+
+-- leaders-only chats
+select count(*) as rep0 from public.reports where reporter = :'anm'::uuid \gset
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select t.raises(format('select public.send_message(%L, %L)', :'ang', 'hello'), 'only the owner and leaders can write here', 'a member cannot write in a leaders-only chat');
+select t.raises(format('select public.send_message(%L, %L, p_reply_to => %s)', :'ang', 'hello', :am1), 'only the owner and leaders can write here', 'nor reply');
+select public.react(:am1, '👍');
+select public.report(p_message => :am1, p_reason => 'test');
+reset role;
+select t.ok((select count(*) = 1 from public.message_reactions where message_id = :am1 and user_id = :'anm'::uuid), 'a member can still react');
+select t.ok((select count(*) = :rep0 + 1 from public.reports where reporter = :'anm'::uuid), 'and report a message');
+select set_config('request.jwt.claim.sub', :'an4', false);
+set role authenticated;
+select public.send_message(:'ang', 'leader says') as lm1 \gset
+reset role;
+select t.ok((select announced_at >= created_at and announced_by = :'an4'::uuid from public.messages where id = :lm1),
+            'whatever a leader writes there is an announcement');
+select t.ok((select count(*) = 10 from public.action_log where user_id = :'an4'::uuid and action = 'announce'),
+            'and does not use the 10 a day');
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.send_message(:'ang', 'owner says') as om1 \gset
+reset role;
+select t.ok((select announced_at >= created_at and announced_by = :'an5'::uuid from public.messages where id = :om1), 'the owner''s messages too');
+-- its time is taken when it is written (holding the chat's lock), not when the send began:
+-- someone who opens the chat while it is being sent still counts it as new
+select set_config('request.jwt.claim.sub', :'an4', false);
+begin;
+set local role authenticated;
+select pg_sleep(0.05);
+select public.send_message(:'ang', 'late stamp') as lm2 \gset
+commit;
+select t.ok((select announced_at > created_at + interval '40 milliseconds' from public.messages where id = :lm2),
+            'an announcement sent in a leaders-only chat gets its time when it is written, not when the send began');
+update public.conversations set is_alliance = true where id = :'ang';
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select t.raises(format('select public.send_message(%L, %L)', :'ang', 'hello'), 'only r5/r4 can write here', 'an alliance says R5/R4');
+reset role;
+update public.conversations set is_alliance = false where id = :'ang';
+
+-- back to everyone
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.set_who_can_write(:'ang', false);
+select t.ok((select count(*) = 2 and count(*) filter (where detail = 'Everyone can write') = 1
+               from public.group_log_list(:'ang') where action = 'writers'), 'switching back is logged too');
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.send_message(:'ang', 'hello again') as mm1 \gset
+reset role;
+select t.ok((select announced_at is null and announced_by is null from public.messages where id = :mm1), 'members can write again, as plain messages');
+select t.ok((select announced_at is not null from public.messages where id = :am1)
+            and (select announced_at is not null from public.messages where id = :lm1), 'earlier announcements stay');
+
+-- removing an account renumbers nothing
+select string_agg(id::text, ',' order by id) as lids from public.messages where announced_by = :'an4'::uuid \gset
+select md5(string_agg(id || ':' || seq || ':' || announced_at, ',' order by id)) as lhash from public.messages where announced_by = :'an4'::uuid \gset
+select seq as gs_before from public.chat_signals where conversation_id = :'ang' \gset
+delete from auth.users where id = :'an4';
+select t.ok((select count(*) = 8 and bool_and(announced_by is null and announced_at is not null)
+               from public.messages where id = any (string_to_array(:'lids', ',')::bigint[])), 'the announcements of a removed account stay, without the announcer');
+select t.ok((select count(*) = 0 from public.messages where announced_by = :'an4'::uuid), 'only the announcer is cleared');
+select t.ok((select md5(string_agg(id || ':' || seq || ':' || announced_at, ',' order by id)) = :'lhash'
+               from public.messages where id = any (string_to_array(:'lids', ',')::bigint[])),
+            'their change numbers and times are unchanged');
+select t.ok((select seq = :gs_before from public.chat_signals where conversation_id = :'ang'), 'removing an announcer floods no signals');
+
+-- a leader can undo an announcement whose announcer is gone, or has lost their rank
+select split_part(:'lids', ',', 1)::bigint as gone1 \gset
+select set_config('request.jwt.claim.sub', :'an4b', false);
+set role authenticated;
+select public.announce_message(:gone1, false);
+reset role;
+select t.ok((select announced_at is null and announced_by is null from public.messages where id = :gone1),
+            'a leader can undo an announcement whose announcer''s account is gone');
+set role authenticated;
+select public.announce_message(:mm1);
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.set_group_role(:'ang', :'an4b', 'member');
+select public.set_group_role(:'ang', :'anm', 'leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.announce_message(:mm1, false);
+reset role;
+select t.ok((select announced_at is null from public.messages where id = :mm1),
+            'a leader can undo the announcement of someone who has lost their leader rank');
+
+-- structure and privileges
+select t.ok((select count(*) = 2 from pg_indexes where schemaname = 'public' and indexname in ('messages_announced_idx', 'messages_announced_by_idx')),
+            'the announcement indexes exist');
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.announce_message(bigint,boolean)', 'public.get_announcements(uuid)',
+                    'public.announcement_seen(bigint)', 'public.set_who_can_write(uuid,boolean)']) f;
+select t.ok(not has_function_privilege('authenticated', 'public.chat_decorate(bigint[])', 'execute'), 'members cannot call chat_decorate');
+select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete(bigint)', 'execute'), 'members cannot call chat_soft_delete');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 60,
+            'members can call exactly 60 functions (56 before + 4 new): no stale grant list');
+
+-- sending is not reading: a new announcement stays new until you open the chat, and
+-- "Seen by" does not count you (art shared from the gallery, an outbox message sent later)
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.create_group('Send is not read', array[:'an4b'::uuid, :'anm'::uuid]) as sng \gset
+select public.set_group_role(:'sng', :'an4b', 'leader');
+select public.set_who_can_write(:'sng', true);
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.mark_read(:'sng');
+reset role;
+select set_config('request.jwt.claim.sub', :'an4b', false);
+set role authenticated;
+select public.send_message(:'sng', 'bear at 20:00') as snm \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.set_who_can_write(:'sng', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.send_message(:'sng', 'sharing some art', 'art-1', 'Wolf', 'art here');
+select t.ok((select new_announcements = 1 and for_me >= 1 from public.my_conversations() where id = :'sng'::uuid),
+            'sending a message does not count as having read the announcement');
+reset role;
+select set_config('request.jwt.claim.sub', :'an4b', false);
+set role authenticated;
+select t.ok((select not seen from public.announcement_seen(:snm) where user_id = :'anm'::uuid),
+            'and Seen by does not list someone who only sent a message');
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.mark_read(:'sng');
+select t.ok((select new_announcements = 0 from public.my_conversations() where id = :'sng'::uuid), 'opening the chat does');
 reset role;
 
 \echo '# privileges and live updates'

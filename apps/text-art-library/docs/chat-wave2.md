@@ -86,15 +86,39 @@ database fit, scope) and merged into this version. Owner decisions are marked **
   are chips outside the name; names use `<bdi>`. "Frostline admins never ask for your
   password."
 
-### Step 3 — Announcements
+### Step 3 — Announcements (built: wos129, `20261211000000_chat_announcements.sql`)
 - Group setting "Who can write": everyone / only R5/R4. In leaders-only groups every
   leader message is an announcement automatically; in mixed groups a leader uses "📣
-  Announce" in the message menu (undoable, like Pin; ~10 a day).
+  Announce" in the message menu (undoable, like Pin; 10 a day).
 - Announcement card with 📋 Copy for WoS; counts as "for you" in the calm badge.
 - One top bar: newest unseen announcement, else latest pin; one sheet with 📣 / 📌 tabs.
 - "Seen by 42 of 61": seen = last_read_at ≥ posted and > joined, sender excluded, members
   who were there when it was posted; a snapshot (never pushed live); names (seen / not
   yet, no times) for R5/R4 only, announcements only.
+- As built:
+  - An announcement is a message with `announced_at` / `announced_by`; "Who can write" is
+    `conversations.leaders_only`. No receipts table: "seen" is worked out from each
+    member's read position only when an R5/R4 asks (`announcement_seen`).
+  - Announce costs 1 of 10 a day per R5/R4 (all their groups together); Undo is free. An
+    R4 undoes only their own announcements (or ones whose announcer left or lost rank);
+    the R5 undoes any. Announcing in a leaders-only chat (automatic) only has the normal
+    send limits. Announce/undo are not in the group log (it would copy message text where
+    the site admins can read it); "Who can write" changes are (10 an hour).
+  - Members of a leaders-only chat can still react and report (no message box, no Reply).
+  - "Seen" also leaves out whoever announced it, and only counts people who were in the
+    group when it was announced. Opening the chat counts as seen; sending a message does
+    not (review fix). An announcement sent in a leaders-only chat is timed when it is
+    written, holding the chat's lock — like Announce — so opening the chat during the send
+    still counts it as new.
+  - A new announcement counts once in "for you" (also when it mentions you); the top bar
+    costs one extra request, only when something new is waiting.
+- Defaults the owner can change later **(owner)**:
+  - Only the R5/owner switches "Who can write" (like renaming the group or setting the
+    alliance tag); R4s/leaders can't.
+  - "Seen by" — the count and the names — is for R5/R4 only; members see neither.
+  - Leaders-only chats have no extra cap on R5/R4 messages beyond the normal send limits
+    (30 messages a minute, 300,000 characters an hour), even though each one counts as
+    new for every member.
 
 ### Step 4 — Welcome, verify, mentions, people list
 - Welcome card: the R5's text + [📌 Art kit] + [Got it], shown once as the first item in

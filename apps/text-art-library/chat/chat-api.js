@@ -265,6 +265,16 @@ export class ChatApi extends EventTarget {
   /** Your reaction to a message: one of REACTIONS, or null to take it back. */
   react(messageId, emoji) { return this.rpc('react', { p_message: messageId, p_emoji: emoji || null }); }
   pin(messageId, on = true) { return this.rpc('pin_message', { p_message: messageId, p_on: !!on }); }
+  /** R5/R4 of a group: announce a message (on), or take that back (off). */
+  announce(messageId, on = true) { return this.rpc('announce_message', { p_message: messageId, p_on: !!on }); }
+  /** The chat's announcements, newest first (the 30 newest). */
+  announcements(conversationId) { return this.rpc('get_announcements', { p_conversation: conversationId }).then((r) => r || []); }
+  /** R5/R4: who has opened the chat since a message was announced (names, never times). */
+  announcementSeen(messageId) { return this.rpc('announcement_seen', { p_message: messageId }).then((r) => r || []); }
+  /** The group's owner/R5: everyone may write (false), or only the owner and leaders (true). */
+  setWhoCanWrite(conversationId, leadersOnly) {
+    return this.rpc('set_who_can_write', { p_conversation: conversationId, p_leaders_only: !!leadersOnly });
+  }
   deleteMessage(id) { return this.rpc('delete_message', { p_message: id }); }
   markRead(conversationId) { return this.rpc('mark_read', { p_conversation: conversationId }); }
   report({ messageId = null, userId = null, reason = null }) {

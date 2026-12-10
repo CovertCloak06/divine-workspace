@@ -154,7 +154,7 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123 → wos127)
+## Chat (wos123 → wos129)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
@@ -211,17 +211,24 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   - Members can't see who is an admin. There is always at least one admin, and an admin can't reset
     the password of — or remove — another admin until that admin's rights are removed.
   - Limits: 30 messages a minute and 300,000 characters an hour per member; 30 friend requests
-    (or username look-ups) and 20 new groups an hour; 20 reports an hour; 50 unused invites at a time.
+    (or username look-ups) and 20 new groups an hour; 20 reports an hour; 50 unused invites at a time;
+    10 announcements a day per owner/leader (R5/R4), counted across all their groups (taking one
+    back is free); 10 "Who can write" changes an hour.
   - A report keeps a copy of the reported message, so deleting it afterwards doesn't hide it from admins.
   - Someone added to a group can read the group's earlier messages.
 - **Database updates:** `supabase/migrations/20261209000000_chat.sql` (the chat),
   `20261209010000_chat_hardening.sql` (the review fixes: limits that can't be dodged, report copies,
   strong random invite codes, admin flag hidden, one-time admin bootstrap, a capped live-update feed)
-  `20261209020000_chat_foundations.sql` (Wave 0, below) and `20261209030000_chat_wave1.sql` (Wave 1
-  and the Wave 0 review fixes, below). Apply them in order (Supabase dashboard → SQL, or the CLI),
-  **always before** deploying the browser code that needs them (the old browser code keeps working on
-  the new database; the new code does not work on the old one). Then redeploy `chat-account` if its
-  files changed.
+  `20261209020000_chat_foundations.sql` (Wave 0, below), `20261209030000_chat_wave1.sql` (Wave 1
+  and the Wave 0 review fixes, below), `20261210000000_chat_ranks.sql` (Wave 2 step 1: owner/leader/
+  member ranks and the group log), `20261210010000_chat_wave1_fixes.sql` (the Wave 1 review fixes),
+  `20261210020000_chat_alliances.sql` (Wave 2 step 2: alliances, join links, waiting accounts,
+  approvals), `20261210030000_chat_alliance_fixes.sql` (the step 2 review fixes) and
+  `20261211000000_chat_announcements.sql` (Wave 2 step 3: announcements, below). Apply them in order
+  (Supabase dashboard → SQL, or the CLI), each file as ONE request (the dashboard runs it as one
+  transaction), **always before** deploying the browser code that needs them (the old browser code
+  keeps working on the new database; the new code does not work on the old one). Then redeploy
+  `chat-account` if its files changed.
 - **Wave 0 foundations** (`20261209020000_chat_foundations.sql`):
   - Every message has a *change number* (`seq`) that is renewed whenever it changes. Phones catch
     up with "everything after change N" (`get_message_changes`) instead of re-downloading pages.
@@ -254,6 +261,44 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     stop working when their maker no longer leads the group or is no longer an admin; deleting a group
     cancels its codes; demoting an admin cancels their unused codes; the live connection is let go
     after 2 minutes in the background (the free plan allows 200 at once).
+- **Wave 2** (alliances; the design and build order are in `docs/chat-wave2.md`): ranks — owner/R5,
+  leader/R4, member — and the group log (wos125), alliance join links with R5/R4 letting each person
+  in (wos126, review fixes in wos128).
+- **Wave 2, step 3 — Announcements** (wos129, `20261211000000_chat_announcements.sql`; the screens
+  are in `chat/chat-board.js`):
+  - **Who can write.** On a group's info page (ⓘ) the owner (the R5 in an alliance) picks *Everyone*
+    or *Only the owner and leaders* (*Only R5/R4* in an alliance). In a leaders-only group the members
+    have no message box and no Reply; a calm blue note says why, and they can still read, react and
+    report a message to the admins. Everything the owner and leaders write there is an announcement
+    by itself. Switching never changes earlier messages, and each switch goes in the group log.
+    Everyone else sees one line on the info page: "Who can write: …".
+  - **📣 Announce.** In any group, the owner and leaders can announce any message from its menu (after
+    a confirm), much like pinning it. Up to 10 a day each; **Undo announcement** is free. A leader (R4)
+    takes back only their own announcements (or one whose announcer has left the group or lost their
+    rank); the owner (R5) can take back anyone's. One-to-one chats have no announcements.
+  - **The card.** An announcement is drawn as a gold-framed 📣 card ("📣 Announcement", or "📣
+    Announced by NAME" when someone other than the sender announced it; no heading in leaders-only
+    groups, where every leader message is one). **📋 Copy for WoS** copies its text exactly as written
+    (normal spaces, no extra heading), ready to paste into the game's chat; a card that also has art
+    says **📋 Copy text** for the words, and the art keeps its own Copy for WoS.
+  - **For you.** A new announcement counts "for you" until you open the chat — once, even if it also
+    mentions you: the red count on ☰, a 📣1 chip on the chats list, and "📣 New announcement" on the
+    alliance's row in the menu. Messages you wrote or announced yourself, and those from people you
+    blocked, never do. One that arrives while you are looking at the chat counts as read at once.
+    Only opening the chat counts as reading it — sending a message (sharing art from the gallery,
+    or a message waiting in the outbox) does not, so it never hides a new announcement or puts you
+    in "Seen by". Closing chat and opening it again starts a new visit for the top bar.
+  - **One top bar.** At the top of a chat: the newest announcement you had not seen when you opened
+    it (it stays for the visit until you tap it), else the latest pin, else a quiet "📣 Announcements ·
+    See all". Tapping it opens one sheet with two tabs, 📣 Announcements (the latest 30) and 📌 Pinned,
+    with Copy for WoS, Show in chat, and — for the owner and leaders — Seen by and (where the rule
+    above allows it) Undo. Opening a chat costs one extra request only when a new announcement is
+    waiting.
+  - **Seen by** (owner and leaders only). **👁 Seen by…** on an announcement shows "Seen by 12 of 30"
+    and two lists of names: who has opened the chat since it was announced, and who has not yet. Never
+    times. "Seen" means "opened the chat", not "read it" (the sheet says so). The sender, the announcer
+    and anyone who joined later are not counted. It is worked out when asked (a snapshot that never
+    updates by itself), so nobody can watch the count change. Members never see it.
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".
@@ -288,8 +333,10 @@ Browser tests run the real function files against an in-memory Blobs stand-in (n
 node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
 ```
 
-`tests/gallery/chat.test.mjs` drives the chat against a fake Supabase that lives in the test browser
-(`tests/gallery/_helpers/fake-supabase.js`). The chat's server side has its own tests:
+`tests/gallery/chat.test.mjs` (with `announce.test.mjs` for announcements and `menu.test.mjs` for the
+☰ menu) drives the chat against a fake Supabase that lives in the test browser
+(`tests/gallery/_helpers/fake-supabase.js`, which mirrors the database functions and the shapes they
+return). The chat's server side has its own tests:
 
 ```bash
 node --test tests/chat-functions/*.test.mjs                               # the chat-account Edge Function

@@ -1327,7 +1327,7 @@ siteSuite('chat', (env) => {
     await page.click('.chat-more summary');
     await page.check('.chat-more input[type=checkbox]');
     await page.waitForSelector('.chat-open-warn:not([hidden])');
-    assert.deepEqual(await page.$$eval('.chat-choice', (els) => els.map((e) => e.textContent)), ['20 people', '1 day'], 'only small, short choices');
+    assert.deepEqual(await page.$$eval('.chat-sheet .chat-choice', (els) => els.map((e) => e.textContent)), ['20 people', '1 day'], 'only small, short choices');
     await page.click('button:text-is("Make the link")');
     await page.click('.chat-dialog-buttons button:text-is("New link")');
     await page.waitForSelector('.chat-joinlink-card >> text=anyone with it gets in');
