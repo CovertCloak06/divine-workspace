@@ -1145,6 +1145,10 @@ select set_config('request.jwt.claim.sub', :'k4', false);
 set role authenticated;
 select public.remove_group_member(:'ag', :'km');
 reset role;
+select set_config('request.jwt.claim.sub', :'kx', false);
+set role authenticated;
+select t.ok((select status = 'waiting' from public.request_join(:'jl')), 'someone waiting on the approval link…');
+reset role;
 select set_config('request.jwt.claim.sub', :'k5', false);
 set role authenticated;
 select public.make_join_link(:'ag', 5, 1, false) as open1 \gset
@@ -1155,8 +1159,9 @@ select t.raises(format('select * from public.request_join(%L)', :'open1'), 'let 
 reset role;
 select set_config('request.jwt.claim.sub', :'kx', false);
 set role authenticated;
-select t.ok((select status = 'member' from public.request_join(:'open1')), 'others walk straight in');
+select t.ok((select status = 'member' from public.request_join(:'open1')), '…walks straight in with a link without approval');
 reset role;
+select t.ok((select status = 'approved' from public.join_requests where conversation_id = :'ag' and user_id = :'kx'), 'and is no longer waiting');
 select set_config('request.jwt.claim.sub', :'k5', false);
 set role authenticated;
 select public.make_join_link(:'ag', 100, 7, true) as jl2 \gset

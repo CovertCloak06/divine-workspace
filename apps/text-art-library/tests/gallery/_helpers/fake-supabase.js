@@ -324,7 +324,7 @@
       const g = v.group_id;
       if (isMember(g, me)) return [{ status: 'member', conversation_id: g }];
       const r0 = joinReq(g, me);
-      if (r0?.status === 'pending') return [{ status: 'waiting', conversation_id: g }];
+      if (r0?.status === 'pending' && v.requires_approval) return [{ status: 'waiting', conversation_id: g }];
       if (r0?.status === 'declined' && Date.parse(r0.decided_at) > Date.now() - 14 * 86400000) throw fail('An R5/R4 of this alliance said no — ask them in the game', '42501');
       if (r0?.removed_at && !v.requires_approval) throw fail('Ask an R5/R4 to let you back in', '42501');
       if (db.profiles.get(me).pending && db.joinRequests.some((r) => r.user_id === me && r.status === 'pending' && r.conversation_id !== g)) throw fail('You are already waiting for another alliance — cancel that first', '22023');

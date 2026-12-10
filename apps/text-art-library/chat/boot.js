@@ -50,6 +50,16 @@ let joinCode = null;
 try { joinCode = sessionStorage.getItem('frostline:join'); sessionStorage.removeItem('frostline:join'); } catch { /* blocked */ }
 if (joinCode && /^[A-Z0-9]{8}$/.test(joinCode)) open({ join: joinCode });
 
+// A join link opened while the site is already open in this tab only changes the #…:
+// take the code out of the address bar the same way, then open it.
+window.addEventListener('hashchange', () => {
+  const m = /(?:^#|[#&])join=([A-Za-z0-9-]{8,9})/.exec(location.hash || '');
+  if (!m) return;
+  try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* old browser */ }
+  const code = m[1].replace('-', '').toUpperCase();
+  if (/^[A-Z0-9]{8}$/.test(code)) open({ join: code });
+});
+
 if (hasSavedSession()) {
   const start = () => loadUi().then((chat) => chat.startBackground()).catch(() => {});
   if ('requestIdleCallback' in window) window.requestIdleCallback(start, { timeout: 5000 });

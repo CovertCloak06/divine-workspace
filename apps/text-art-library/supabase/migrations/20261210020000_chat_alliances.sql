@@ -508,7 +508,8 @@ begin
   end if;
   select * into r from public.join_requests j where j.conversation_id = g and j.user_id = me for update;
   if found then
-    if r.status = 'pending' then return query select 'waiting'::text, g; return; end if;
+    -- already waiting: an approval link keeps them waiting; a link without approval lets them in
+    if r.status = 'pending' and v.requires_approval then return query select 'waiting'::text, g; return; end if;
     if r.status = 'declined' and r.decided_at > now() - interval '14 days' then
       raise exception 'An R5/R4 of this alliance said no — ask them in the game' using errcode = '42501';
     end if;

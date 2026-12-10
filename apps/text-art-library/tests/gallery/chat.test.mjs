@@ -1125,6 +1125,178 @@ siteSuite('chat', (env) => {
     assert.deepEqual(errors, []);
   });
 
+
+  /* ---------------- wave 2, step 2: alliances ---------------- */
+
+  /** An alliance "Wolves" [iCe] with alice as R5, and a live join link. Returns its code. */
+  const allianceWithLink = (page, { approval = true, people = 100, days = 0 } = {}) => backend(page, (o) => {
+    const f = window.__fakeChat;
+    const g = f.makeAlliance('alice');
+    const code = f.as('alice').rpc('make_join_link', { p_conversation: g, p_people: o.people, p_days: o.days, p_approval: o.approval });
+    return { g, code };
+  }, { approval, people, days });
+  /** Open the site the way a join link does (a fresh page load with #join=CODE). */
+  const openJoinLink = (page, code) => page.goto(`${page.url().split('#')[0].split('?')[0]}?via=link#join=${code}`, { waitUntil: 'load' });
+
+  test('a join link: the code leaves the address bar at once; a new player joins in a few taps and waits to be let in', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true } });
+    const { code } = await allianceWithLink(page);
+    await openJoinLink(page, code);
+    await page.waitForSelector('.chat-panel[data-screen=join]');
+    assert.equal(await page.evaluate(() => location.hash), '', 'the code is gone from the address bar (nothing can log it)');
+    assert.match(await page.textContent('.chat-join-title'), /\[iCe\] Wolves · State 1234/);
+    assert.match(await page.textContent('.chat-join'), /An R5\/R4 lets each person in/);
+    await page.fill('input[name=game-name]', '김철수');
+    const suggested = await page.inputValue('input[name=username]');
+    assert.match(suggested, /^ice_\d{3}$/, `a sign-in name is made for a Korean name (${suggested})`);
+    await page.fill('input[name=game-name]', 'Wolf Rider');
+    assert.equal(await page.inputValue('input[name=username]'), 'wolf_rider', 'and follows the name as it is typed');
+    await page.fill('input[name=new-password]', 'snowfall99');
+    await page.click('.chat-join button[type=submit]');
+    await page.waitForSelector('.chat-signin-card >> text=wolf_rider');
+    await page.click('button:has-text("Continue")');
+    await page.waitForSelector('.chat-panel[data-screen=waiting]');
+    await page.waitForSelector('.chat-waiting-row >> text=[iCe] Wolves');
+    const waiting = await backend(page, () => { const f = window.__fakeChat; const p = f.profiles.get(f.idOf('wolf_rider')); return { pending: p.pending, name: p.display_name, member: f.members.some((m) => m.user_id === p.id) }; });
+    assert.deepEqual(waiting, { pending: true, name: 'Wolf Rider', member: false }, 'a waiting account is in nothing yet');
+    // an R5/R4 lets them in; "Check again" takes them into chat
+    await backend(page, () => { const f = window.__fakeChat; const g = [...f.convos.values()].find((c) => c.is_alliance).id; f.as('alice').rpc('decide_join_requests', { p_conversation: g, p_users: null, p_accept: true }); });
+    await page.click('button:has-text("Check again")');
+    await page.waitForSelector('.chat-panel[data-screen=home]');
+    await page.waitForSelector('.chat-row:has-text("[iCe] Wolves")');
+    assert.deepEqual(errors, []);
+  });
+
+  test('already on Frostline: the link joins in one tap (approval: waiting; no approval: straight into the chat)', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true } });
+    await signIn(page, 'bob');
+    const { code } = await allianceWithLink(page);
+    await openJoinLink(page, code);
+    await page.waitForSelector('.chat-panel[data-screen=join-confirm]');
+    await page.click('button:has-text("Join [iCe] Wolves")');
+    await toast(page, /an R5\/R4 will let you in/);
+    assert.equal(await backend(page, () => window.__fakeChat.joinRequests.filter((r) => r.status === 'pending').length), 1);
+    // the R5 makes a link without approval: bob goes straight in
+    const open = await backend(page, () => { const f = window.__fakeChat; const g = [...f.convos.values()].find((c) => c.is_alliance).id; return f.as('alice').rpc('make_join_link', { p_conversation: g, p_people: 5, p_days: 1, p_approval: false }); });
+    // the site is already open in this tab: the link only changes the #… (no reload)
+    await page.goto(`${page.url().split('#')[0]}#join=${open}`);
+    await page.waitForSelector('.chat-panel[data-screen=join-confirm]');
+    assert.equal(await page.evaluate(() => location.hash), '', 'the code leaves the address bar here too');
+    assert.match(await page.textContent('.chat-join'), /You’ll go straight in/);
+    await page.click('button:has-text("Join [iCe] Wolves")');
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    assert.match(await title(page), /\[iCe\] Wolves/);
+    assert.deepEqual(errors, []);
+  });
+
+  test('R5/R4: a banner says who wants to join; let one in, decline one (with undo); the join link card copies a WoS-ready message', async () => {
+    const { page, errors } = await chatApp(env, { clipboard: true });
+    await signIn(page);
+    const { g, code } = await allianceWithLink(page);
+    await backend(page, (c) => { const f = window.__fakeChat; f.as('bob').rpc('request_join', { p_code: c }); f.as('carol').rpc('request_join', { p_code: c }); }, code);
+    await say(page, 'alice', g, 'welcome all');
+    await page.click('.chat-row:has-text("[iCe] Wolves")');
+    await page.waitForSelector('.cm-askbar:not([hidden]) >> text=2 want to join · Review');
+    await page.click('.cm-askbar');
+    await page.waitForSelector('.chat-requests >> text=2 want to join');
+    await page.click('.chat-request:has-text("@bob") button:text-is("Let in")');
+    await toast(page, /Let in/);
+    await page.click('.chat-request:has-text("@carol") button:text-is("Decline")');
+    await page.click('.chat-dialog-buttons button:text-is("Decline")');
+    await page.waitForSelector('.chat-request.is-declined:has-text("@carol")');
+    await page.click('.chat-request.is-declined button:has-text("Let in after all")');
+    await toast(page, /Let in/);
+    const members = await backend(page, (gid) => window.__fakeChat.members.filter((m) => m.conversation_id === gid).map((m) => window.__fakeChat.profiles.get(m.user_id).username).sort(), g);
+    assert.deepEqual(members, ['alice', 'bob', 'carol']);
+    // the link card
+    await page.waitForSelector('.chat-joinlink-card .chat-invite-code');
+    assert.match(await page.textContent('.chat-joinlink-card'), /People: \d+ of 100 used · works until stopped · R5\/R4 let each person in/);
+    await page.click('.chat-joinlink-card button:has-text("Copy message for WoS")');
+    const clip = await page.evaluate(() => navigator.clipboard.readText());
+    assert.match(clip, new RegExp(`#join=${code}`), 'the message has the link');
+    assert.match(clip, new RegExp(`${code.slice(0, 4)}-${code.slice(4)}`), 'and the code, for games that don\'t make links tappable');
+    // a new link stops the old one
+    await page.click('.chat-joinlink button:text-is("New link")');
+    await page.click('.chat-choice:text-is("50 people")');
+    await page.click('.chat-choice:text-is("7 days")');
+    await page.click('button:text-is("Make the link")');
+    await page.click('.chat-dialog-buttons button:text-is("New link")');
+    await page.waitForSelector('.chat-joinlink-card >> text=of 50 used');
+    assert.ok(await backend(page, (c) => !!window.__fakeChat.invites.get(c).revoked_at, code), 'the old link stopped');
+    assert.deepEqual(errors, []);
+  });
+
+  test('only the R5 sees the no-approval option, limited to 20 people and 2 days, with a warning', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const { g } = await allianceWithLink(page);
+    await say(page, 'alice', g, 'hi');
+    await page.click('.chat-row:has-text("[iCe] Wolves")');
+    await page.click('.cm-info-btn');
+    await page.click('.chat-joinlink button:text-is("New link")');
+    await page.click('.chat-more summary');
+    await page.check('.chat-more input[type=checkbox]');
+    await page.waitForSelector('.chat-open-warn:not([hidden])');
+    assert.deepEqual(await page.$$eval('.chat-choice', (els) => els.map((e) => e.textContent)), ['20 people', '1 day'], 'only small, short choices');
+    await page.click('button:text-is("Make the link")');
+    await page.click('.chat-dialog-buttons button:text-is("New link")');
+    await page.waitForSelector('.chat-joinlink-card >> text=anyone with it gets in');
+    assert.deepEqual(errors, []);
+  });
+
+  test('"I have a code" takes a whole pasted WoS message and opens the alliance\'s join screen', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true } });
+    const { code } = await allianceWithLink(page);
+    await openChat(page);
+    await page.click('.chat-seg-btn >> text=I have a code');
+    await page.fill('.chat-form input[name=invite]', `[iCe] Kim: Join our [iCe] chat on Frostline: https://example.test/#join=${code} (or ☰ → Chat → I have a code)`);
+    await page.fill('.chat-form input[name=username]', 'nora');
+    await page.fill('.chat-form input[name=new-password]', 'norapass1');
+    await page.click('.chat-form button[type=submit]');
+    await page.waitForSelector('.chat-panel[data-screen=join]');
+    assert.match(await page.textContent('.chat-join-title'), /\[iCe\] Wolves/);
+    assert.deepEqual(errors, []);
+  });
+
+  test('admin: start an alliance with one code for its R5 (the admin never joins), then see it in the list', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true }, clipboard: true });
+    await signIn(page);
+    await page.click('.chat-settings-btn');
+    await inPanel(page, 'Open admin');
+    await page.click('.chat-seg-btn >> text=Alliances');
+    await page.fill('input[aria-label="Alliance name"]', 'Bears');
+    await page.fill('input[aria-label^="Alliance tag"]', 'BrS');
+    await page.fill('input[aria-label="State number"]', '777');
+    await page.click('button:has-text("Make a code for its R5")');
+    await page.waitForSelector('.chat-invite-card .chat-invite-code');
+    const code = (await page.textContent('.chat-invite-card .chat-invite-code')).replace('-', '');
+    await page.waitForSelector('.chat-person:has-text("[BrS] Bears · State 777") >> text=waiting for its R5');
+    // bob (already a member) uses it and becomes R5
+    await backend(page, (c) => window.__fakeChat.as('bob').rpc('request_join', { p_code: c }), code);
+    await page.click('.chat-seg-btn >> text=Members');
+    await page.click('.chat-seg-btn >> text=Alliances');
+    await page.waitForSelector('.chat-alliance-row:has-text("[BrS] Bears · State 777") >> text=R5 Bob W (@bob)');
+    const inIt = await backend(page, () => { const f = window.__fakeChat; const g = [...f.convos.values()].find((c) => c.alliance_tag === 'BrS'); return f.members.filter((m) => m.conversation_id === g.id).map((m) => m.user_id === f.idOf('alice')); });
+    assert.deepEqual(inIt, [false], 'only the R5 is in it — not the admin');
+    assert.deepEqual(errors, []);
+  });
+
+  test('an alliance\'s R5 can\'t just leave (hand over first); R5/R4 chips in alliances', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const { g } = await allianceWithLink(page);
+    await backend(page, (gid) => { const f = window.__fakeChat; f.as('alice').rpc('add_group_members', { p_conversation: gid, p_members: [f.idOf('bob')] }); f.as('alice').rpc('set_group_role', { p_conversation: gid, p_user: f.idOf('bob'), p_role: 'leader' }); }, g);
+    await say(page, 'bob', g, 'R4 here');
+    await page.click('.chat-row:has-text("[iCe] Wolves")');
+    await page.waitForSelector('.cm-sender:has-text("Bob W") .chat-rank.is-leader:text-is("R4")');
+    await page.click('.cm-info-btn');
+    await page.waitForSelector('.chat-person:has-text("Alice") .chat-rank:text-is("R5")');
+    await page.click('button:has-text("Leave group")');
+    await page.click('.chat-dialog-buttons button:text-is("Leave")');
+    await toast(page, /Hand the alliance over first/);
+    assert.deepEqual(errors, []);
+  });
+
   test('the chat fits a small phone (320px) and a desktop without sideways scrolling', async () => {
     for (const [width, height] of [[320, 640], [1280, 800]]) {
       const { page, errors } = await chatApp(env, { width, height });
