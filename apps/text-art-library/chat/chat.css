@@ -40,10 +40,14 @@
 /* chat rows in the menu: their red counts, the alliance tag chip, loading */
 .drawer-row .chat-badge { flex: 0 0 auto; }
 .drawer-row-ico.is-tag {
+  /* a 3-letter tag ("WWW", "MMM") never gets cut: the chip widens a little instead */
+  width: auto;
+  min-width: 32px;
+  flex: 0 0 auto;
+  padding: 0 5px;
   font: 800 11px/1 'Nunito', system-ui, sans-serif;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
   color: #dff2ff;
-  overflow: hidden;
 }
 .drawer-row.is-loading .drawer-row-ico { animation: chat-pulse 0.9s ease-in-out infinite; }
 .drawer-chat-alliances:empty { display: none; }

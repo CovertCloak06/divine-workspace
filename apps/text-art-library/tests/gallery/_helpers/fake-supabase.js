@@ -27,6 +27,7 @@
     nextId: 1, nextSeq: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
     revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply (answered as of when it was asked)
     hang: new Set(seed.hang || []),                        // rpc names whose replies never come
+    cap: seed.cap || 200,                                  // people per group (chat_group_cap)
     loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
     reactions: [],                                         // { message_id, user_id, emoji, created_at }
     log: [],                                               // the group log: { id, conversation_id, actor, action, target, detail, created_at }
@@ -84,17 +85,24 @@
     return v;
   };
   const admit = (g, uid, actor) => {
-    if (isMember(g, uid)) return;
-    if (membersOf(g).length >= 200) throw fail('The alliance is full (200 people)', '54000');
-    db.profiles.get(uid).pending = false;
-    db.members.push({ conversation_id: g, user_id: uid, role: 'member', joined_at: iso(), last_read_at: iso() });
-    Object.assign(joinReq(g, uid, true), { status: 'approved', decided_at: iso(), decided_by: actor });
-    db.convos.get(g).people_changed_at = iso();
-    notify(uid, 'conversations');
+    if (!isMember(g, uid)) {
+      if (membersOf(g).length >= db.cap) throw fail(`The alliance is full (${db.cap} people)`, '54000');
+      db.profiles.get(uid).pending = false;
+      db.members.push({ conversation_id: g, user_id: uid, role: 'member', joined_at: iso(), last_read_at: iso() });
+      db.convos.get(g).people_changed_at = iso();
+      notify(uid, 'conversations');
+    }
+    // (also when already in: the request is done; an earlier "removed" mark clears)
+    Object.assign(joinReq(g, uid, true), { status: 'approved', decided_at: iso(), decided_by: actor, removed_at: null, removed_by: null });
   };
   const startAlliance = (v, uid) => {
-    db.profiles.get(uid).pending = false;
-    const c = { id: uuid(), is_group: true, is_alliance: true, name: v.alliance_name, alliance_tag: v.alliance_tag || null, alliance_state: v.alliance_state || null, dm_key: null, created_by: uid, created_at: iso(), last_message_at: null };
+    if (db.profiles.get(uid).pending) {          // a waiting account stops waiting elsewhere
+      db.joinRequests = db.joinRequests.filter((r) => !(r.user_id === uid && r.status === 'pending'));
+      db.profiles.get(uid).pending = false;
+    }
+    // the tag taken meanwhile: start without one (the R5 sets it)
+    const taken = v.alliance_tag && [...db.convos.values()].some((x) => x.is_alliance && String(x.alliance_tag || '').toUpperCase() === v.alliance_tag.toUpperCase() && (x.alliance_state || 0) === (v.alliance_state || 0));
+    const c = { id: uuid(), is_group: true, is_alliance: true, name: v.alliance_name, alliance_tag: taken ? null : (v.alliance_tag || null), alliance_state: v.alliance_state || null, dm_key: null, created_by: uid, created_at: iso(), last_message_at: null };
     db.convos.set(c.id, c);
     db.members.push({ conversation_id: c.id, user_id: uid, role: 'owner', joined_at: iso(), last_read_at: iso() });
     logAction(c.id, uid, 'start', uid, v.alliance_name);
@@ -366,8 +374,13 @@
     decide_join_requests(me, { p_conversation, p_users = null, p_accept }) {
       requireRank(p_conversation, me, 4);
       let n = 0;
-      for (const r of db.joinRequests.filter((x) => x.conversation_id === p_conversation && (!p_users || p_users.includes(x.user_id)) && (x.status === 'pending' || (p_accept && x.status === 'declined')))) {
-        if (p_accept) { admit(p_conversation, r.user_id, me); logAction(p_conversation, me, 'approve', r.user_id); }
+      // p_users: the people picked (the app sends the list it showed); null = everyone WAITING —
+      // the declined only when picked by name. Full: the ones who fit, the rest keep waiting.
+      for (const r of db.joinRequests.filter((x) => x.conversation_id === p_conversation && (!p_users || p_users.includes(x.user_id)) && (x.status === 'pending' || (p_accept && p_users && x.status === 'declined')))) {
+        if (p_accept) {
+          try { admit(p_conversation, r.user_id, me); } catch (e) { if (e.code === '54000' && n > 0) break; throw e; }
+          logAction(p_conversation, me, 'approve', r.user_id);
+        }
         else { Object.assign(r, { status: 'declined', decided_at: iso(), decided_by: me }); logAction(p_conversation, me, 'decline', r.user_id); notify(r.user_id, 'conversations'); }
         n += 1;
       }
@@ -375,7 +388,8 @@
     },
     get_join_link(me, { p_conversation }) {
       requireRank(p_conversation, me, 4);
-      const i = [...db.invites.values()].filter((x) => x.group_id === p_conversation && x.kind === 'join' && !x.revoked_at && (!x.expires_at || Date.parse(x.expires_at) > Date.now()) && x.use_count < x.max_uses).pop();
+      const i = [...db.invites.values()].filter((x) => x.group_id === p_conversation && x.kind === 'join' && !x.revoked_at && (!x.expires_at || Date.parse(x.expires_at) > Date.now()) && x.use_count < x.max_uses
+        && (x.requires_approval || rankIn(p_conversation, x.created_by) >= 5)).pop();
       if (!i) return [];
       const p = db.profiles.get(i.created_by);
       return [{ code: i.code, people: i.max_uses, used: i.use_count, expires_at: i.expires_at, approval: i.requires_approval, made_by_name: p ? (p.display_name || p.username) : null, created_at: i.created_at,
@@ -425,7 +439,7 @@
         const om = membersOf(c.id).find((m) => m.role === 'owner');
         const o = om ? db.profiles.get(om.user_id) : null;
         return { id: c.id, name: c.name, tag: c.alliance_tag || null, state: c.alliance_state || null, owner_id: o?.id || null, owner_username: o?.username || null, owner_name: o?.display_name || null,
-          members: membersOf(c.id).length, link_live: [...db.invites.values()].some((i) => i.group_id === c.id && i.kind === 'join' && !i.revoked_at),
+          members: membersOf(c.id).length, link_live: [...db.invites.values()].some((i) => i.group_id === c.id && i.kind === 'join' && !i.revoked_at && (i.requires_approval || rankIn(c.id, i.created_by) >= 5)),
           waiting: db.joinRequests.filter((r) => r.conversation_id === c.id && r.status === 'pending').length, owner_changed_auto_at: c.owner_changed_auto_at || null, created_at: c.created_at, start_code: null, start_expires_at: null };
       });
       for (const i of db.invites.values()) {
@@ -435,6 +449,7 @@
     },
     admin_set_owner(me, { p_conversation, p_user }) {
       requireAdmin(me);
+      if (!db.convos.get(p_conversation)?.is_group) throw fail('That is not a group', '22023');
       if (!isMember(p_conversation, p_user)) throw fail('They are not in this group', 'P0002');
       for (const m of membersOf(p_conversation)) if (m.role === 'owner') m.role = 'leader';
       db.members.find((m) => m.conversation_id === p_conversation && m.user_id === p_user).role = 'owner';
@@ -444,12 +459,14 @@
     },
     admin_remove_from_group(me, { p_conversation, p_user }) {
       requireAdmin(me);
+      if (!db.convos.get(p_conversation)?.is_group) throw fail('That is not a group', '22023');
       if (removeMembership(p_conversation, p_user)) { logAction(p_conversation, me, 'remove', p_user, 'by a Frostline admin'); notify(p_user, 'conversations'); }
     },
     admin_stop_alliance(me, { p_conversation }) {
       requireAdmin(me);
       const c = db.convos.get(p_conversation);
-      if (c) c.is_alliance = false;
+      if (!c?.is_alliance) throw fail('That is not an alliance', '22023');
+      c.is_alliance = false;
       for (const x of db.invites.values()) if (x.group_id === p_conversation && x.kind === 'join' && !x.revoked_at) x.revoked_at = iso();
       for (const r of db.joinRequests) if (r.conversation_id === p_conversation && r.status === 'pending') Object.assign(r, { status: 'declined', decided_at: iso(), decided_by: me });
     },
@@ -830,6 +847,7 @@
       const username = String(body.username || '').trim().toLowerCase();
       if (!/^[A-Z0-9]{8}$/.test(invite)) return reply(400, { error: 'Invite codes are 8 letters and numbers', field: 'invite' });
       if (!/^[a-z0-9_]{3,20}$/.test(username)) return reply(400, { error: 'Usernames are 3–20 characters: lowercase letters, numbers or _', field: 'username' });
+      if (/(admin|frostline|moderator|official|support)/.test(username)) return reply(400, { error: 'That username isn’t allowed — pick another', field: 'username' });
       if (String(body.password || '').length < 8) return reply(400, { error: 'Passwords need at least 8 characters', field: 'password' });
       const inv = db.invites.get(invite);
       if (!inv || inv.use_count >= inv.max_uses || inv.revoked_at || (inv.expires_at && Date.parse(inv.expires_at) < Date.now())) return reply(400, { error: 'That invite code is not valid — it may be used, expired or cancelled', field: 'invite' });

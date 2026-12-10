@@ -1227,6 +1227,95 @@ siteSuite('chat', (env) => {
     assert.deepEqual(errors, []);
   });
 
+  /* ---------------- wave 2, step 2: review fixes ---------------- */
+
+  test('a join link survives the one-time reload of a first visit; closing chat lets it go', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true } });
+    const { code } = await allianceWithLink(page);
+    await openJoinLink(page, code);
+    await page.waitForSelector('.chat-panel[data-screen=join]');
+    await page.reload({ waitUntil: 'load' });                      // what the offline cache does on a first visit
+    await page.waitForSelector('.chat-panel[data-screen=join]');
+    assert.match(await page.textContent('.chat-join-title'), /\[iCe\] Wolves/);
+    assert.equal(await page.evaluate(() => location.hash), '', 'still nothing in the address bar');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#chat-overlay', { state: 'hidden' });
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForTimeout(1500);
+    assert.equal(await page.isVisible('#chat-overlay'), false, 'closed chat: the link is not opened again');
+    assert.deepEqual(errors, []);
+  });
+
+  test('"Let all N in" lets in exactly the people shown — not someone who asked a second later', async () => {
+    const { page, errors } = await chatApp(env);
+    await signIn(page);
+    const { g, code } = await allianceWithLink(page);
+    await backend(page, (c) => { const f = window.__fakeChat; f.as('bob').rpc('request_join', { p_code: c }); f.as('carol').rpc('request_join', { p_code: c }); }, code);
+    await say(page, 'alice', g, 'hello');
+    await page.click('.chat-row:has-text("[iCe] Wolves")');
+    await page.waitForSelector('.cm-askbar:not([hidden])');
+    await page.click('.cm-askbar');
+    await page.waitForSelector('.chat-requests >> text=2 want to join');
+    await backend(page, (c) => window.__fakeChat.as('dave').rpc('request_join', { p_code: c }), code);   // asks while the list is up
+    await page.click('.chat-requests button:text-is("Let all 2 in")');
+    await page.click('.chat-dialog-buttons button:text-is("Let them in")');
+    await toast(page, /Let 2 people in/);
+    const st = await backend(page, (gid) => Object.fromEntries(window.__fakeChat.joinRequests.filter((r) => r.conversation_id === gid)
+      .map((r) => [window.__fakeChat.profiles.get(r.user_id).username, r.status])), g);
+    assert.deepEqual(st, { bob: 'approved', carol: 'approved', dave: 'pending' }, 'dave was not on the list shown, so he still waits');
+    assert.deepEqual(errors, []);
+  });
+
+  test('a nearly full alliance: "Let all in" lets in who fits and says the alliance is full', async () => {
+    const { page, errors } = await chatApp(env, { seed: { cap: 2 } });
+    await signIn(page);
+    const { g, code } = await allianceWithLink(page);
+    await backend(page, (c) => { const f = window.__fakeChat; f.as('bob').rpc('request_join', { p_code: c }); f.as('carol').rpc('request_join', { p_code: c }); }, code);
+    await say(page, 'alice', g, 'hello');
+    await page.click('.chat-row:has-text("[iCe] Wolves")');
+    await page.click('.cm-askbar');
+    await page.click('.chat-requests button:text-is("Let all 2 in")');
+    await page.click('.chat-dialog-buttons button:text-is("Let them in")');
+    await toast(page, /Let 1 in — the alliance is full now/);
+    await page.waitForSelector('.chat-requests >> text=1 wants to join');
+    assert.deepEqual(errors, []);
+  });
+
+  test('already on Frostline: Back from a join link\'s one-tap screen goes to Chats, not out of chat', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true } });
+    await signIn(page, 'bob');
+    const { code } = await allianceWithLink(page);
+    await openJoinLink(page, code);
+    await page.waitForSelector('.chat-panel[data-screen=join-confirm]');
+    await page.evaluate(() => history.back());
+    await page.waitForSelector('.chat-panel[data-screen=home]');
+    assert.equal(await page.isVisible('#chat-overlay'), true);
+    assert.deepEqual(errors, []);
+  });
+
+  test('a waiting account let in through a link without approval is a full member at once (no stale "waiting")', async () => {
+    const users = [
+      { id: ID.alice, username: 'alice', password: 'alicepass1', display_name: 'Alice', is_admin: true },
+      { id: ID.dave, username: 'dave', password: 'davepass12', display_name: 'Dave', pending: true },
+    ];
+    const { page, errors } = await chatApp(env, { signedInAs: 'dave', seed: { users, friends: [], persist: true } });
+    await page.waitForFunction(() => document.documentElement.dataset.chat === 'waiting', null, { timeout: 15000 });
+    const open = await backend(page, () => {
+      const f = window.__fakeChat;
+      const g = f.makeAlliance('alice');
+      return f.as('alice').rpc('make_join_link', { p_conversation: g, p_people: 5, p_days: 1, p_approval: false });
+    });
+    await openJoinLink(page, open);
+    await page.waitForSelector('.chat-panel[data-screen=join-confirm]');
+    await page.click('button:has-text("Join [iCe] Wolves")');
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    await page.fill('.cm-input', 'hi all');
+    await page.click('.cm-send');
+    await page.waitForFunction(() => window.__fakeChat.messages.some((m) => m.body === 'hi all'), null, { timeout: 10000 });
+    await page.waitForFunction(() => document.documentElement.dataset.chat === 'member', null, { timeout: 15000 });
+    assert.deepEqual(errors, []);
+  });
+
   test('only the R5 sees the no-approval option, limited to 20 people and 2 days, with a warning', async () => {
     const { page, errors } = await chatApp(env);
     await signIn(page);

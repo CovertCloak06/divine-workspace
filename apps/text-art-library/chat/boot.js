@@ -137,7 +137,7 @@ document.getElementById('drawer-sections')?.addEventListener('click', (e) => {
   const el = e.target.closest?.('[data-chat-go]');
   if (!el || !SCREENS.has(el.dataset.chatGo)) return;
   window.FrostlineHost?.closeMenu?.();
-  open({ screen: el.dataset.chatGo, id: el.dataset.id || null }, el);
+  open({ screen: el.dataset.chatGo, id: el.dataset.id || null, fromMenu: true }, el);
 });
 
 window.FrostlineChat = {
@@ -154,14 +154,16 @@ window.FrostlineChat = {
 if (btn) {
   btn.addEventListener('click', () => {
     window.FrostlineHost?.closeMenu?.();   // the menu slides away, chat opens over the gallery
-    open({});
+    open({ fromMenu: true });
   });
 }
 
 // Opened from an alliance join link: index.html already took the code out of the address
-// bar (before anything could log it) and left it here for one use.
+// bar (before anything could log it) and left it in this tab's sessionStorage. It stays
+// there until the join is done or chat is closed (chat-ui.js clears it), so a reload in
+// between — a first visit reloads once when the offline cache takes over — keeps it.
 let joinCode = null;
-try { joinCode = sessionStorage.getItem('frostline:join'); sessionStorage.removeItem('frostline:join'); } catch { /* blocked */ }
+try { joinCode = sessionStorage.getItem('frostline:join'); } catch { /* blocked */ }
 if (joinCode && /^[A-Z0-9]{8}$/.test(joinCode)) open({ join: joinCode });
 
 // A join link opened while the site is already open in this tab only changes the #…:
@@ -171,7 +173,9 @@ window.addEventListener('hashchange', () => {
   if (!m) return;
   try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* old browser */ }
   const code = m[1].replace('-', '').toUpperCase();
-  if (/^[A-Z0-9]{8}$/.test(code)) open({ join: code });
+  if (!/^[A-Z0-9]{8}$/.test(code)) return;
+  try { sessionStorage.setItem('frostline:join', code); } catch { /* blocked */ }
+  open({ join: code });
 });
 
 if (hasSavedSession()) {

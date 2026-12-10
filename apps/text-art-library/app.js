@@ -1743,6 +1743,7 @@ function syncDraftsTab() {
     drawerBtn.hidden = !shouldShow;
     setRowCount(drawerBtn, count, `📝 Drafts (${count})`);
     drawerBtn.classList.toggle('active', state.activeTag === '__drafts');
+    drawerBtn.setAttribute('aria-pressed', state.activeTag === '__drafts' ? 'true' : 'false');
   }
 
   // If the active view IS drafts but admin lost access or count dropped to 0,
@@ -2821,7 +2822,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos127';
+const APP_VERSION = 'wos128';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -5241,6 +5242,7 @@ function syncMineTab() {
   btn.hidden = count === 0;
   setRowCount(btn, count, `🎨 My art (${count})`);
   btn.classList.toggle('active', state.activeTag === '__mine');
+  btn.setAttribute('aria-pressed', state.activeTag === '__mine' ? 'true' : 'false');
   // Direct reset (not setActiveTag) — this runs inside render(), matching the
   // syncFlaggedTab pattern to avoid re-entrant renders.
   if (count === 0 && state.activeTag === '__mine') state.activeTag = 'all';

@@ -3,7 +3,7 @@
 //   node --test tests/chat-functions/*.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handle, serverKey, EMAIL_DOMAIN } from '../../supabase/functions/chat-account/handler.ts';
+import { handle, serverKey, EMAIL_DOMAIN, addressKey } from '../../supabase/functions/chat-account/handler.ts';
 
 const BASE = 'https://proj.supabase.co';
 const SECRET = 'sb_secret_test_key';
@@ -345,6 +345,29 @@ test('rate limits: per connection (hashed, never the address itself) and per cod
   const sb4 = fakeSupabase();
   sb4.db.deny = 'li:';
   assert.equal((await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '203.0.113.9'), ENV, sb4.fetchFn)).status, 429);
+});
+
+test('IPv6: one home or phone line (a /64) is one connection for the limits', async () => {
+  assert.equal(addressKey('203.0.113.9'), '203.0.113.9');
+  assert.equal(addressKey('2001:db8:aa:bb:1:2:3:4'), '2001:db8:aa:bb::/64');
+  assert.equal(addressKey('2001:DB8:AA:BB::99'), '2001:db8:aa:bb::/64', 'case and :: shortening do not matter');
+  assert.equal(addressKey('2001:db8::1'), '2001:db8:0:0::/64');
+  const sb = fakeSupabase();
+  await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '2001:db8:aa:bb:1:2:3:4'), ENV, sb.fetchFn);
+  await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '2001:db8:aa:bb:ffff:ffff:ffff:1'), ENV, sb.fetchFn);
+  await handle(postFrom({ action: 'link_info', code: 'JOINLINK' }, '2001:db8:aa:cc::1'), ENV, sb.fetchFn);
+  const b = sb.db.hits.map((h) => h.p_bucket);
+  assert.equal(b[0], b[1], 'two addresses in one /64 share a bucket');
+  assert.notEqual(b[0], b[2], 'another /64 does not');
+});
+
+test('sign-in names can\'t use reserved words (they would look official)', async () => {
+  for (const username of ['frostline_team', 'superadmin', 'support1']) {
+    const r = await call({ action: 'signup', invite: 'GOODCODE', username, password: 'longenough' });
+    assert.equal(r.res.status, 400, username);
+    assert.equal(r.data.field, 'username');
+    assert.match(r.data.error, /isn’t allowed/);
+  }
 });
 
 test('if the limits can\'t be checked, sign-ups still work', async () => {
