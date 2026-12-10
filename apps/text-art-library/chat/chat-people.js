@@ -250,7 +250,7 @@ const INVITE_USES = [[1, '1 person'], [5, 'up to 5 people'], [25, 'up to 25 peop
 const prettyCode = (c) => `${c.slice(0, 4)}-${c.slice(4)}`;
 
 export function inviteMessage(code) {
-  return `You're invited to Frostline chat! Open https://frostline-art.netlify.app, open the menu (☰ top left), tap Chat, choose "I have an invite" and enter this code: ${prettyCode(code)}`;
+  return `You're invited to Frostline chat! Open https://frostline-art.netlify.app, open the menu (☰ top left), tap "I have a code" and enter this code: ${prettyCode(code)}`;
 }
 
 export function adminScreen(app, { tab = 'invites' } = {}) {

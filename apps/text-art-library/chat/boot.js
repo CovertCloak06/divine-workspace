@@ -1,7 +1,7 @@
-// Frostline chat — the tiny part that loads with the gallery. It wires the Chat button
-// in the menu (☰) (and "Send to a friend" in the picture view). The chat itself and the
-// Supabase library load only when someone opens chat — or quietly in the background
-// for a member already signed in on this device, so the unread badge can show.
+// Frostline chat — the tiny part that loads with the gallery. It wires Chat in the menu
+// (☰) — the card, and the chat rows under it — and "Send to a friend" in the picture view.
+// The chat itself and the Supabase library load only when someone opens chat — or quietly
+// in the background for a member already signed in on this device, so the counts can show.
 import { hasSavedSession } from './chat-api.js';
 
 const btn = document.getElementById('btn-chat');
@@ -16,8 +16,9 @@ function loadUi() {
   return uiPromise;
 }
 
-async function open(opts) {
-  if (btn) btn.classList.add('is-loading');
+async function open(opts, el = null) {
+  const spinners = [btn, el].filter(Boolean);
+  for (const s of spinners) s.classList.add('is-loading');
   try {
     const chat = await loadUi();
     await chat.open(opts);
@@ -25,12 +26,125 @@ async function open(opts) {
     const toast = window.FrostlineHost?.toast;
     if (toast) toast('Chat could not load — check your connection');
   } finally {
-    if (btn) btn.classList.remove('is-loading');
+    for (const s of spinners) s.classList.remove('is-loading');
   }
 }
 
+/* ---------- the menu (☰): what the chat part shows, for who ----------
+ * One writer: paintMenu(). At page load it knows only whether this device has a saved
+ * chat login; after that it follows the 'frostline:chat-state' event that chat-ui.js
+ * sends once it knows more (signed in as …, waiting, admin, alliances, counts). */
+const SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info']);
+const rowOf = (go) => document.querySelector(`#drawer-sections [data-chat-go="${go}"]`);
+const count = (n) => (n > 99 ? '99+' : String(n));
+const num = (n) => (typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0);
+
+function menuRow({ go, id, ico, isTag = false, label, sub, badge = 0 }) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'drawer-row';
+  b.dataset.chatGo = go;
+  b.dataset.id = id;
+  const i = document.createElement('span');
+  i.className = `drawer-row-ico${isTag ? ' is-tag' : ''}`;
+  i.setAttribute('aria-hidden', 'true');
+  i.textContent = ico;
+  const t = document.createElement('span');
+  t.className = 'drawer-row-text';
+  const l = document.createElement('span');
+  l.className = 'drawer-row-label';
+  const lb = document.createElement('bdi');           // names can be written right-to-left
+  lb.textContent = label;
+  l.append(lb);
+  t.append(l);
+  if (sub) {
+    const sl = document.createElement('span');
+    sl.className = 'drawer-row-sub';
+    const sb = document.createElement('bdi');
+    sb.textContent = sub;
+    sl.append(sb);
+    t.append(sl);
+  }
+  b.append(i, t);
+  if (badge) {
+    const c = document.createElement('span');
+    c.className = 'chat-badge drawer-row-badge';
+    c.textContent = count(badge);
+    b.append(c);
+  }
+  return b;
+}
+
+let painted = '';
+function paintMenu(d = {}) {
+  const state = ['visitor', 'saved', 'waiting', 'member'].includes(d.state) ? d.state : 'visitor';
+  const sig = JSON.stringify({ ...d, state });
+  if (sig === painted) return;
+  painted = sig;
+  const root = document.documentElement;
+  root.dataset.chat = state;
+  root.dataset.chatAdmin = state === 'member' && d.isAdmin ? '1' : '';
+  const member = state === 'member';
+  const known = state === 'saved' || member;
+  const alliances = member && Array.isArray(d.alliances) ? d.alliances.slice(0, 2) : [];
+
+  const sub = document.getElementById('drawer-chat-sub');
+  if (sub) {
+    sub.textContent = '';
+    if (member && d.name) {
+      const name = document.createElement('bdi');
+      name.textContent = String(d.name);
+      sub.append('Signed in as ', name);
+    } else {
+      sub.textContent = state === 'waiting' ? 'Waiting for your R5/R4 to let you in'
+        : state === 'saved' ? 'Signed in on this device'
+          : 'Invite-only · for alliances and friends';
+    }
+  }
+  const show = (go, on) => { const r = rowOf(go); if (r) r.hidden = !on; };
+  show('new', known);
+  show('friends', known);
+  show('settings', known);
+  show('admin', member && !!d.isAdmin);
+  show('code', state === 'visitor' || (member && !!d.allianceReady && !alliances.length));
+  const fr = rowOf('friends')?.querySelector('.drawer-row-badge');
+  if (fr) {
+    const n = member ? num(d.friendRequests) : 0;
+    fr.textContent = count(n);
+    fr.hidden = !n;
+  }
+
+  const box = document.getElementById('drawer-chat-alliances');
+  if (box) {
+    box.textContent = '';
+    for (const a of alliances) {
+      if (!a || typeof a.id !== 'string') continue;
+      const tag = typeof a.tag === 'string' ? a.tag.slice(0, 3) : '';
+      const title = String(a.title || 'Alliance');
+      box.append(menuRow({ go: 'alliance', id: a.id, ico: tag || '🛡', isTag: !!tag, label: title, sub: 'Alliance chat', badge: num(a.forMe) }));
+      if (a.leader) {
+        box.append(menuRow({ go: 'alliance-info', id: a.id, ico: '📋', label: 'Requests & join link', sub: title, badge: num(a.pending) }));
+      }
+    }
+  }
+}
+
+paintMenu({ state: hasSavedSession() ? 'saved' : 'visitor' });
+window.addEventListener('frostline:chat-state', (e) => paintMenu(e.detail || {}));
+
+// One listener for every chat row (the card has its own, below).
+document.getElementById('drawer-sections')?.addEventListener('click', (e) => {
+  const el = e.target.closest?.('[data-chat-go]');
+  if (!el || !SCREENS.has(el.dataset.chatGo)) return;
+  window.FrostlineHost?.closeMenu?.();
+  open({ screen: el.dataset.chatGo, id: el.dataset.id || null }, el);
+});
+
 window.FrostlineChat = {
   open: () => open({}),
+  /** One chat screen straight from the menu: new, friends, code, settings, admin,
+   *  alliance (id), alliance-info (id). Anything else opens Chats. */
+  openTo: (screen, id) => open({ screen: SCREENS.has(screen) ? screen : null, id: id || null }),
   /** An alliance join link / code: the join screen (or one tap, when signed in). */
   join: (code) => open({ join: code }),
   /** art: { id, title, art } — opens chat on "Send to…" for that piece. */

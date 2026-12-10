@@ -792,6 +792,14 @@ function syncFavoritesButton() {
     : (n ? `Open your favorites (${n})` : 'Open your favorites');
   btn.setAttribute('aria-label', msg);
   btn.title = msg;
+  // wos127: the same, on the Favorites row in the menu (☰)
+  const row = document.getElementById('drawer-fav-btn');
+  if (row) {
+    row.classList.toggle('active', on);
+    row.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const c = row.querySelector('.drawer-row-count');
+    if (c) { c.textContent = n > 99 ? '99+' : String(n); c.hidden = n === 0; }
+  }
 }
 els.btnFavorites?.addEventListener('click', () => {
   // the gallery is right under the panel this button sits in — no scrolling needed
@@ -1733,7 +1741,7 @@ function syncDraftsTab() {
   const drawerBtn = document.getElementById('drawer-drafts-btn');
   if (drawerBtn) {
     drawerBtn.hidden = !shouldShow;
-    drawerBtn.textContent = `📝 Drafts (${count})`;
+    setRowCount(drawerBtn, count, `📝 Drafts (${count})`);
     drawerBtn.classList.toggle('active', state.activeTag === '__drafts');
   }
 
@@ -2316,6 +2324,30 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && els.drawer && els.drawer.classList.contains('open')) closeDrawer();
 });
 
+/* wos127: a menu row's count goes in its own small pill, so the row keeps its icon and
+ * name. (fallback: an old-style button with no pill gets the whole text, as before) */
+function setRowCount(btn, n, fallbackText) {
+  const c = btn.querySelector('.drawer-row-count');
+  if (c) c.textContent = n > 99 ? '99+' : String(n);
+  else btn.textContent = fallbackText;
+}
+// wos127: Art rows in the menu — Favorites, and Share Frostline (Submit art is wired in
+// setupSubmissions). None of them needs any sign-in.
+document.getElementById('drawer-fav-btn')?.addEventListener('click', () => {
+  closeDrawer();
+  setActiveTag(state.activeTag === '__favs' ? 'all' : '__favs');
+  // the gallery sits under the search panel: bring it into view if we scrolled past it
+  const controls = document.querySelector('.controls');
+  if (controls && controls.getBoundingClientRect().top < 0) {
+    try { controls.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch { controls.scrollIntoView(); }
+  }
+});
+document.getElementById('drawer-share-btn')?.addEventListener('click', async () => {
+  const ok = await copySiteLink();
+  closeDrawer();
+  showToast(ok ? 'Link copied — paste it in WoS chat' : `Copy this link: ${SITE_URL}`, ok ? 2200 : 4000);
+});
+
 // wos38: drawer "📝 Drafts" CTA — switches the gallery to the Drafts
 // destination (admin only) and closes the drawer.
 const draftsCta = document.getElementById('drawer-drafts-btn');
@@ -2789,7 +2821,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos126';
+const APP_VERSION = 'wos127';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -3147,9 +3179,13 @@ window.FrostlineHost = {
 };
 
 /* ============ 09  Share bar ============ */
+const SITE_URL = 'https://frostline-art.netlify.app';
+/** wos127: copy the site's link (the header's share bar and Share Frostline in the menu). */
+async function copySiteLink() {
+  try { await navigator.clipboard.writeText(SITE_URL); return true; } catch { return false; }
+}
 els.shareBar.addEventListener('click', async () => {
-  const url = 'https://frostline-art.netlify.app';
-  try { await navigator.clipboard.writeText(url); } catch {}
+  await copySiteLink();
   els.shareBar.classList.add('copied');
   const cta = els.shareBar.querySelector('.cta');
   const prev = cta.textContent;
@@ -5203,7 +5239,7 @@ function syncMineTab() {
   if (!btn) return;
   const count = state.myLiveIds.filter((id) => !recentDels.has(id)).length;
   btn.hidden = count === 0;
-  btn.textContent = `🎨 My art (${count})`;
+  setRowCount(btn, count, `🎨 My art (${count})`);
   btn.classList.toggle('active', state.activeTag === '__mine');
   // Direct reset (not setActiveTag) — this runs inside render(), matching the
   // syncFlaggedTab pattern to avoid re-entrant renders.
@@ -5879,6 +5915,9 @@ loadCustomSiteText();
 (function setupSubmissions() {
   const submitBtn = document.getElementById('btn-submit-art');
   if (submitBtn) submitBtn.addEventListener('click', openSubmit);
+  // wos127: the same from the menu (☰) — an unlocked editor gets the full editor
+  const submitRow = document.getElementById('drawer-submit-btn');
+  if (submitRow) submitRow.addEventListener('click', () => { closeDrawer(); openSubmit(); });
   const mineBtn = document.getElementById('drawer-mine-btn');
   if (mineBtn) mineBtn.addEventListener('click', () => {
     setActiveTag(state.activeTag === '__mine' ? 'all' : '__mine');

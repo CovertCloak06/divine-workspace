@@ -5,8 +5,11 @@
  * chat-account Edge Function — with everything kept in memory. Test-only.
  *
  * Seed it by setting window.__FAKE_CHAT_SEED__ in an EARLIER init script:
- *   { users: [{ id, username, password, display_name, is_admin }], invites: ['CODE...'],
- *     friends: [['alice', 'bob']], live: true }
+ *   { users: [{ id, username, password, display_name, is_admin, pending }], invites: ['CODE...'],
+ *     friends: [['alice', 'bob']], live: true,
+ *     hang: ['my_profile'],      // rpc names whose replies never come (from the very start)
+ *     oldConvoShape: true }      // my_conversations as the live database had it before the
+ *                                //   alliance update (no is_alliance / alliance_tag / … fields)
  * Then drive "the other people" from the test with window.__fakeChat.as('bob').rpc(...). */
 (() => {
   const seed = window.__FAKE_CHAT_SEED__ || {};
@@ -23,7 +26,7 @@
     friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
     nextId: 1, nextSeq: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
     revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply (answered as of when it was asked)
-    hang: new Set(),                                       // rpc names whose replies never come
+    hang: new Set(seed.hang || []),                        // rpc names whose replies never come
     loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
     reactions: [],                                         // { message_id, user_id, emoji, created_at }
     log: [],                                               // the group log: { id, conversation_id, actor, action, target, detail, created_at }
@@ -172,10 +175,10 @@
     return true;
   }
 
-  function addUser({ id = uuid(), username, password = 'password123', display_name = null, is_admin = null }) {
+  function addUser({ id = uuid(), username, password = 'password123', display_name = null, is_admin = null, pending = false }) {
     const first = db.profiles.size === 0;
     db.users.set(id, { id, email: username + DOMAIN, password });
-    db.profiles.set(id, { id, username, display_name, is_admin: is_admin === null ? first : !!is_admin, created_at: iso() });
+    db.profiles.set(id, { id, username, display_name, is_admin: is_admin === null ? first : !!is_admin, pending: !!pending, created_at: iso() });
     return id;
   }
 
@@ -500,6 +503,10 @@
           people_changed_at: c.people_changed_at || c.created_at,
           pending_requests: ['owner', 'leader'].includes(mine.role) ? db.joinRequests.filter((r) => r.conversation_id === c.id && r.status === 'pending').length : 0,
         };
+      }).map((row) => {
+        if (!seed.oldConvoShape) return row;
+        const { is_alliance, alliance_tag, alliance_state, people_changed_at, pending_requests, ...old } = row;   // eslint-disable-line no-unused-vars
+        return old;
       }).sort((a, b) => (b.last_message_at || b.created_at).localeCompare(a.last_message_at || a.created_at));
     },
     send_message(me, { p_conversation, p_body, p_art_id = null, p_art_title = null, p_art_text = null, p_reply_to = null, p_client_id = null }) {

@@ -123,3 +123,5 @@ migration. Deploy order: database → Edge Function → browser code.
 Notifications (Wave 3), events/RSVP/polls (Wave 4), name maker/translate/recovery code
 (Wave 5), one Frostline sign-in for everything (later), R4 titles, player IDs, leaders
 adding non-friends to other groups.
+The staged path to one Frostline sign-in (account optional, never forced) is in the README,
+Chat → "One Frostline account, step by step"; its first step, the menu hub, shipped in wos127.

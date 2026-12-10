@@ -98,7 +98,8 @@ export function conversationInfoScreen(app, { id }) {
   function draw() {
     const c = convo();
     clear(wrap);
-    if (!c) { wrap.append(h('p', { class: 'chat-dim', text: 'This chat is no longer available.' })); return; }
+    // (opened from the menu right after signing in, the chats list may still be on its way)
+    if (!c) { wrap.append(h('p', { class: 'chat-dim', text: app.loaded.convos ? 'This chat is no longer available.' : 'Loading…' })); return; }
     const name = app.convoName(c);
     app.setTitle(s, c.is_group ? 'Group info' : 'Chat info');
     wrap.append(h('div', { class: 'chat-info-head' },

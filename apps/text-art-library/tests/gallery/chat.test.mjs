@@ -95,10 +95,11 @@ siteSuite('chat', (env) => {
       label: b.getAttribute('aria-label'),
       badgeHidden: b.querySelector('.chat-badge').hidden,
     }));
-    assert.deepEqual(where, { inMenu: true, first: true, text: 'Chat 0', label: 'Open chat', badgeHidden: true });
+    assert.deepEqual(where, { inMenu: true, first: true, text: 'Chat Invite-only · for alliances and friends 0', label: 'Open chat', badgeHidden: true });
     assert.equal(await page.isVisible('#btn-chat'), true);
-    const menuItems = await page.$$eval('#drawer-sections > button:not([hidden]), #drawer-sections > section', (els) => els.filter((e) => getComputedStyle(e).display !== 'none').map((e) => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 14).trim()));
-    assert.deepEqual(menuItems, ['Chat 0', 'Send Feedback'], 'a visitor\'s menu: Chat, then Send Feedback');
+    // (the whole menu, row by row, is covered in menu.test.mjs)
+    const menuItems = await page.$$eval('#btn-chat, #drawer-sections .drawer-row, #drawer-sections .drawer-section-head', (els) => els.filter((e) => e.offsetParent !== null).map((e) => (e.querySelector('.drawer-row-label, .drawer-chat-title') || e).textContent.replace(/\s+/g, ' ').trim()));
+    assert.deepEqual(menuItems, ['Chat', 'I have a code', 'Favorites', 'Submit art', 'Share Frostline', 'Send Feedback'], 'a visitor\'s menu: Chat first, then the Art rows and Send Feedback');
     await page.click('#drawer-close');
     const loaded = () => env.server.hits.filter((h) => /chat-ui|chat-convo|chat-people|vendor\/supabase/.test(h));
     assert.deepEqual(loaded(), [], 'the chat screens and the Supabase library are not downloaded with the gallery');

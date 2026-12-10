@@ -2,14 +2,16 @@
 // list, live updates + a polling fallback, and the unread badge on the header button.
 // Conversation screens live in chat-convo.js; friends, settings, admin and sharing art
 // live in chat-people.js.
-import { ChatApi, loadLibrary, friendlyError, isAuthError, normInvite, USERNAME_RE } from './chat-api.js';
-import { h, clear, add, avatar, nameOf, shortTime, field, busy } from './chat-dom.js';
-import { conversationScreen } from './chat-convo.js';
-import { friendsScreen, newChatScreen, settingsScreen, shareScreen } from './chat-people.js';
+import { ChatApi, loadLibrary, friendlyError, isAuthError, normInvite, USERNAME_RE, hasSavedSession } from './chat-api.js';
+import { h, clear, add, avatar, nameOf, shortTime, field, busy, rankOf } from './chat-dom.js';
+import { conversationScreen, conversationInfoScreen } from './chat-convo.js';
+import { friendsScreen, newChatScreen, settingsScreen, shareScreen, adminScreen } from './chat-people.js';
 import { Outbox, drafts, recentArt } from './chat-store.js';
 import { joinScreen, joinConfirmScreen, waitingScreen, extractCode, allianceTitle } from './chat-alliance.js';
 
 let instance = null;
+/** Chat screens the menu (☰) can open directly (chat/boot.js data-chat-go). */
+const MENU_SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info']);
 /** The one chat controller for this page. */
 export function ensureChat() {
   if (!instance) instance = new ChatApp();
@@ -45,6 +47,8 @@ export class ChatApp {
     this.host = window.FrostlineHost || {};
     this.outbox = new Outbox(this);
     this.pendingJoin = null;      // a join link waiting for sign-in
+    this.pendingScreen = null;    // a chat screen picked in the menu (☰), shown once signed in
+    this.stateSig = '';           // what the menu was last told (see publishState)
     this.msgSeq = {};             // per chat: the last "list can have changed" number seen
     // screens other modules open (no import cycles)
     this.authScreen = authScreen;
@@ -73,6 +77,7 @@ export class ChatApp {
         api.addEventListener('signed-out', () => this.onSignedOut({ note: 'You were signed out. Sign in again to keep chatting.' }));
         api.addEventListener('auth-problem', () => this.onAuthProblem());
         api.addEventListener('waiting', () => { if (this.isOpen() && this.top()?.kind !== 'waiting') this.reset(waitingScreen); });
+        api.addEventListener('profile', () => this.publishState());   // a new name, admin flag, waiting
         this.api = api;
         return api;
       }).catch((e) => { this.apiPromise = null; throw e; });
@@ -86,12 +91,14 @@ export class ChatApp {
   async open(opts = {}) {
     this.buildShell();
     if (opts.share) this.pendingShare = opts.share;
+    this.pendingScreen = MENU_SCREENS.has(opts.screen) ? { screen: opts.screen, id: opts.id || null } : null;
     this.show();
-    if (opts.join) { await this.openJoin(opts.join); return; }
+    if (opts.join) { this.pendingScreen = null; await this.openJoin(opts.join); return; }
     if (this.me && this.ready) {
-      if (this.me.pending) { this.reset(waitingScreen); return; }
+      if (this.me.pending) { this.pendingScreen = null; this.reset(waitingScreen); return; }
       this.outbox.load(this.me.id);
       if (this.pendingShare) this.startShare();
+      else if (this.pendingScreen) this.runPendingScreen();
       else if (!this.stack.length || this.top().kind === 'auth') this.reset(homeScreen);
       else this.top().onShow?.();          // the screen you left catches up (new messages, read)
       this.refreshAll();
@@ -106,8 +113,43 @@ export class ChatApp {
       this.reset(problemScreen, { message: friendlyError(e), retry: () => this.open() });
       return;
     }
-    if (!this.me) { this.reset(authScreen, { mode: 'signin' }); return; }
+    if (!this.me) {
+      this.publishState();
+      // "I have a code" from the menu: straight to the code tab. Anything else: sign in
+      // first, then the screen picked in the menu.
+      if (this.pendingScreen?.screen === 'code') { this.pendingScreen = null; this.reset(authScreen, { mode: 'join' }); return; }
+      this.reset(authScreen, { mode: 'signin' });
+      return;
+    }
     this.afterSignIn();
+  }
+
+  /** The chat screen picked in the menu (☰). Chats is always underneath, so Back goes to
+   *  Chats (not out of chat). */
+  runPendingScreen() {
+    const p = this.pendingScreen;
+    this.pendingScreen = null;
+    if (!p || !this.me) return;
+    if (this.top()?.kind !== 'home' || this.stack.length !== 1) this.reset(homeScreen);
+    switch (p.screen) {
+      case 'new': this.go(newChatScreen); break;
+      case 'friends': this.go(friendsScreen); break;
+      case 'settings': this.go(settingsScreen); break;
+      case 'admin': if (this.me.is_admin) this.go(adminScreen); break;
+      case 'alliance': if (p.id) this.go(conversationScreen, { id: p.id }); break;
+      case 'alliance-info': if (p.id) this.go(conversationInfoScreen, { id: p.id }); break;
+      case 'code': this.askJoinCode(); break;
+      default: break;
+    }
+  }
+
+  /** A signed-in member pastes an alliance's join link (or "New alliance" code). */
+  async askJoinCode() {
+    const v = await this.prompt('Paste your alliance’s join link or code', {
+      label: 'Join link or code', ok: 'Next', placeholder: 'ABCD-2345 or a join link', maxlength: 400,
+      validate: (x) => (extractCode(x) ? null : 'That doesn’t look like a join link or code'),
+    });
+    if (v !== null && v !== undefined && extractCode(v)) this.openJoin(extractCode(v));
   }
 
 
@@ -147,16 +189,23 @@ export class ChatApp {
     try {
       const api = await this.getApi();
       if (!this.ready) { await api.init(); this.ready = true; }
+      this.publishState();                         // the menu: signed in as …, waiting, or signed out
       if (!this.me || this.me.pending) return;     // a waiting account holds no live connection
       this.outbox.load(this.me.id);
       api.startLive();
       await this.refreshAll();
       this.schedulePolls();
-    } catch { /* the badge is a nicety: stay quiet */ }
+    } catch {
+      // the badge is a nicety: stay quiet. (A login that turned out to be gone: the menu
+      // goes back to what a visitor sees; offline: it keeps "signed in on this device".)
+      if (!hasSavedSession()) this.publishState({ force: true });
+    }
   }
 
   afterSignIn({ joinedCode = null } = {}) {
+    this.publishState();
     if (this.me?.pending) {                 // waiting to be let into an alliance
+      this.pendingScreen = null;
       this.api.stopLive();
       this.reset(waitingScreen);
       return;
@@ -164,6 +213,7 @@ export class ChatApp {
     if (this.pendingJoin && !joinedCode) {  // signed in from a join link's screen: finish joining
       const code = this.pendingJoin;
       this.pendingJoin = null;
+      this.pendingScreen = null;
       this.outbox.load(this.me.id);
       this.api.startLive();
       this.refreshAll();
@@ -177,6 +227,7 @@ export class ChatApp {
     this.reset(homeScreen);
     this.refreshAll();
     if (this.pendingShare) this.startShare();
+    else if (this.pendingScreen) this.runPendingScreen();
     this.schedulePolls();
   }
 
@@ -239,6 +290,7 @@ export class ChatApp {
     if (!this.isOpen()) return;
     if (this.dialog) this.dialog.cancel();
     this.pendingShare = null;
+    this.pendingScreen = null;
     this.top()?.onHide?.();
     this.el.classList.remove('open');
     this.el.hidden = true;
@@ -429,6 +481,40 @@ export class ChatApp {
     if (burger) burger.setAttribute('aria-label', total ? `Open menu — ${total} new for you in chat` : 'Open menu');
     const friendsDot = this.actionsEl?.querySelector('.chat-friends-btn .chat-dot');
     if (friendsDot) friendsDot.hidden = this.incomingCount() === 0;
+    this.publishState();
+  }
+
+  /** Tell the menu (☰, chat/boot.js) who is signed in and what is waiting for them:
+   *  name, admin, friend requests, alliances (R5/R4: requests waiting). Sent only when
+   *  something changed. Alliance rows only when the chats list really has alliance
+   *  details (an older database doesn't). */
+  publishState({ force = false } = {}) {
+    if (!this.ready && !force) return;
+    const me = this.me;
+    const state = !me ? 'visitor' : me.pending ? 'waiting' : 'member';
+    const member = state === 'member';
+    const alliances = member && this.loaded.convos
+      ? this.convos.filter((c) => c.is_group && c.is_alliance === true).map((c) => ({
+        id: c.id,
+        title: this.convoName(c),
+        tag: typeof c.alliance_tag === 'string' ? c.alliance_tag : '',
+        forMe: Number(c.for_me ?? c.unread ?? 0) || 0,
+        pending: Number.isFinite(Number(c.pending_requests)) ? Number(c.pending_requests) : 0,
+        leader: rankOf(c.my_role) >= 4,
+      })).slice(0, 2)
+      : [];
+    const detail = {
+      state,
+      name: me ? nameOf(me) : '',
+      isAdmin: member && !!me.is_admin,
+      friendRequests: member ? this.incomingCount() : 0,
+      allianceReady: member && this.loaded.convos && this.convos.some((c) => 'is_alliance' in c),
+      alliances,
+    };
+    const sig = JSON.stringify(detail);
+    if (sig === this.stateSig) return;
+    this.stateSig = sig;
+    window.dispatchEvent(new CustomEvent('frostline:chat-state', { detail }));
   }
 
   debounce(key, fn, ms) {
@@ -524,6 +610,7 @@ export class ChatApp {
   /** note: shown on the sign-in screen when the login was ended for us (not a deliberate sign-out). */
   onSignedOut({ note = '', deliberate = false, uid = null } = {}) {
     if (deliberate && uid) { this.outbox.clear(uid); drafts.clear(uid); recentArt.clear(uid); }
+    this.pendingScreen = null;
     this.convos = [];
     this.friends = [];
     this.blocked = [];

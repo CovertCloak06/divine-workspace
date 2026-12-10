@@ -154,12 +154,33 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123 → wos124)
+## Chat (wos123 → wos127)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
 the menu (☰), for everyone; the ☰ button shows a red count for unread messages and friend requests
 (and so does Chat inside the menu).
+
+**The menu (☰) is a hub (wos127).** From the top:
+- **Chat card** — says who you are: *Invite-only · for alliances and friends* (visitor), *Signed in on
+  this device* (while chat is still loading), *Signed in as NAME*, or *Waiting for your R5/R4 to let
+  you in*. Tapping it opens chat as before.
+- **Chat rows** under it, each opening its chat screen directly (Back goes to Chats): your alliance
+  (up to 2; tag chip + red count for you), **Requests & join link** for its R5/R4 (red count of people
+  waiting), **New chat**, **Friends** (red count of friend requests), **I have a code** (visitors; and
+  members not yet in an alliance — paste an alliance join link), **Chat account** (name, password,
+  sign out) and **Chat admin** (chat admins only).
+- **Art** — Favorites (grey count), Submit art, My art, Drafts (gallery editor), Share Frostline
+  (copies the site link). None of these ever needs a sign-in.
+- **Send Feedback**, then **Editor tools** (gallery editor only): Bug Inbox, Analytics, Character
+  Palette, Site Text, Change Password.
+
+How it works: `chat/boot.js` (the only chat file visitors download) is the single writer of
+`<html data-chat="visitor|saved|waiting|member">` and of the chat rows. At page load it only knows
+whether this device has a saved chat login; after that it follows the `frostline:chat-state` event
+that `chat-ui.js` sends (only when something changed) once it has loaded. Rows call
+`FrostlineChat.openTo(screen, id)`. Alliance rows appear only when the chats list really carries the
+alliance fields. Red counts always mean "new for you" in chat; gallery counts are grey.
 
 - **Backend:** a free Supabase project, `frostline-chat` (ref `rqfmlniwobkvlenrqfjr`). Postgres holds
   the data, Supabase Auth the logins, Realtime pushes new messages live.
@@ -233,8 +254,20 @@ the menu (☰), for everyone; the ☰ button shows a red count for unread messag
     stop working when their maker no longer leads the group or is no longer an admin; deleting a group
     cancels its codes; demoting an admin cancels their unused codes; the live connection is let go
     after 2 minutes in the background (the free plan allows 200 at once).
-- **Accounts later:** chat keeps its own sign-in for now so nobody needs an account for the art. The
-  plan is one Frostline sign-in for every feature later, with the art staying open without one.
+- **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
+  things; nothing that works today without it will ever need it.
+  1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".
+  2. *Call it one thing:* rename "chat sign-in" to "Frostline account" everywhere, and add a
+     no-email recovery code first (today a forgotten password needs an admin reset).
+  3. *Opt-in perks, copied never moved:* "Keep my favorites on all my phones" (saved to the account
+     as well, merged; the gallery still reads this phone's list first) and "Link my art to my
+     account" (the phone's My art owner token is registered to the account, so pieces can be edited
+     from another phone; the device token keeps working for everyone else).
+  4. *New identity features ask for it, old ones never do:* reminders, event polls / time votes, the
+     "when is the alliance online" chart, contributor badges. Browsing, search, copy, favorites and
+     submitting stay open.
+  5. *Only when most active visitors are signed in:* the Chat card becomes the single "Sign in" door,
+     and the gallery editor password can become an admin setting on the owner's own account.
 - **Live updates:** messages arrive instantly over a WebSocket where the network allows it; if that
   can't connect, the chat checks every 4 seconds in an open conversation (every 12 s on the lists,
   every 60 s in the background) — still works, just a little slower.
