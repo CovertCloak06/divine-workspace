@@ -22,6 +22,8 @@ type FetchFn = typeof fetch;
 export const EMAIL_DOMAIN = 'frostline.invalid';
 const USERNAME = /^[a-z0-9_]{3,20}$/;
 const INVITE = /^[A-Z0-9]{8}$/;
+// the database refuses these in new sign-in names too (only Frostline's own staff look official)
+const RESERVED = /(admin|frostline|moderator|official|support)/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export const CORS: Record<string, string> = {
@@ -74,6 +76,19 @@ export function clientAddress(req: Request): string {
   return xff || 'unknown';
 }
 
+/** The part of an address that one household / phone line controls: the whole address for
+ *  IPv4, the first 64 bits for IPv6 (one home or phone gets a whole /64, so limiting each
+ *  full IPv6 address separately would let one person rotate through billions). */
+export function addressKey(ip: string): string {
+  const a = ip.trim().toLowerCase();
+  if (!a.includes(':')) return a;
+  const [head, tail = ''] = a.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const full = a.includes('::') ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h;
+  return full.slice(0, 4).map((x) => (x || '0').replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
+
 async function sha256(text: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -83,7 +98,7 @@ async function sha256(text: string): Promise<string> {
  *  ever stored). */
 async function addressBucket(prefix: string, req: Request, key: string): Promise<string> {
   const day = new Date().toISOString().slice(0, 10);
-  return `${prefix}:${(await sha256(`${key}|${day}|${clientAddress(req)}`)).slice(0, 32)}`;
+  return `${prefix}:${(await sha256(`${key}|${day}|${addressKey(clientAddress(req))}`)).slice(0, 32)}`;
 }
 
 /** One hit on a bucket (database function edge_hit, server key only). True = allowed.
@@ -143,6 +158,7 @@ async function signup(req: Request, body: any, base: string, key: string, fetchF
   if (!USERNAME.test(username)) {
     return fail(400, 'Usernames are 3–20 characters: lowercase letters, numbers or _', 'username');
   }
+  if (RESERVED.test(username)) return fail(400, 'That username isn’t allowed — pick another', 'username');
   const pw = passwordProblem(password);
   if (pw) return fail(400, pw, 'password');
 

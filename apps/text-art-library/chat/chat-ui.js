@@ -10,6 +10,11 @@ import { Outbox, drafts, recentArt } from './chat-store.js';
 import { joinScreen, joinConfirmScreen, waitingScreen, extractCode, allianceTitle } from './chat-alliance.js';
 
 let instance = null;
+/** A join link's code waits in this tab's sessionStorage (index.html / boot.js) while its
+ *  screens are up, so a reload in the middle keeps it; anything else lets it go. */
+const JOIN_KEY = 'frostline:join';
+const JOIN_SCREENS = new Set(['join', 'join-confirm', 'loading', 'auth', 'problem']);
+function forgetJoinCode() { try { sessionStorage.removeItem(JOIN_KEY); } catch { /* blocked */ } }
 /** Chat screens the menu (☰) can open directly (chat/boot.js data-chat-go). */
 const MENU_SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info']);
 /** The one chat controller for this page. */
@@ -92,7 +97,7 @@ export class ChatApp {
     this.buildShell();
     if (opts.share) this.pendingShare = opts.share;
     this.pendingScreen = MENU_SCREENS.has(opts.screen) ? { screen: opts.screen, id: opts.id || null } : null;
-    this.show();
+    this.show({ fromMenu: !!opts.fromMenu });
     if (opts.join) { this.pendingScreen = null; await this.openJoin(opts.join); return; }
     if (this.me && this.ready) {
       if (this.me.pending) { this.pendingScreen = null; this.reset(waitingScreen); return; }
@@ -167,6 +172,7 @@ export class ChatApp {
       return;
     }
     if (!info) {
+      forgetJoinCode();
       this.reset(problemScreen, {
         message: 'This link doesn’t work any more — ask your R5/R4 in the game for the new one.',
         retry: () => (this.me ? this.reset(this.me.pending ? waitingScreen : homeScreen) : this.reset(authScreen, { mode: 'signin' })),
@@ -174,7 +180,12 @@ export class ChatApp {
       });
       return;
     }
-    if (this.me) this.reset(joinConfirmScreen, { code, info });
+    if (this.me && !this.me.pending) {
+      // Chats underneath, so Back goes there (not out of chat)
+      this.reset(homeScreen);
+      this.go(joinConfirmScreen, { code, info });
+      if (!this.loaded.convos) this.refreshConvos();
+    } else if (this.me) this.reset(joinConfirmScreen, { code, info });
     else this.reset(joinScreen, { code, info });
   }
 
@@ -271,11 +282,12 @@ export class ChatApp {
     }, true);
   }
 
-  show() {
+  show({ fromMenu = false } = {}) {
     if (this.isOpen()) return;
     this.lastFocus = document.activeElement;
-    // opened from the menu, which closes: give focus back to the menu button afterwards
-    if (this.lastFocus?.closest?.('#themes-drawer')) this.lastFocus = document.getElementById('hamburger');
+    // opened from the menu, which closes (perhaps before chat finished loading): give
+    // focus back to the menu button afterwards
+    if (fromMenu || this.lastFocus?.closest?.('#themes-drawer')) this.lastFocus = document.getElementById('hamburger');
     this.el.hidden = false;
     document.documentElement.classList.add('chat-open');
     requestAnimationFrame(() => this.el.classList.add('open'));
@@ -291,6 +303,7 @@ export class ChatApp {
     if (this.dialog) this.dialog.cancel();
     this.pendingShare = null;
     this.pendingScreen = null;
+    forgetJoinCode();
     this.top()?.onHide?.();
     this.el.classList.remove('open');
     this.el.hidden = true;
@@ -364,6 +377,7 @@ export class ChatApp {
     clear(this.actionsEl).append(...(s.actions || []));
     clear(this.bodyEl).append(s.body);
     this.panel.dataset.screen = s.kind || '';
+    if (!JOIN_SCREENS.has(s.kind)) forgetJoinCode();     // joined, waiting, or went elsewhere
     this.bodyEl.scrollTop = 0;
     this.updateBadge();
     requestAnimationFrame(() => {
@@ -508,7 +522,8 @@ export class ChatApp {
       name: me ? nameOf(me) : '',
       isAdmin: member && !!me.is_admin,
       friendRequests: member ? this.incomingCount() : 0,
-      allianceReady: member && this.loaded.convos && this.convos.some((c) => 'is_alliance' in c),
+      // (no chats yet: nothing to tell from — the live database has alliances, so offer it)
+      allianceReady: member && this.loaded.convos && (!this.convos.length || this.convos.some((c) => 'is_alliance' in c)),
       alliances,
     };
     const sig = JSON.stringify(detail);

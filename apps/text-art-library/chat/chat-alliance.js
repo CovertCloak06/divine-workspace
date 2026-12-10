@@ -157,8 +157,16 @@ export function joinConfirmScreen(app, { code, info }) {
     err.textContent = '';
     try {
       const r = await app.api.requestJoin(code);
+      // a waiting account that just got in (or started an alliance) is waiting no more
+      if (app.me?.pending && r?.status !== 'waiting') {
+        await app.api.loadProfile();
+        app.outbox.load(app.me.id);
+        app.api.startLive();
+        app.schedulePolls();
+      }
       await app.refreshConvos();
       if (r?.status === 'waiting') {
+        if (app.me?.pending) { app.reset(waitingScreen); return; }
         app.reset(app.homeScreen);
         app.toast('Asked — an R5/R4 will let you in', 4000);
         return;
@@ -173,7 +181,7 @@ export function joinConfirmScreen(app, { code, info }) {
       h('div', { class: 'chat-join-title', text: allianceTitle(info) }),
       h('p', { class: 'chat-dim', text: start ? 'You’ll be its R5.' : info.approval ? 'An R5/R4 lets each person in.' : 'You’ll go straight in.' })),
     err, go,
-    h('button', { class: 'chat-btn wide', type: 'button', text: 'Not now', onclick: () => app.reset(app.homeScreen) }));
+    h('button', { class: 'chat-btn wide', type: 'button', text: 'Not now', onclick: () => app.reset(app.me?.pending ? waitingScreen : app.homeScreen) }));
   s.focus = go;
   return s;
 }
@@ -358,7 +366,8 @@ export function requestsSection(app, convo, { onChange }) {
   async function decide(users, accept, label) {
     try {
       const n = await api.decideJoin(convo.id, users, accept);
-      app.toast(accept ? (n === 1 ? 'Let in' : `Let ${n} people in`) : (n === 1 ? 'Declined' : `Declined ${n}`));
+      const full = accept && Array.isArray(users) && n < users.length;
+      app.toast(accept ? (full ? `Let ${n} in — the alliance is full now` : n === 1 ? 'Let in' : `Let ${n} people in`) : (n === 1 ? 'Declined' : `Declined ${n}`), full ? 5000 : 2600);
     } catch (e) { app.toast(friendlyError(e)); }
     await load();
     onChange?.();
@@ -376,7 +385,8 @@ export function requestsSection(app, convo, { onChange }) {
     if (waiting.length > 1) {
       box.append(h('button', {
         class: 'chat-btn primary', type: 'button', text: `Let all ${waiting.length} in`,
-        onclick: async () => { if (await app.confirm(`Let all ${waiting.length} people into ${convo.name}?`, { ok: 'Let them in' })) decide(null, true); },
+        // exactly the people shown here: nobody who asks a second later slips in
+        onclick: async () => { if (await app.confirm(`Let all ${waiting.length} people into ${convo.name}?`, { ok: 'Let them in' })) decide(waiting.map((r) => r.user_id), true); },
       }));
     }
     for (const r of waiting) {

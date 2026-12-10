@@ -141,7 +141,8 @@ siteSuite('menu', (env) => {
     await waitState(page, 'member');
     await openMenu(page);
     assert.equal(await page.textContent('#drawer-chat-sub'), 'Signed in as Bob W');
-    assert.deepEqual(await menuLabels(page), ['Chat', 'New chat', 'Friends', 'Chat account', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Send Feedback']);
+    assert.deepEqual(await menuLabels(page), ['Chat', 'New chat', 'Friends', 'I have a code', 'Chat account', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Send Feedback'],
+      'no alliance yet: "I have a code" is offered to paste an alliance join link');
     await page.click('#drawer-close');
     await backend(page, () => window.__fakeChat.as('dave').rpc('send_friend_request', { p_username: 'bob' }));
     await page.waitForFunction(() => document.querySelector('#drawer-sections [data-chat-go="friends"] .drawer-row-badge')?.textContent === '1'
@@ -239,6 +240,18 @@ siteSuite('menu', (env) => {
     });
     await page.waitForFunction(() => document.querySelectorAll('#drawer-chat-alliances .drawer-row').length === 1, null, { timeout: 15000 });
     assert.equal(await page.getAttribute('#drawer-chat-alliances .drawer-row', 'data-chat-go'), 'alliance');
+    assert.deepEqual(errors, []);
+  });
+
+  test('a wide alliance tag ("WWW") is never cut off in its chip', async () => {
+    const { page, errors } = await chatApp(env, { signedInAs: 'alice' });
+    await waitState(page, 'member');
+    await backend(page, () => window.__fakeChat.makeAlliance('alice', { name: 'Wide', tag: 'WWW' }));
+    await page.waitForFunction(() => document.querySelectorAll('#drawer-chat-alliances .drawer-row').length >= 1, null, { timeout: 15000 });
+    await openMenu(page);
+    const fit = await page.$eval('#drawer-chat-alliances .drawer-row-ico.is-tag', (e) => ({ text: e.textContent, sw: e.scrollWidth, cw: e.clientWidth }));
+    assert.equal(fit.text, 'WWW');
+    assert.ok(fit.sw <= fit.cw, `the tag fits its chip (${fit.sw} <= ${fit.cw})`);
     assert.deepEqual(errors, []);
   });
 

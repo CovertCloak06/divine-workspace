@@ -986,7 +986,7 @@ select t.ok(exists (select 1 from pg_indexes where indexname = 'messages_convers
 \set kv '00000000-0000-4000-8000-0000000000a8'
 insert into public.invites (code) values ('ALLY00A1'), ('ALLY00B1'), ('ALLY00C1'), ('ALLY00D1'), ('ALLY00Z9');
 set role supabase_auth_admin;
-select t.signup(:'ka', 'k_admin', 'ALLY00A1', 'Kay Admin');
+select t.signup(:'ka', 'k_boss', 'ALLY00A1', 'Kay Boss');
 select t.signup(:'k4', 'k_four', 'ALLY00B1', 'Four');
 select t.signup(:'km', 'k_member', 'ALLY00C1', 'Mem');
 select t.signup(:'kx', 'k_other', 'ALLY00D1', 'Other');
@@ -1212,9 +1212,12 @@ select set_config('request.jwt.claim.sub', :'k4', false);
 set role authenticated;
 select public.decide_join_requests(:'ag', array[:'kz'::uuid], false);
 reset role;
-update public.profiles set created_at = now() - interval '9 days' where id in (:'kz', :'kw');
+update public.profiles set created_at = now() - interval '20 days' where id in (:'kz', :'kw');
 update public.join_requests set decided_at = now() - interval '8 days' where user_id = :'kz';
-select t.ok(public.chat_sweep() >= 1, 'the clean-up removes declined waiting accounts after 7 days');
+select public.chat_sweep();
+select t.ok((select count(*) = 1 from auth.users where id = :'kz'), 'a declined waiting account is kept while the decline can still be undone (14 days)');
+update public.join_requests set decided_at = now() - interval '15 days' where user_id = :'kz';
+select t.ok(public.chat_sweep() >= 1, 'the clean-up removes declined waiting accounts after 14 days');
 select t.ok((select count(*) = 0 from auth.users where id = :'kz'), 'the login is gone too');
 select t.ok((select count(*) = 1 from public.profiles where id = :'kw'), 'normal members are never touched');
 
@@ -1275,6 +1278,161 @@ reset role;
 select t.ok((select not is_alliance from public.conversations where id = :'ag'), 'an admin can stop an alliance (the group stays)');
 select t.ok((select count(*) = 0 from public.invites where group_id = :'ag' and kind = 'join' and revoked_at is null), 'its links stop');
 select t.ok((select count(*) = 0 from public.join_requests where conversation_id = :'ag' and status = 'pending'), 'and nobody is left waiting');
+
+\echo '# wave 2, step 2: review fixes'
+\set o5 '00000000-0000-4000-8000-0000000001a1'
+\set o4 '00000000-0000-4000-8000-0000000001a2'
+\set p1 '00000000-0000-4000-8000-0000000001a3'
+\set p2 '00000000-0000-4000-8000-0000000001a4'
+\set p3 '00000000-0000-4000-8000-0000000001a5'
+\set p4 '00000000-0000-4000-8000-0000000001a6'
+\set p5 '00000000-0000-4000-8000-0000000001a7'
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select public.admin_create_alliance('Owls', 'OWL', 77) as ocode \gset
+select public.admin_create_alliance('Late Owls', 'LTO', 78) as ocode2 \gset
+reset role;
+insert into public.invites (code) values ('OWLS00A1');
+set role supabase_auth_admin;
+select t.signup(:'o5', 'o_five', :'ocode', 'Owl Five');
+select t.signup(:'o4', 'o_four', 'OWLS00A1', 'Owl Four');
+select t.raises($$select t.signup(gen_random_uuid(), 'frostline_boss', 'OWLS00A1')$$, 'isn''t allowed', 'new sign-in names can''t use the reserved words either');
+reset role;
+select c.id as og from public.conversations c join public.conversation_members m on m.conversation_id = c.id
+ where m.user_id = :'o5' and c.is_alliance \gset
+insert into public.friendships (user_a, user_b, requested_by, status)
+values (least(:'o5'::uuid, :'o4'::uuid), greatest(:'o5'::uuid, :'o4'::uuid), :'o5', 'accepted');
+select set_config('request.jwt.claim.sub', :'o5', false);
+set role authenticated;
+select public.add_group_members(:'og', array[:'o4'::uuid]);
+select public.set_group_role(:'og', :'o4', 'leader');
+select public.make_join_link(:'og', 100, 0, true) as ol \gset
+reset role;
+set role supabase_auth_admin;
+select t.signup(:'p1', 'o_p1', :'ol', 'P One');
+select t.signup(:'p2', 'o_p2', :'ol', 'P Two');
+reset role;
+
+-- "Let all in" never lets in the declined
+select set_config('request.jwt.claim.sub', :'o4', false);
+set role authenticated;
+select public.decide_join_requests(:'og', array[:'p1'::uuid], false);
+select t.ok(public.decide_join_requests(:'og', null, true) = 1, '"let all in" lets in only the people waiting');
+reset role;
+select t.ok((select count(*) = 0 from public.conversation_members where conversation_id = :'og' and user_id = :'p1'), 'not the one declined');
+select t.ok((select status = 'declined' from public.join_requests where conversation_id = :'og' and user_id = :'p1'), 'who stays declined');
+select set_config('request.jwt.claim.sub', :'o4', false);
+set role authenticated;
+select t.ok(public.decide_join_requests(:'og', array[:'p1'::uuid], true) = 1, 'a declined person is let in when picked by name');
+reset role;
+select t.ok((select count(*) = 1 from public.conversation_members where conversation_id = :'og' and user_id = :'p1'), 'and is in');
+
+-- letting in someone already in marks their request done; approval clears "removed"
+insert into public.join_requests (conversation_id, user_id, status) values (:'og', :'o4', 'pending');
+select set_config('request.jwt.claim.sub', :'o5', false);
+set role authenticated;
+select t.ok(public.decide_join_requests(:'og', array[:'o4'::uuid], true) = 1, 'approving someone already in works');
+reset role;
+select t.ok((select status = 'approved' from public.join_requests where conversation_id = :'og' and user_id = :'o4'), 'and their request is done (not left waiting)');
+select set_config('request.jwt.claim.sub', :'o4', false);
+set role authenticated;
+select public.remove_group_member(:'og', :'p2');
+reset role;
+select t.ok((select removed_at is not null from public.join_requests where conversation_id = :'og' and user_id = :'p2'), 'a removed person is marked');
+select set_config('request.jwt.claim.sub', :'p2', false);
+set role authenticated;
+select t.ok((select status = 'waiting' from public.request_join(:'ol')), 'asks again with the approval link');
+reset role;
+select set_config('request.jwt.claim.sub', :'o4', false);
+set role authenticated;
+select public.decide_join_requests(:'og', array[:'p2'::uuid], true);
+reset role;
+select t.ok((select removed_at is null and removed_by is null from public.join_requests where conversation_id = :'og' and user_id = :'p2'),
+            'being let in again clears the "removed" mark');
+
+-- a nearly full alliance: as many as fit are let in, the rest keep waiting
+set role supabase_auth_admin;
+select t.signup(:'p3', 'o_p3', :'ol', 'P Three');
+select t.signup(:'p4', 'o_p4', :'ol', 'P Four');
+reset role;
+select count(*) + 1 as cap_now from public.conversation_members where conversation_id = :'og' \gset
+select set_config('t.cap', :'cap_now', false);
+do $$ begin execute format('create or replace function public.chat_group_cap() returns int language sql immutable set search_path = %L as %L', '', 'select ' || current_setting('t.cap')); end $$;
+select set_config('request.jwt.claim.sub', :'o5', false);
+set role authenticated;
+select t.ok(public.decide_join_requests(:'og', null, true) = 1, 'a nearly full alliance lets in the ones who fit');
+select t.raises(format('select public.decide_join_requests(%L, null, true)', :'og'), 'full', 'and says so when nobody fits');
+reset role;
+select t.ok((select count(*) = 1 from public.join_requests where conversation_id = :'og' and status = 'pending'), 'the rest keep waiting');
+create or replace function public.chat_group_cap() returns int language sql immutable set search_path = '' as $$ select 200 $$;
+
+-- a link without approval stops looking live when its maker is no longer the R5
+select set_config('request.jwt.claim.sub', :'o5', false);
+set role authenticated;
+select public.make_join_link(:'og', 5, 1, false) as oopen \gset
+select t.ok((select count(*) = 1 from public.get_join_link(:'og')), 'the R5''s link without approval is shown');
+select public.set_group_role(:'og', :'o4', 'owner');
+reset role;
+select set_config('request.jwt.claim.sub', :'o4', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.get_join_link(:'og')), 'after a hand-over the old R5''s link without approval is no longer shown');
+reset role;
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select t.ok((select not link_live from public.admin_list_alliances() where id = :'og'::uuid), 'nor counted live for the admins');
+-- admin tools: groups only
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+values (least(:'ka'::uuid, :'o5'::uuid), greatest(:'ka'::uuid, :'o5'::uuid), :'ka', 'accepted') on conflict do nothing;
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select public.start_dm(:'o5') as admdm \gset
+select t.raises(format('select public.admin_set_owner(%L, %L)', :'admdm', :'o5'), 'not a group', 'admins can''t set an owner on a one-to-one chat');
+select t.raises(format('select public.admin_remove_from_group(%L, %L)', :'admdm', :'o5'), 'not a group', 'or remove people from one');
+select public.create_group('Plain', array[:'o5'::uuid]) as plaing \gset
+select t.raises(format('select public.admin_stop_alliance(%L)', :'plaing'), 'not an alliance', '"stop alliance" needs an alliance');
+reset role;
+
+-- a "New alliance" code still works when its tag was taken meanwhile
+select set_config('request.jwt.claim.sub', :'o4', false);
+set role authenticated;
+select public.set_alliance_tag(:'og', 'LTO', 78);
+reset role;
+set role supabase_auth_admin;
+select t.signup(:'p5', 'o_p5', :'ocode2', 'Late');
+reset role;
+select t.ok((select alliance_tag is null and name = 'Late Owls' from public.conversations c join public.conversation_members m on m.conversation_id = c.id
+             where m.user_id = :'p5' and c.is_alliance), 'a start code whose tag was taken meanwhile starts the alliance without a tag');
+
+-- a waiting account that starts an alliance stops waiting for any other
+\set pw '00000000-0000-4000-8000-0000000001a8'
+select set_config('request.jwt.claim.sub', :'o4', false);
+set role authenticated;
+select public.make_join_link(:'og', 100, 0, true) as ol2 \gset
+reset role;
+set role supabase_auth_admin;
+select t.signup(:'pw', 'o_pw', :'ol2', 'Waits');
+reset role;
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select public.admin_create_alliance('Third Owls') as ocode3 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'pw', false);
+set role authenticated;
+select t.ok((select status = 'owner' from public.request_join(:'ocode3')), 'a waiting account can start an alliance');
+reset role;
+select t.ok((select not pending from public.profiles where id = :'pw'), 'it is no longer waiting');
+select t.ok((select count(*) = 0 from public.join_requests where user_id = :'pw' and status = 'pending'), 'and its old request is gone');
+
+-- names: look-alike ticks, check boxes, fillers, nested tags
+select set_config('request.jwt.claim.sub', :'p1', false);
+set role authenticated;
+select t.raises(format('select public.set_display_name(%L)', 'ad' || chr(12644) || 'min'), 'isn''t allowed', 'a blank filler can''t hide a reserved word');
+select public.set_display_name('[A] [B] ' || chr(12304) || 'ICE' || chr(12305) || 'Wolf ' || chr(128504) || chr(10004) || chr(65039));
+select t.ok((select display_name = 'Wolf' from public.my_profile()), 'nested tags, other ticks and emoji variation marks come out');
+select public.set_display_name('김철수 ' || chr(10240) || chr(12644));
+select t.ok((select display_name = '김철수' from public.my_profile()), 'braille blanks and Hangul fillers come out; real names stay');
+reset role;
 
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');
