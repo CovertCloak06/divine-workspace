@@ -109,13 +109,13 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
 }
 
 /**
- * The chat's 📣 announcements and 📌 pins in one sheet (a one-to-one chat: its pins only).
- * Pinned art is the group's "art kit": copy it for WoS right here. Resolves
- * { action: 'goto'|'unpin'|'unannounce'|'seen', id, m? } or null.
- * opts: { convoId, tab: 'announce'|'pins', isGroup, isAlliance, canPin, canUndo(m),
- *   canSeeSeen(m), senderName(m), nameOfId(uid) → name|null }
+ * The chat's 📣 announcements and 📌 pins in one sheet (a one-to-one chat — or a database
+ * without announcements yet — its pins only, as before). Pinned art is the group's "art
+ * kit": copy it for WoS right here. Resolves { action: 'goto'|'unpin'|'unannounce'|'seen', id, m? } or null.
+ * opts: { convoId, tab: 'announce'|'pins', isGroup, isAlliance, announcements (false: an
+ *   older database), canPin, canUndo(m), canSeeSeen(m), senderName(m), nameOfId(uid) → name|null }
  */
-export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance, canPin, canUndo, canSeeSeen, senderName, nameOfId }) {
+export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance, announcements = true, canPin, canUndo, canSeeSeen, senderName, nameOfId }) {
   const blockedSender = (m) => m.sender_id && m.sender_id !== app.me.id && app.blockedIds.has(m.sender_id);
   return app.openSheet((done) => {
     const go = (action, m) => done({ action, id: Number(m.id), ...(action === 'seen' ? { m } : {}) });
@@ -173,8 +173,9 @@ export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance
       return el;
     }
     const pinsList = () => list(() => app.api.pins(convoId), pinItem, 'Nothing is pinned any more.');
+    const kitHint = () => h('p', { class: 'chat-dim chat-pins-hint', text: 'Pinned art is your group’s art kit — copy it for WoS any time.' });
 
-    if (!isGroup) return { body: [sheetHead('📌 Pinned', done), pinsList()] };
+    if (!isGroup || !announcements) return { body: [sheetHead('📌 Pinned', done), isGroup ? kitHint() : null, pinsList()] };
 
     const titles = { announce: '📣 Announcements', pins: '📌 Pinned' };
     const empty = isAlliance ? 'No announcements yet. R5/R4 can announce a message from its menu.'
@@ -187,7 +188,7 @@ export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance
     const pane = (t) => {
       if (!panes[t]) {
         panes[t] = t === 'pins'
-          ? h('div', { class: 'chat-board-pane' }, h('p', { class: 'chat-dim chat-pins-hint', text: 'Pinned art is your group’s art kit — copy it for WoS any time.' }), pinsList())
+          ? h('div', { class: 'chat-board-pane' }, kitHint(), pinsList())
           : h('div', { class: 'chat-board-pane' }, list(() => app.api.announcements(convoId), announceItem, empty));
       }
       return panes[t];
@@ -203,7 +204,7 @@ export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance
     }
     show(cur);
     return { body: [head, tabs, holder] };
-  }, { label: isGroup ? 'Announcements and pins' : 'Pinned messages', cls: 'is-tall' });
+  }, { label: isGroup && announcements ? 'Announcements and pins' : 'Pinned messages', cls: 'is-tall' });
 }
 
 /** R5/R4: who has opened the chat since a message was announced — names only, never

@@ -496,7 +496,7 @@ export function conversationScreen(app, { id }) {
   /** The 📣 / 📌 sheet (one-to-one chats: pins only). */
   async function openBoard(tab) {
     const res = await boardSheet(app, {
-      convoId: id, tab, isGroup: isGroup(), isAlliance: !!convo()?.is_alliance, canPin: canPin(),
+      convoId: id, tab, isGroup: isGroup(), isAlliance: !!convo()?.is_alliance, announcements: hasAnnounceDb(), canPin: canPin(),
       canUndo, canSeeSeen, senderName: nameFor, nameOfId,
     });
     if (!res) return;
