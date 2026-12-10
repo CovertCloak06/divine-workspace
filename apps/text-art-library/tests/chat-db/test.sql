@@ -976,6 +976,301 @@ reset role;
 -- the unread count uses an index on (chat, time)
 select t.ok(exists (select 1 from pg_indexes where indexname = 'messages_conversation_created_idx'), 'unread counting has its index');
 
+\echo '# wave 2, step 2: alliances, join links, waiting accounts, approvals'
+\set ka '00000000-0000-4000-8000-0000000000a9'
+\set k5 '00000000-0000-4000-8000-0000000000b9'
+\set k4 '00000000-0000-4000-8000-0000000000c9'
+\set km '00000000-0000-4000-8000-0000000000d9'
+\set kx '00000000-0000-4000-8000-0000000000e9'
+\set kw '00000000-0000-4000-8000-0000000000f9'
+\set kv '00000000-0000-4000-8000-0000000000a8'
+insert into public.invites (code) values ('ALLY00A1'), ('ALLY00B1'), ('ALLY00C1'), ('ALLY00D1'), ('ALLY00Z9');
+set role supabase_auth_admin;
+select t.signup(:'ka', 'k_admin', 'ALLY00A1', 'Kay Admin');
+select t.signup(:'k4', 'k_four', 'ALLY00B1', 'Four');
+select t.signup(:'km', 'k_member', 'ALLY00C1', 'Mem');
+select t.signup(:'kx', 'k_other', 'ALLY00D1', 'Other');
+reset role;
+update public.profiles set is_admin = true where id = :'ka';
+
+-- starting an alliance: one admin code, used by a new account
+select set_config('request.jwt.claim.sub', :'km', false);
+set role authenticated;
+select t.raises($$select public.admin_create_alliance('Wolves', 'ICE', 1234)$$, 'admins only', 'only admins start alliances');
+reset role;
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select public.admin_create_alliance('Wolves', 'iCe', 1234) as acode \gset
+select t.raises($$select public.admin_create_alliance('Bad tag', 'TOOLONG')$$, '3 letters', 'a tag is 3 letters or numbers');
+select t.ok((select count(*) = 1 from public.admin_list_alliances() where start_code = :'acode' and tag = 'iCe'),
+            'the unused "New alliance" code is listed for the admin (tag kept as typed)');
+select t.ok((select count(*) = 0 from public.admin_list_invites() where code = :'acode'), 'and is not mixed into the admin invite list');
+reset role;
+select * from public.chat_link_info(:'acode') \gset li_
+select t.ok(:'li_kind' = 'alliance' and :'li_name' = 'Wolves', 'link info names the alliance a start code is for');
+set role supabase_auth_admin;
+select t.signup(:'k5', 'k_five', :'acode', 'Fiver');
+reset role;
+select c.id as ag from public.conversations c join public.conversation_members m on m.conversation_id = c.id
+ where m.user_id = :'k5' and c.is_alliance \gset
+select t.ok((select is_alliance and alliance_tag = 'iCe' and alliance_state = 1234 and name = 'Wolves' from public.conversations where id = :'ag'),
+            'whoever uses the code gets a new alliance, with its name, tag and state');
+select t.ok((select role = 'owner' from public.conversation_members where conversation_id = :'ag' and user_id = :'k5'), 'and is its R5');
+select t.ok((select count(*) = 1 from public.conversation_members where conversation_id = :'ag'), 'the admin never joins it');
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select t.raises($$select public.admin_create_alliance('Wolves 2', 'ICE', 1234)$$, 'already uses that tag', 'two alliances in one state cannot share a tag');
+select public.admin_create_alliance('Bears', null, null) as acode2 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'kx', false);
+set role authenticated;
+select t.ok((select status = 'owner' from public.request_join(:'acode2')), 'a signed-in member can use a start code too');
+select t.raises(format('select * from public.request_join(%L)', :'acode2'), 'not valid', 'start codes work once');
+reset role;
+
+-- R5/R4 and the join link
+insert into public.friendships (user_a, user_b, requested_by, status)
+values (least(:'k5'::uuid, :'k4'::uuid), greatest(:'k5'::uuid, :'k4'::uuid), :'k5', 'accepted');
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select public.add_group_members(:'ag', array[:'k4'::uuid]);
+select public.set_group_role(:'ag', :'k4', 'leader');
+select public.make_join_link(:'ag', 100, 0, true) as jl1 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select t.raises(format('select public.make_join_link(%L, 10, 1, false)', :'ag'), 'only the r5', 'an R4 cannot make a link without approval');
+select public.make_join_link(:'ag', 100, 0, true) as jl \gset
+select t.ok((select code = :'jl' and approval and expires_at is null and people = 100 from public.get_join_link(:'ag')),
+            'an R4 makes the alliance''s link: approval on, until stopped');
+reset role;
+select t.ok((select revoked_at is not null from public.invites where code = :'jl1'), 'one live link per alliance: the old one stops');
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select t.raises(format('select public.make_join_link(%L, 21, 1, false)', :'ag'), 'at most 20 people', 'a link without approval: at most 20 people');
+select t.raises(format('select public.make_join_link(%L, 20, 3, false)', :'ag'), '2 days', 'and at most 2 days');
+select t.raises(format('select public.make_join_link(%L, 201, 7, true)', :'ag'), '1 to 200', 'any link is for 1 to 200 people');
+reset role;
+select set_config('request.jwt.claim.sub', :'km', false);
+set role authenticated;
+select t.raises(format('select * from public.get_join_link(%L)', :'ag'), 'owner or leaders', 'members don''t see the link controls');
+reset role;
+select t.ok((select approval and kind = 'join' and name = 'Wolves' and tag = 'iCe' from public.chat_link_info(:'jl')), 'link info for a live join link');
+select t.ok((select count(*) = 0 from public.chat_link_info(:'jl1')), 'nothing for a stopped link');
+select t.ok((select count(*) = 0 from public.chat_link_info('ALLY00Z9')), 'nothing for an unused admin invite (no group names leak)');
+select t.ok((select count(*) = 0 from public.chat_link_info('NOPE9999')), 'nothing for an unknown code');
+select t.ok(not has_function_privilege('anon', 'public.chat_link_info(text)', 'execute')
+            and not has_function_privilege('authenticated', 'public.chat_link_info(text)', 'execute'), 'link info is for the server key only');
+select t.ok(not has_function_privilege('authenticated', 'public.edge_hit(text,integer,interval)', 'execute')
+            and not has_function_privilege('authenticated', 'public.chat_sweep()', 'execute'), 'so are the rate limits and the clean-up');
+
+-- a new account from an approval link waits, with no rows anywhere
+set role supabase_auth_admin;
+select t.signup(:'kw', 'k_wait', :'jl', 'Waity');
+reset role;
+select t.ok((select pending from public.profiles where id = :'kw'), 'the new account is waiting');
+select t.ok((select count(*) = 0 from public.conversation_members where user_id = :'kw'), 'it is in no chat');
+select t.ok((select status = 'pending' from public.join_requests where user_id = :'kw' and conversation_id = :'ag'), 'its request waits');
+select set_config('request.jwt.claim.sub', :'kw', false);
+set role authenticated;
+select t.ok((select pending from public.my_profile()), 'it can read that it is waiting');
+select t.ok((select status = 'pending' and name = 'Wolves' from public.my_join_requests()), 'and for which alliance');
+select t.ok((select count(*) = 0 from public.my_conversations()), 'no chats');
+select t.ok((select count(*) = 0 from public.messages), 'no messages');
+select t.ok((select count(*) = 0 from public.chat_signals), 'no live signals');
+select t.ok((select count(*) = 1 from public.profiles), 'only its own profile');
+select t.raises(format('select * from public.get_messages(%L)', :'ag'), 'not in this chat', 'it cannot read the alliance''s messages');
+select t.raises($$select public.send_friend_request('k_five')$$, 'waiting for an r5/r4', 'it cannot add friends');
+select t.raises($$select public.create_group('x', array[]::uuid[])$$, 'waiting for an r5/r4', 'or make groups');
+select public.set_display_name('Waity Fixed');
+select t.ok((select display_name = 'Waity Fixed' from public.my_profile()), 'it can fix its in-game name');
+reset role;
+select t.raises(format('insert into public.friendships (user_a, user_b, requested_by, status) values (least(%L::uuid, %L::uuid), greatest(%L::uuid, %L::uuid), %L, %L)',
+                       :'kw', :'kx', :'kw', :'kx', :'kx', 'accepted'), 'waiting for an r5/r4', 'the database itself refuses friendships for waiting accounts');
+select set_config('request.jwt.claim.sub', :'kx', false);
+set role authenticated;
+select t.ok(public.send_friend_request('k_wait') = 'not_found', 'nobody can find a waiting account by username');
+reset role;
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select t.ok((select pending_requests = 1 from public.my_conversations() where id = :'ag'::uuid), 'the R5 sees 1 waiting in the chats list');
+select t.ok((select count(*) = 1 and bool_and(status = 'pending') from public.group_join_requests(:'ag')), 'and in the requests list');
+select t.ok((select waiting = 1 from public.get_join_link(:'ag')), 'and on the link');
+-- decline, then "let in after all"
+select t.ok(public.decide_join_requests(:'ag', array[:'kw'::uuid], false) = 1, 'decline');
+reset role;
+select set_config('request.jwt.claim.sub', :'kw', false);
+set role authenticated;
+select t.ok((select status = 'declined' from public.my_join_requests()), 'the person sees "not accepted"');
+select t.raises(format('select * from public.request_join(%L)', :'jl'), 'said no', 'and can''t just ask again for 14 days');
+reset role;
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select t.ok(public.decide_join_requests(:'ag', array[:'kw'::uuid], true) = 1, 'an R4 lets them in after all');
+reset role;
+select t.ok((select not pending from public.profiles where id = :'kw'), 'the account is a normal member now');
+select t.ok((select role = 'member' from public.conversation_members where conversation_id = :'ag' and user_id = :'kw'), 'in the alliance');
+select t.ok((select count(*) = 2 from public.group_log where conversation_id = :'ag' and action in ('approve', 'decline')), 'both decisions are logged');
+
+-- signed-in members: request, waiting, no second seat; approve all
+select use_count as seats_before from public.invites where code = :'jl' \gset
+select set_config('request.jwt.claim.sub', :'km', false);
+set role authenticated;
+select t.ok((select status = 'waiting' from public.request_join(:'jl')), 'a member asks to join');
+select t.ok((select status = 'waiting' from public.request_join(:'jl')), 'asking twice is harmless');
+reset role;
+select t.ok((select use_count = :seats_before + 1 from public.invites where code = :'jl'), 'and uses one seat, not two');
+select set_config('request.jwt.claim.sub', :'km', false);
+set role authenticated;
+select public.cancel_join_request(:'ag');
+select t.ok((select count(*) = 0 from public.my_join_requests()), 'a request can be cancelled');
+select t.ok((select status = 'waiting' from public.request_join(:'jl')), 'and made again');
+reset role;
+select t.ok((select use_count = :seats_before + 1 from public.invites where code = :'jl'), 'still one seat for that person');
+set role supabase_auth_admin;
+select t.signup(:'kv', 'k_wait2', :'jl', 'Second');
+reset role;
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select t.ok(public.decide_join_requests(:'ag', null, true) = 2, 'Approve all lets everyone waiting in');
+reset role;
+select t.ok((select count(*) = 2 from public.conversation_members where conversation_id = :'ag' and user_id in (:'km', :'kv')), 'both are in');
+select set_config('request.jwt.claim.sub', :'km', false);
+set role authenticated;
+select t.ok((select status = 'member' and conversation_id = :'ag'::uuid from public.request_join(:'jl')), 'a member using the link again just opens the alliance');
+reset role;
+
+-- removed people and links without approval
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select public.remove_group_member(:'ag', :'km');
+reset role;
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select public.make_join_link(:'ag', 5, 1, false) as open1 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'km', false);
+set role authenticated;
+select t.raises(format('select * from public.request_join(%L)', :'open1'), 'let you back in', 'a removed person can''t walk back in through a link without approval');
+reset role;
+select set_config('request.jwt.claim.sub', :'kx', false);
+set role authenticated;
+select t.ok((select status = 'member' from public.request_join(:'open1')), 'others walk straight in');
+reset role;
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select public.make_join_link(:'ag', 100, 7, true) as jl2 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'km', false);
+set role authenticated;
+select t.ok((select status = 'waiting' from public.request_join(:'jl2')), 'with approval, a removed person may ask');
+reset role;
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select t.ok((select removed_at is not null and removed_by_name = 'Four' from public.group_join_requests(:'ag') where user_id = :'km'::uuid),
+            'and the R5/R4 see who removed them and when');
+reset role;
+
+-- the R5 hands over before leaving; an R5 who vanishes anyway is flagged
+select set_config('request.jwt.claim.sub', :'k5', false);
+set role authenticated;
+select t.raises(format('select public.leave_conversation(%L)', :'ag'), 'hand the alliance over first', 'the R5 cannot just leave');
+reset role;
+delete from auth.users where id = :'k5';
+select t.ok((select owner_changed_auto_at is not null from public.conversations where id = :'ag'), 'an R5 who vanishes leaves the alliance flagged for the admins');
+select t.ok((select role = 'owner' from public.conversation_members where conversation_id = :'ag' and user_id = :'k4'), 'the R4 became R5');
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select public.admin_set_owner(:'ag', :'kw');
+select t.ok((select count(*) >= 1 from public.group_log_list(:'ag')), 'admins read the alliance log');
+select t.ok((select count(*) = 0 from public.conversation_members where conversation_id = :'ag'), 'but not who is in it (they are not a member)');
+reset role;
+select t.ok((select role = 'owner' from public.conversation_members where conversation_id = :'ag' and user_id = :'kw'), 'an admin can set the R5');
+select t.ok((select role = 'leader' from public.conversation_members where conversation_id = :'ag' and user_id = :'k4'), 'the old R5 becomes an R4');
+select t.ok((select owner_changed_auto_at is null from public.conversations where id = :'ag'), 'and the flag clears');
+
+-- kinds stay apart: demoting an admin who leads an alliance keeps the alliance's link
+update public.profiles set is_admin = true where id = :'k4';
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select public.make_join_link(:'ag', 50, 0, true) as jl3 \gset
+reset role;
+update public.profiles set is_admin = false where id = :'k4';
+select t.ok((select revoked_at is null from public.invites where code = :'jl3'), 'an alliance link survives its maker losing site-admin rights');
+
+-- clean-up: waiting accounts nobody let in delete themselves
+\set kz '00000000-0000-4000-8000-0000000000aa'
+set role supabase_auth_admin;
+select t.signup(:'kz', 'k_spam', :'jl3', 'Spammer');
+reset role;
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select public.decide_join_requests(:'ag', array[:'kz'::uuid], false);
+reset role;
+update public.profiles set created_at = now() - interval '9 days' where id in (:'kz', :'kw');
+update public.join_requests set decided_at = now() - interval '8 days' where user_id = :'kz';
+select t.ok(public.chat_sweep() >= 1, 'the clean-up removes declined waiting accounts after 7 days');
+select t.ok((select count(*) = 0 from auth.users where id = :'kz'), 'the login is gone too');
+select t.ok((select count(*) = 1 from public.profiles where id = :'kw'), 'normal members are never touched');
+
+-- the waiting cap per link
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select public.make_join_link(:'ag', 200, 0, true) as capl \gset
+reset role;
+select set_config('t.capl', :'capl', false);
+set role supabase_auth_admin;
+do $$ declare i int; begin
+  for i in 1..20 loop perform t.signup(gen_random_uuid(), 'k_cap' || i, current_setting('t.capl')); end loop;
+end $$;
+select t.raises($$select t.signup(gen_random_uuid(), 'k_cap21', current_setting('t.capl'))$$, 'many people waiting', 'at most 20 people wait on one link');
+reset role;
+
+-- names
+select set_config('request.jwt.claim.sub', :'kx', false);
+set role authenticated;
+select t.raises($$select public.set_display_name('Frostline Admin')$$, 'isn''t allowed', 'members can''t call themselves admin');
+select public.set_display_name(E'[ICE] Wolf​‮ ✓');
+select t.ok((select display_name = 'Wolf' from public.my_profile()), 'tags, invisible characters and ticks are taken out of names');
+reset role;
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select public.set_display_name('Frostline Admin');
+select t.ok((select display_name = 'Frostline Admin' from public.my_profile()), 'admins may');
+reset role;
+
+-- live signals: reactions don't move the list number; new messages do
+select set_config('request.jwt.claim.sub', :'kw', false);
+set role authenticated;
+select public.send_message(:'ag', 'signal test') as sigm \gset
+reset role;
+select msg_seq as ms1 from public.chat_signals where conversation_id = :'ag' \gset
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select public.react(:sigm, '👍');
+reset role;
+select t.ok((select msg_seq = :ms1 and seq > :ms1 from public.chat_signals where conversation_id = :'ag'), 'a reaction moves the change number, not the list number');
+select set_config('request.jwt.claim.sub', :'k4', false);
+set role authenticated;
+select public.send_message(:'ag', 'another');
+reset role;
+select t.ok((select msg_seq > :ms1 from public.chat_signals where conversation_id = :'ag'), 'a new message moves both');
+select people_changed_at as pc1 from public.conversations where id = :'ag' \gset
+select set_config('request.jwt.claim.sub', :'kw', false);
+set role authenticated;
+select public.set_group_role(:'ag', :'kv', 'leader');
+reset role;
+select t.ok((select people_changed_at > :'pc1'::timestamptz from public.conversations where id = :'ag'), 'a rank change marks the people as changed');
+
+-- admin: stop an alliance
+select set_config('request.jwt.claim.sub', :'ka', false);
+set role authenticated;
+select public.admin_stop_alliance(:'ag');
+reset role;
+select t.ok((select not is_alliance from public.conversations where id = :'ag'), 'an admin can stop an alliance (the group stays)');
+select t.ok((select count(*) = 0 from public.invites where group_id = :'ag' and kind = 'join' and revoked_at is null), 'its links stop');
+select t.ok((select count(*) = 0 from public.join_requests where conversation_id = :'ag' and status = 'pending'), 'and nobody is left waiting');
+
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');
 select t.ok(not has_function_privilege('anon', 'public.get_message_changes(uuid,bigint,integer)', 'execute'), 'anon cannot read changes');
