@@ -1886,8 +1886,8 @@ select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_fu
 select t.ok(not has_function_privilege('authenticated', 'public.chat_decorate(bigint[])', 'execute'), 'members cannot call chat_decorate');
 select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete(bigint)', 'execute'), 'members cannot call chat_soft_delete');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
-              and has_function_privilege('authenticated', p.oid, 'execute')) = 60,
-            'members can call exactly 60 functions (56 before + 4 new): no stale grant list');
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 64,
+            'members can call exactly 64 functions (60 before the events step + 4 new): no stale grant list');
 
 -- sending is not reading: a new announcement stays new until you open the chat, and
 -- "Seen by" does not count you (art shared from the gallery, an outbox message sent later)
@@ -1925,6 +1925,540 @@ set role authenticated;
 select public.mark_read(:'sng');
 select t.ok((select new_announcements = 0 from public.my_conversations() where id = :'sng'::uuid), 'opening the chat does');
 reset role;
+
+\echo '# wave 4, step 1: events'
+\set ev5  '00000000-0000-4000-8000-0000000003a1'
+\set ev4  '00000000-0000-4000-8000-0000000003a2'
+\set evm  '00000000-0000-4000-8000-0000000003a3'
+\set evx  '00000000-0000-4000-8000-0000000003a4'
+\set evw  '00000000-0000-4000-8000-0000000003a5'
+\set ev4b '00000000-0000-4000-8000-0000000003a6'
+\set evg  '00000000-0000-4000-8000-0000000003a7'
+insert into public.invites (code) values ('EVNT0A01'), ('EVNT0B01'), ('EVNT0C01'), ('EVNT0D01'), ('EVNT0E01'), ('EVNT0F01'), ('EVNT0G01');
+set role supabase_auth_admin;
+select t.signup(:'ev5', 'v_owner', 'EVNT0A01', 'Vera');
+select t.signup(:'ev4', 'v_lead', 'EVNT0B01', 'Eli');
+select t.signup(:'evm', 'v_mem', 'EVNT0C01', 'Mo');
+select t.signup(:'evx', 'v_out', 'EVNT0D01', 'Otto');
+select t.signup(:'evw', 'v_wait', 'EVNT0E01', 'Wanda');
+select t.signup(:'ev4b', 'v_lead2', 'EVNT0F01');                 -- no display name: the sign-in name is shown
+select t.signup(:'evg', 'v_gone', 'EVNT0G01', 'Gus');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'ev5'::uuid, f), greatest(:'ev5'::uuid, f), :'ev5', 'accepted'
+  from unnest(array[:'ev4'::uuid, :'evm'::uuid, :'ev4b'::uuid, :'evg'::uuid]) f;
+
+-- helpers: save as whoever is signed in; the second one returns "message|sqlstate" instead of failing
+create function t.sv(p_conv uuid, p_id bigint, p_title text, p_first timestamptz, p_every int default 172800,
+                     p_extra int[] default '{}', p_dur int default 1800, p_until timestamptz default null,
+                     p_note text default null, p_kind text default 'bear1')
+returns bigint language sql as $$
+  select public.save_event(p_conv, p_id, p_kind, p_title, p_first, p_every, p_extra, p_dur, p_until, p_note);
+$$;
+create function t.sv_err(p_conv uuid, p_id bigint, p_title text, p_first timestamptz, p_every int default 172800,
+                         p_extra int[] default '{}', p_dur int default 1800, p_until timestamptz default null,
+                         p_note text default null, p_kind text default 'bear1')
+returns text language plpgsql as $$
+begin
+  perform t.sv(p_conv, p_id, p_title, p_first, p_every, p_extra, p_dur, p_until, p_note, p_kind);
+  return 'no error';
+exception when others then
+  return sqlerrm || '|' || sqlstate;
+end $$;
+grant execute on function t.sv(uuid, bigint, text, timestamptz, int, int[], int, timestamptz, text, text),
+  t.sv_err(uuid, bigint, text, timestamptz, int, int[], int, timestamptz, text, text) to authenticated;
+
+select date_trunc('hour', now()) as eh \gset
+
+-- the maths ---------------------------------------------------------------------------
+select t.ok(public.chat_event_next('2026-06-01 19:00+00', null, '{}', 1800, null, '2026-06-01 18:00+00') = '2026-06-01 19:00+00',
+            'a one-off before it starts: the start');
+select t.ok(public.chat_event_next('2026-06-01 19:00+00', null, '{}', 1800, null, '2026-06-01 19:29:59+00') = '2026-06-01 19:00+00',
+            'a one-off while it is running: still that start');
+select t.ok(public.chat_event_next('2026-06-01 19:00+00', null, '{}', 1800, null, '2026-06-01 19:30+00') is null,
+            'a one-off at the second it ends: nothing');
+select t.ok(public.chat_event_next('2026-06-01 19:00+00', null, '{}', 1800, null, '2026-07-01 00:00+00') is null,
+            'a one-off long after: nothing');
+select t.ok(public.chat_event_next('2026-06-01 19:00+00', null, '{9000}', 1800, null, '2026-06-01 19:30+00') is null,
+            'a one-off ignores extra starts');
+select t.ok(public.chat_event_next('2026-12-01 19:00+00', 172800, '{}', 1800, null, '2026-11-01 00:00+00') = '2026-12-01 19:00+00',
+            'a series that has not started yet: its first start');
+set timezone = 'Europe/Berlin';
+select t.ok(public.chat_event_next('2026-03-27 19:00+00', 172800, '{}', 1800, null, '2026-03-28 12:00+00') = '2026-03-29 19:00+00',
+            'every 2 days across the clock change: exactly 48 hours later, in UTC');
+select t.ok(public.chat_event_next('2026-01-01 19:00+00', 172800, '{}', 1800, null, '2026-04-10 00:00+00') = '2026-04-11 19:00+00',
+            'every 2 days for 100 days, with the clock change in between: still 19:00 UTC');
+select t.ok(public.chat_event_next('2026-01-01 19:00+00', 172800, '{}', 1800, null, '2026-11-01 00:00+00') = '2026-11-01 19:00+00'
+            and public.chat_event_next('2026-01-01 19:00+00', 172800, '{}', 1800, null, '2026-11-02 00:00+00') = '2026-11-03 19:00+00',
+            'and across the autumn clock change too');
+select t.ok(public.chat_event_next('2026-01-01 00:00+00', 4838400, '{}', 1800, null, '2026-03-01 00:00+00') = '2026-04-23 00:00+00',
+            'every 56 days (the longest) is plain seconds, not months');
+reset timezone;
+select t.ok(public.chat_event_next('2026-01-01 19:00+00', 172800, '{}', 1800, null, '2026-04-11 19:10+00') = '2026-04-11 19:00+00'
+            and public.chat_event_next('2026-01-01 19:00+00', 172800, '{}', 1800, null, '2026-04-11 19:30+00') = '2026-04-13 19:00+00',
+            'a running start counts until it ends, then the next one');
+-- Crazy Joe: a start, and another 2 days later, every 14 days
+select t.ok(public.chat_event_next('2026-12-01 02:00+00', 1209600, '{172800}', 2400, null, '2026-12-02 00:00+00') = '2026-12-03 02:00+00',
+            'Joe: once the first day has passed, the start 2 days later');
+select t.ok(public.chat_event_next('2026-12-01 02:00+00', 1209600, '{172800}', 2400, null, '2026-12-03 02:30+00') = '2026-12-03 02:00+00',
+            'Joe: while that second start is running, it still counts');
+select t.ok(public.chat_event_next('2026-12-01 02:00+00', 1209600, '{172800}', 2400, null, '2026-12-03 03:00+00') = '2026-12-15 02:00+00',
+            'Joe: after both, the next cycle');
+select t.ok(public.chat_event_next('2026-12-01 02:00+00', 1209600, '{172800}', 2400, null, '2026-12-16 00:00+00') = '2026-12-17 02:00+00',
+            'Joe: and again the second start of that cycle');
+select t.ok(public.chat_event_next('2026-12-01 02:00+00', 604800, '{86400,172800,259200}', 600, null, '2027-03-05 05:00+00')
+              = '2027-03-09 02:00+00'
+            and public.chat_event_next('2026-12-01 02:00+00', 604800, '{86400,172800,259200}', 600, null, '2027-03-05 01:00+00')
+              = '2027-03-05 02:00+00',
+            'several extra starts, far from the first one');
+-- until
+select t.ok(public.chat_event_next('2026-01-01 19:00+00', 86400, '{}', 1800, '2026-01-05 19:00+00', '2026-01-05 19:10+00') = '2026-01-05 19:00+00',
+            'until: the last start still counts while it runs');
+select t.ok(public.chat_event_next('2026-01-01 19:00+00', 86400, '{}', 1800, '2026-01-05 19:00+00', '2026-01-05 19:40+00') is null
+            and public.chat_event_next('2026-01-01 19:00+00', 86400, '{}', 1800, '2026-01-05 19:00+00', '2026-02-01 00:00+00') is null,
+            'until: the series stops');
+select t.ok(public.chat_event_next('2026-01-01 19:00+00', 86400, '{}', 1800, '2026-01-04 18:00+00', '2026-01-03 19:10+00') = '2026-01-03 19:00+00',
+            'until: an end date after the running start changes nothing');
+select t.ok(public.chat_event_next('2026-01-01 19:00+00', 86400, '{}', 1800, '2026-01-04 18:00+00', '2026-01-03 20:00+00') is null,
+            'until: an end date before the next start leaves nothing');
+-- duration 0: "the first start at or after"
+select t.ok(public.chat_event_next('2026-06-01 00:00+00', 3600, '{}', 0, null, '2026-06-01 10:00:00+00') = '2026-06-01 10:00+00',
+            'duration 0: a start exactly now counts');
+select t.ok(public.chat_event_next('2026-06-01 00:00+00', 3600, '{}', 0, null, '2026-06-01 10:00:01+00') = '2026-06-01 11:00+00',
+            'duration 0: one second later it is the next one');
+select t.ok(public.chat_event_next('2026-06-01 00:00+00', 3600, '{}', 1800, null, '2026-06-01 10:00:01+00') = '2026-06-01 10:00+00',
+            'with a duration the same moment is still running');
+select t.ok(public.chat_event_next('2026-06-01 00:00+00', 3600, '{1800}', 300, null, '2026-06-01 10:10+00') = '2026-06-01 10:30+00',
+            'hourly with a half-hour extra start');
+select t.ok(public.chat_event_next('2026-06-01 00:00+00', 3600, '{}', 7200, null, '2026-06-01 10:30+00') = '2026-06-01 09:00+00',
+            'a start that lasts longer than the repeat: the oldest one still running');
+select t.ok(public.chat_event_next('2026-06-01 00:00+00', 3600, '{3000}', 1800, null, '2026-06-01 10:10+00') = '2026-06-01 09:50+00',
+            'an extra start still running across the next cycle''s start');
+select t.ok(public.chat_event_next('2026-01-01 00:00+00', 3600, '{}', 0, null, '2030-01-01 00:00:01+00') = '2030-01-01 01:00+00',
+            'years later (a large count of cycles) still lands exactly');
+select t.ok(public.chat_event_next('2026-06-01 19:00+00', null, '{}', 0, null, '2026-06-01 19:00+00') = '2026-06-01 19:00+00'
+            and public.chat_event_next('2026-06-01 19:00+00', null, '{}', 0, null, '2026-06-01 19:00:01+00') is null,
+            'duration 0 on a one-off');
+select t.ok((select provolatile = 'i' from pg_proc where oid = 'public.chat_event_next(timestamptz,int,int[],int,timestamptz,timestamptz)'::regprocedure),
+            'the maths is immutable');
+
+-- groups: an alliance and an ordinary group with the same people
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.create_group('Events alliance', array[:'ev4'::uuid, :'evm'::uuid, :'ev4b'::uuid]) as g1 \gset
+select public.create_group('Events plain', array[:'ev4'::uuid, :'evm'::uuid, :'ev4b'::uuid]) as g2 \gset
+select public.set_group_role(:'g1', :'ev4', 'leader');
+select public.set_group_role(:'g1', :'ev4b', 'leader');
+select public.set_group_role(:'g2', :'ev4', 'leader');
+select public.set_group_role(:'g2', :'ev4b', 'leader');
+select public.start_dm(:'evm') as evdm \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'EVT' where id = :'g1';
+update public.profiles set pending = true where id = :'evw';
+insert into public.join_requests (conversation_id, user_id, status) values (:'g1', :'evx', 'pending');
+
+-- what must not move when events change: no live signal
+select (select count(*) from public.chat_signals) as sig0, (select count(*) from public.events) as evt0,
+       (select coalesce(sum(seq), 0) from public.chat_signals) as sigsum0 \gset
+-- who may set events ----------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.sv(:'g1', null, 'Bear Trap 1', :'eh'::timestamptz + interval '48 hours') as e_own_a \gset
+select t.sv(:'g2', null, 'Bear Trap 1', :'eh'::timestamptz + interval '48 hours') as e_own_p \gset
+select t.ok(:e_own_a > 0 and :e_own_p > 0, 'the R5 sets an event in an alliance, the owner in an ordinary group');
+reset role;
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select t.sv(:'g1', null, 'Foundry', :'eh'::timestamptz + interval '72 hours', 1209600, '{}', 3600, null, null, 'foundry') as e_lead_a \gset
+select t.sv(:'g2', null, 'Foundry', :'eh'::timestamptz + interval '72 hours', 1209600, '{}', 3600, null, null, 'foundry') as e_lead_p \gset
+select t.ok(:e_lead_a > 0 and :e_lead_p > 0, 'an R4 and a leader set events too');
+reset role;
+select t.ok((select created_by = :'ev4'::uuid and updated_by = :'ev4'::uuid from public.chat_events where id = :e_lead_a), 'created_by and updated_by are the signed-in person');
+reset role;
+select set_config('request.jwt.claim.sub', :'evm', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours') = 'Only R5/R4 can set events|42501', 'a member of an alliance: R5/R4 wording');
+select t.ok(t.sv_err(:'g2', null, 'Bear', :'eh'::timestamptz + interval '48 hours') = 'Only the group''s owner or leaders can set events|42501', 'a member of an ordinary group: owner/leaders wording');
+select t.ok(t.sv_err(:'g1', :e_own_a, 'Hijack', :'eh'::timestamptz + interval '48 hours') like 'Only R5/R4 can set events%', 'and cannot change an existing one');
+select t.raises(format('select public.delete_event(%s)', :e_own_a), 'Only R5/R4 can set events', 'a member cannot remove an alliance event');
+select t.raises(format('select public.delete_event(%s)', :e_own_p), 'owner or leaders can set events', 'or a plain group event');
+select t.ok(t.sv_err(:'evdm', null, 'Bear', :'eh'::timestamptz + interval '48 hours') = 'Events are only for groups|22023', 'not in a one-to-one chat');
+select t.raises(format('select * from public.group_events(%L)', :'evdm'), 'only for groups', 'one-to-one chats have no event list');
+select t.ok((select count(*) = 2 from public.group_events(:'g1')), 'but a member reads the group''s events');
+reset role;
+select set_config('request.jwt.claim.sub', :'evx', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours') = 'You are not in this chat|42501', 'an outsider cannot set events');
+select t.raises(format('select * from public.group_events(%L)', :'g1'), 'not in this chat', 'or read them');
+select t.raises(format('select public.delete_event(%s)', :e_own_a), 'not in this chat', 'or remove them');
+select t.ok(t.sv_err(:'g1', :e_own_a, 'Hijack', :'eh'::timestamptz + interval '48 hours') = 'You are not in this chat|42501', 'or change one');
+select t.ok((select count(*) = 0 from public.my_events()), 'a pending join request is not a seat: nothing in my events');
+reset role;
+select set_config('request.jwt.claim.sub', :'evw', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours') like 'Waiting for an R5/R4%', 'a waiting account is refused');
+select t.raises(format('select * from public.group_events(%L)', :'g1'), 'Waiting for an R5/R4', 'a waiting account cannot read events');
+select t.raises('select * from public.my_events()', 'Waiting for an R5/R4', 'or list its own');
+select t.raises(format('select public.delete_event(%s)', :e_own_a), 'Waiting for an R5/R4', 'or remove one');
+reset role;
+set role anon;
+select t.raises(format('select * from public.group_events(%L)', :'g1'), 'permission denied', 'signed-out visitors cannot read events');
+select t.raises(format('select public.save_event(%L, null, ''bear1'', ''x'', now(), null, ''{}'', 1800)', :'g1'), 'permission denied', 'or save them');
+reset role;
+select t.ok(not has_table_privilege('anon', 'public.chat_events', 'select'), 'no direct table reads for anon');
+
+-- checks on what is saved ----------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours', p_kind => 'dragon') = 'Unknown event type|22023', 'unknown event type');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours', p_kind => null) = 'Unknown event type|22023', 'no event type');
+select t.ok(t.sv_err(:'g1', null, '   ', :'eh'::timestamptz + interval '48 hours') = 'Give the event a name|22023', 'a blank name');
+select t.ok(t.sv_err(:'g1', null, chr(8203) || chr(8238) || chr(12644), :'eh'::timestamptz + interval '48 hours') = 'Give the event a name|22023', 'a name of only invisible characters');
+select t.ok(t.sv_err(:'g1', null, null, :'eh'::timestamptz + interval '48 hours') = 'Give the event a name|22023', 'no name');
+select t.ok(t.sv_err(:'g1', null, 'Bear', null) = 'Pick a day within a year|22023', 'no day');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '9700 hours') = 'Pick a day within a year|22023', 'a day 400 days ahead');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz - interval '9700 hours') = 'Pick a day within a year|22023', 'a day over 400 days back');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '9500 hours', null, '{}', 1800) = 'no error', '395 days ahead is fine (a one-off)');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours 1 minute') = 'Times go in 5-minute steps|22023', 'a start not on a 5-minute mark');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours 30 seconds') = 'Times go in 5-minute steps|22023', 'seconds are refused too');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '48 hours 5 minutes', 172800, '{}', 1800) = 'no error', 'a 5-minute step is fine');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '49 hours', 3300) = 'Pick how often it repeats|22023', 'a repeat under an hour');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '49 hours', 4838700) = 'Pick how often it repeats|22023', 'a repeat over 56 days');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '49 hours', 5000) = 'Pick how often it repeats|22023', 'a repeat not in 5-minute steps');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '49 hours', 3600) = 'no error'
+            and t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '49 hours', 4838400) = 'no error', 'an hour and 56 days are both fine');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', 1209600, '{0}') = 'Pick when it happens again|22023', 'an extra start of 0');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', 1209600, '{-300}') = 'Pick when it happens again|22023', 'a negative extra start');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', 1209600, '{1209600}') = 'Pick when it happens again|22023', 'an extra start as late as the repeat');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', 1209600, '{2000000}') = 'Pick when it happens again|22023', 'an extra start after the repeat');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', 1209600, '{172900}') = 'Pick when it happens again|22023', 'an extra start not in 5-minute steps');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', 1209600, '{300,600,900,1200,1500,1800,2100}') = 'Pick when it happens again|22023', 'seven extra starts');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', 1209600, array[300, null]::int[]) = 'Pick when it happens again|22023', 'an empty extra start');
+select t.ok(t.sv_err(:'g1', null, 'Joe', :'eh'::timestamptz + interval '50 hours', null, '{172800}') = 'Pick when it happens again|22023', 'extra starts need a repeat');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{300,600,900,1200,1500,1800}') = 'no error', 'six extra starts are fine');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{300,300,300,300,300,300,300,300}') = 'no error', 'repeated values count once');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 299) = 'Pick how long it lasts|22023', 'a duration under 5 minutes');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 43260) = 'Pick how long it lasts|22023', 'a duration over 12 hours');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 240) = 'Pick how long it lasts|22023', 'a duration of 4 minutes');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 330) = 'Pick how long it lasts|22023', 'a duration not in whole minutes');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', null) = 'Pick how long it lasts|22023', 'no duration');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 300) = 'no error'
+            and t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 43200) = 'no error', '5 minutes and 12 hours both fine');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 1800, :'eh'::timestamptz + interval '50 hours') = 'The end must be after the start|22023', 'an end equal to the start');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 1800, :'eh'::timestamptz + interval '49 hours') = 'The end must be after the start|22023', 'an end before the start');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', 172800, '{}', 1800, :'eh'::timestamptz + interval '51 hours') = 'no error', 'an end after the start is fine');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', p_note => repeat('x', 201)) = 'Notes can be up to 200 characters|22001', 'a 201-character note');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', p_note => repeat('x', 200)) = 'no error', 'a 200-character note');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', p_note => repeat('x', 150) || repeat(chr(8203), 80)) = 'no error',
+            'invisible characters do not count towards the note');
+select t.ok(t.sv_err(:'g1', null, 'Bear', :'eh'::timestamptz + interval '50 hours', p_note => repeat(' ', 300) || 'x') = 'no error', 'white space is collapsed before counting');
+reset role;
+-- what was stored: cleaned and normalised
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.sv(:'g2', null, '  Bear' || chr(8238) || '   Trap  2 ', :'eh'::timestamptz + interval '60 hours', 172800, '{86400,43200,43200}'::int[], 1800, null,
+            E'  line one\n\n  line' || chr(8203) || E'\ttwo  ') as e_clean \gset
+reset role;
+select t.ok((select title = 'Bear Trap 2' and extra_s = '{43200,86400}' and note = 'line one line two' from public.chat_events where id = :e_clean),
+            'the name and note are cleaned, the extra starts sorted and de-duplicated');
+select t.sv(:'g2', null, 'Empty note', :'eh'::timestamptz + interval '61 hours', null, '{}', 1800, null, '   ') as e_en \gset
+select t.ok((select note is null and every_s is null and extra_s = '{}' from public.chat_events where id = :e_en), 'a blank note is stored as nothing');
+
+-- update path, no-change, log ---------------------------------------------------------
+select count(*) as lg0 from public.group_log where conversation_id = :'g1' and action = 'event' \gset
+select count(*) as al0 from public.action_log where user_id = :'ev5' and action = 'event' \gset
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv(:'g1', :e_own_a, 'Bear Trap 1', :'eh'::timestamptz + interval '48 hours') = :e_own_a, 'saving the same event unchanged hands back its id');
+reset role;
+select t.ok((select count(*) = :lg0 from public.group_log where conversation_id = :'g1' and action = 'event')
+            and (select count(*) = :al0 from public.action_log where user_id = :'ev5' and action = 'event'),
+            'an unchanged save costs nothing and is not logged');
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select t.ok(t.sv(:'g1', :e_own_a, 'Bear Trap 1 (new time)', :'eh'::timestamptz + interval '49 hours', 172800, '{}', 2700, null, 'Leaders can adjust') = :e_own_a,
+            'a leader changes the owner''s event');
+reset role;
+select t.ok((select title = 'Bear Trap 1 (new time)' and first_at = :'eh'::timestamptz + interval '49 hours' and duration_s = 2700
+                    and note = 'Leaders can adjust' and updated_by = :'ev4'::uuid and created_by = :'ev5'::uuid and updated_at >= created_at
+               from public.chat_events where id = :e_own_a), 'every field changed; updated_by moved, created_by did not');
+select t.ok((select count(*) = :lg0 + 1 from public.group_log where conversation_id = :'g1' and action = 'event'), 'the change is logged');
+select t.ok((select detail = 'Changed: Bear Trap 1 (new time) · ' || to_char((:'eh'::timestamptz + interval '49 hours') at time zone 'UTC', 'Dy HH24:MI') || ' UTC'
+                    and actor = :'ev4'::uuid and target is null
+               from public.group_log where conversation_id = :'g1' and action = 'event' order by id desc limit 1), 'the log line says what and when, in UTC');
+select t.ok((select detail like 'Added: Foundry · % UTC' from public.group_log where conversation_id = :'g1' and action = 'event' and actor = :'ev4'::uuid order by id limit 1), 'an Added line exists');
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g2', :e_own_a, 'Bear', :'eh'::timestamptz + interval '48 hours') = 'That event is gone|22023', 'an event of another group cannot be changed through this one');
+select t.ok(t.sv_err(:'g1', 999999999, 'Bear', :'eh'::timestamptz + interval '48 hours') = 'That event is gone|22023', 'an event that does not exist');
+select t.ok(t.sv(:'g1', :e_own_a, 'Bear Trap 1', :'eh'::timestamptz + interval '48 hours', 172800, '{}', 1800, null, null) = :e_own_a, 'the owner changes it back');
+select t.ok(t.sv_err(:'g1', :e_own_a, 'Bear Trap 1', :'eh'::timestamptz + interval '48 hours', 172800, '{}', 1800, null, 'x') = 'no error', 'a note alone is a change');
+select t.ok(t.sv_err(:'g1', :e_own_a, 'Bear Trap 1', :'eh'::timestamptz + interval '48 hours', 172800, '{}', 1800, null, null) = 'no error', 'and so is taking it away');
+reset role;
+select t.ok((select kind = 'bear1' from public.chat_events where id = :e_own_a), 'the event type is kept');
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.sv(:'g1', :e_own_a, 'Bear Trap 1', :'eh'::timestamptz + interval '48 hours', 172800, '{}', 1800, null, null, 'bear2');
+reset role;
+select t.ok((select kind = 'bear2' from public.chat_events where id = :e_own_a), 'the type can change');
+select t.ok((select count(*) from public.chat_signals) = :sig0 and (select coalesce(sum(seq), 0) from public.chat_signals) = :sigsum0
+            and (select count(*) from public.events) = :evt0, 'events send no live signal');
+
+-- readers: order, next time, who edited ---------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.create_group('Events readers', array[:'ev4'::uuid, :'ev4b'::uuid, :'evm'::uuid]) as g3 \gset
+select public.set_group_role(:'g3', :'ev4', 'leader');
+select public.set_group_role(:'g3', :'ev4b', 'leader');
+select t.sv(:'g3', null, 'Late one-off', :'eh'::timestamptz + interval '30 hours', null, '{}', 1800, null, null, 'other') as r_late \gset
+select t.sv(:'g3', null, 'Soon one-off', :'eh'::timestamptz + interval '2 hours', null, '{}', 1800, null, null, 'other') as r_soon \gset
+select t.sv(:'g3', null, 'Cycle', :'eh'::timestamptz - interval '216 hours', 172800, '{}', 1800, null, null, 'bear1') as r_cycle \gset
+select t.sv(:'g3', null, 'Ended', :'eh'::timestamptz - interval '120 hours', null, '{}', 1800, null, null, 'other') as r_ended \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'evm', false);
+set role authenticated;
+select t.ok((select string_agg(title, ',' order by o) = 'Soon one-off,Cycle,Late one-off,Ended' from public.group_events(:'g3') with ordinality as x(id, kind, title, first_at, every_s, extra_s, duration_s, until_at, note, next_at, updated_at, updated_by_name, o)),
+            'sorted by next start, ended ones last');
+select t.ok((select next_at = :'eh'::timestamptz + interval '24 hours' from public.group_events(:'g3') where id = :r_cycle), 'the cycle''s next start is worked out');
+select t.ok((select next_at = :'eh'::timestamptz + interval '2 hours' from public.group_events(:'g3') where id = :r_soon), 'a one-off''s next start is its start');
+select t.ok((select next_at is null from public.group_events(:'g3') where id = :r_ended), 'an ended one-off has none');
+select t.ok((select first_at = :'eh'::timestamptz - interval '216 hours' and every_s = 172800 and duration_s = 1800 and kind = 'bear1' from public.group_events(:'g3') where id = :r_cycle),
+            'the stored rule comes back as saved');
+reset role;
+-- updated_by_name: only while the editor is still a leader here
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select t.sv(:'g3', :r_soon, 'Soon one-off', :'eh'::timestamptz + interval '3 hours', null, '{}', 1800, null, null, 'other');
+select t.ok((select updated_by_name = 'Eli' from public.group_events(:'g3') where id = :r_soon), 'the last editor''s name is shown');
+select t.ok((select updated_by_name is not null from public.group_events(:'g3') where id = :r_late) and (select updated_by_name = 'Vera' from public.group_events(:'g3') where id = :r_late),
+            'the owner counts as a leader for this');
+reset role;
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.set_group_role(:'g3', :'ev4', 'member');
+reset role;
+select set_config('request.jwt.claim.sub', :'evm', false);
+set role authenticated;
+select t.ok((select updated_by_name is null from public.group_events(:'g3') where id = :r_soon), 'no name once that person is no longer a leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.set_group_role(:'g3', :'ev4', 'leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'evm', false);
+set role authenticated;
+select t.ok((select updated_by_name = 'Eli' from public.group_events(:'g3') where id = :r_soon), 'and the name is back when they are made a leader again');
+reset role;
+select set_config('request.jwt.claim.sub', :'ev4b', false);
+set role authenticated;
+select t.sv(:'g3', :r_late, 'Late one-off', :'eh'::timestamptz + interval '31 hours', null, '{}', 1800, null, null, 'other');
+select t.ok((select updated_by_name = 'v_lead2' from public.group_events(:'g3') where id = :r_late), 'without a display name the sign-in name is shown');
+select public.leave_conversation(:'g3');
+reset role;
+select set_config('request.jwt.claim.sub', :'evm', false);
+set role authenticated;
+select t.ok((select updated_by_name is null from public.group_events(:'g3') where id = :r_late), 'no name once they have left the group');
+select t.ok((select count(*) = 4 from public.group_events(:'g3')), 'their event stays');
+reset role;
+select t.ok((select updated_by = :'ev4b'::uuid from public.chat_events where id = :r_late), 'and still records who changed it');
+
+-- my events -----------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok((select count(distinct conversation_id) >= 3 from public.my_events()), 'my events cover all my groups');
+select t.ok((select count(*) = 0 from public.my_events() where title = 'Ended'), 'ended one-offs are left out');
+select t.ok((select is_alliance and alliance_tag = 'EVT' and group_name = 'Events alliance' from public.my_events() where id = :e_own_a), 'with the group name, alliance flag and tag');
+select t.ok((select not is_alliance and alliance_tag is null and group_name = 'Events plain' from public.my_events() where id = :e_own_p), 'and plain groups have none');
+select t.ok((select next_at is not null and next_at >= now() - interval '12 hours' from public.my_events() where id = :r_cycle), 'each has its next start');
+select t.ok((select array_agg(next_at order by o) = array_agg(next_at order by next_at, o) from public.my_events() with ordinality as x(id, conversation_id, group_name, is_alliance, alliance_tag, kind, title, first_at, every_s, extra_s, duration_s, until_at, note, next_at, o)),
+            'in order of the next start');
+reset role;
+select set_config('request.jwt.claim.sub', :'ev4b', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.my_events() where conversation_id = :'g3'), 'a group I left drops out of my events');
+reset role;
+select set_config('request.jwt.claim.sub', :'evm', false);
+set role authenticated;
+select t.ok((select count(*) >= 3 from public.my_events()) and (select count(*) = 0 from public.my_events() where conversation_id not in (:'g1', :'g2', :'g3')), 'a plain member sees their groups'' events');
+reset role;
+select set_config('request.jwt.claim.sub', :'evx', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.my_events()), 'an outsider sees none');
+reset role;
+-- no more than 50
+insert into public.chat_events (conversation_id, title, first_at)
+select :'g2', 'bulk ' || i, :'eh'::timestamptz + interval '5 hours' + i * interval '1 hour' from generate_series(1, 60) i;
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok((select count(*) = 50 from public.my_events()), 'my events are capped at 50');
+select t.ok((select count(*) = 20 from public.group_events(:'g2')), 'and a group''s list at 20');
+reset role;
+delete from public.chat_events where title like 'bulk %';
+
+-- removing --------------------------------------------------------------------------------
+select count(*) as lg1 from public.group_log where conversation_id = :'g1' and action = 'event' \gset
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select public.delete_event(:e_own_a);
+reset role;
+select t.ok(not exists (select 1 from public.chat_events where id = :e_own_a), 'a leader removes an event');
+select t.ok((select detail = 'Removed: Bear Trap 1' and actor = :'ev4'::uuid from public.group_log where conversation_id = :'g1' and action = 'event' order by id desc limit 1), 'and it is logged');
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select public.delete_event(:e_own_a);
+select public.delete_event(999999999);
+reset role;
+select t.ok((select count(*) = :lg1 + 1 from public.group_log where conversation_id = :'g1' and action = 'event'), 'removing it twice, or one that never existed, is silent and not logged again');
+
+-- limits: 20 events per group -------------------------------------------------------------
+delete from public.action_log where user_id in (:'ev5', :'ev4') and action = 'event';   -- fresh hourly allowance
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.create_group('Events cap', array[:'ev4'::uuid]) as g4 \gset
+select public.set_group_role(:'g4', :'ev4', 'leader');
+select t.sv(:'g4', null, 'Event ' || i, :'eh'::timestamptz + (i + 1) * interval '1 hour', null, '{}', 1800, null, null, 'other') from generate_series(1, 20) i;
+reset role;
+select t.ok((select count(*) = 20 from public.chat_events where conversation_id = :'g4'), 'a group can hold 20 events');
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g4', null, 'Event 21', :'eh'::timestamptz + interval '40 hours', null) = 'Up to 20 events per group|54000', 'the 21st is refused');
+reset role;
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g4', null, 'Event 21', :'eh'::timestamptz + interval '40 hours', null) = 'Up to 20 events per group|54000', 'also for a leader');
+reset role;
+select id as g4e from public.chat_events where conversation_id = :'g4' order by id limit 1 \gset
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g4', :g4e, 'Event 1 changed', :'eh'::timestamptz + interval '41 hours', null) = 'no error', 'changing one of the 20 still works');
+select public.delete_event(:g4e);
+select t.ok(t.sv_err(:'g4', null, 'Event 21', :'eh'::timestamptz + interval '40 hours', null) = 'no error', 'after removing one there is room again');
+reset role;
+
+-- limits: 30 changes an hour per person ----------------------------------------------------
+delete from public.action_log where user_id = :'ev5' and action = 'event';
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.create_group('Events rate', array[:'ev4'::uuid]) as g5 \gset
+select public.set_group_role(:'g5', :'ev4', 'leader');
+select t.sv(:'g5', null, 'Rate', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') as rt_e \gset
+select t.sv(:'g5', :rt_e, 'Rate ' || i, :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') from generate_series(1, 29) i;
+reset role;
+select t.ok((select count(*) = 30 from public.action_log where user_id = :'ev5' and action = 'event'), 'thirty changes in an hour are counted');
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g5', :rt_e, 'Rate 31', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = 'Up to 30 event changes an hour — try again later|54000', 'the 31st is refused');
+select t.ok(t.sv_err(:'g5', null, 'Another', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = 'Up to 30 event changes an hour — try again later|54000', 'also a new event');
+select t.ok(t.sv(:'g5', :rt_e, 'Rate 29', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = :rt_e, 'saving it unchanged still works at the limit');
+select t.raises(format('select public.delete_event(%s)', :rt_e), 'Up to 30 event changes an hour', 'removing counts in the same hour');
+reset role;
+select t.ok((select count(*) = 30 from public.action_log where user_id = :'ev5' and action = 'event'), 'refused and unchanged saves did not add to the count');
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g5', :rt_e, 'By the leader', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = 'no error', 'the limit is per person: another leader is not affected');
+reset role;
+update public.action_log set created_at = now() - interval '2 hours' where user_id = :'ev5' and action = 'event';
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g5', :rt_e, 'After the hour', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = 'no error', 'an hour later the person can change again');
+reset role;
+
+-- limits: 60 changes a day per group (counted from the group log) --------------------------------
+delete from public.action_log where user_id in (:'ev5', :'ev4') and action = 'event';
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.create_group('Events day', array[:'ev4'::uuid]) as g6 \gset
+select public.set_group_role(:'g6', :'ev4', 'leader');
+select t.sv(:'g6', null, 'Day', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') as dy_e \gset
+reset role;
+delete from public.group_log where conversation_id = :'g6' and action = 'event';
+insert into public.group_log (conversation_id, actor, action, detail, created_at)
+select :'g6', :'ev5', 'event', 'Changed: seeded', now() - interval '1 hour' from generate_series(1, 58);
+insert into public.group_log (conversation_id, actor, action, detail, created_at)
+select :'g6', :'ev5', 'event', 'Changed: old', now() - interval '25 hours' from generate_series(1, 20);
+insert into public.group_log (conversation_id, actor, action, detail, created_at)
+select :'g6', :'ev5', 'add', null, now() - interval '1 hour' from generate_series(1, 20);
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select t.ok(t.sv(:'g6', :dy_e, 'Day 1', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = :dy_e,
+            '58 recent changes (older ones and other log lines do not count): one more is fine');
+select t.ok(t.sv_err(:'g6', :dy_e, 'Day 2', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = 'no error', 'the 60th is fine');
+select t.ok(t.sv_err(:'g6', :dy_e, 'Day 3', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other')
+              = 'This group changed its events 60 times today — try again tomorrow|54000', 'the 61st in a day is refused');
+select t.ok(t.sv_err(:'g6', null, 'Day new', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other')
+              = 'This group changed its events 60 times today — try again tomorrow|54000', 'also a new event');
+select t.ok(t.sv(:'g6', :dy_e, 'Day 2', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = :dy_e, 'an unchanged save still works');
+reset role;
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g6', :dy_e, 'Day 4', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') like 'This group changed its events 60 times today%', 'the daily limit is for the whole group, not one leader');
+select public.delete_event(:dy_e);
+reset role;
+select t.ok(not exists (select 1 from public.chat_events where id = :dy_e), 'removing still works at the group''s daily limit');
+update public.group_log set created_at = now() - interval '25 hours' where conversation_id = :'g6' and action = 'event';
+select set_config('request.jwt.claim.sub', :'ev4', false);
+set role authenticated;
+select t.ok(t.sv_err(:'g6', null, 'Next day', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') = 'no error', 'a day later the group can change events again');
+reset role;
+
+-- cascades and accounts ------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'ev5', false);
+set role authenticated;
+select public.create_group('Events gone', array[:'evg'::uuid]) as g7 \gset
+select public.set_group_role(:'g7', :'evg', 'leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'evg', false);
+set role authenticated;
+select t.sv(:'g7', null, 'Gus event', :'eh'::timestamptz + interval '48 hours', null, '{}', 1800, null, null, 'other') as gus_e \gset
+reset role;
+delete from auth.users where id = :'evg';
+select t.ok((select created_by is null and updated_by is null from public.chat_events where id = :gus_e), 'deleting an account keeps the event and clears who made and changed it');
+select count(*) as ge0 from public.chat_events where conversation_id = :'g7' \gset
+delete from public.conversations where id = :'g7';
+select t.ok(:ge0 = 1 and (select count(*) = 0 from public.chat_events where conversation_id = :'g7'), 'deleting the group deletes its events');
+select t.ok((select count(*) = 0 from public.chat_events e where not exists (select 1 from public.conversations c where c.id = e.conversation_id)), 'no event is left without a group');
+
+-- structure and privileges ---------------------------------------------------------------
+select t.ok(pg_get_function_result('public.group_events(uuid)'::regprocedure)
+              = 'TABLE(id bigint, kind text, title text, first_at timestamp with time zone, every_s integer, extra_s integer[], duration_s integer, until_at timestamp with time zone, note text, next_at timestamp with time zone, updated_at timestamp with time zone, updated_by_name text)',
+            'group_events has the planned columns, in order');
+select t.ok(pg_get_function_result('public.my_events()'::regprocedure)
+              = 'TABLE(id bigint, conversation_id uuid, group_name text, is_alliance boolean, alliance_tag text, kind text, title text, first_at timestamp with time zone, every_s integer, extra_s integer[], duration_s integer, until_at timestamp with time zone, note text, next_at timestamp with time zone)',
+            'my_events has the planned columns, in order');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute where attrelid = 'public.chat_events'::regclass and attnum > 0 and not attisdropped)
+              = 'id bigint, conversation_id uuid, kind text, title text, first_at timestamp with time zone, every_s integer, extra_s integer[], duration_s integer, until_at timestamp with time zone, note text, created_by uuid, updated_by uuid, created_at timestamp with time zone, updated_at timestamp with time zone',
+            'the table has the planned columns, in order');
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.group_events(uuid)', 'public.my_events()',
+                    'public.save_event(uuid,bigint,text,text,timestamptz,integer,integer[],integer,timestamptz,text)',
+                    'public.delete_event(bigint)']) f;
+select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'nobody outside can call ' || f)
+  from unnest(array['public.chat_event_next(timestamptz,integer,integer[],integer,timestamptz,timestamptz)',
+                    'public.chat_event_guard(uuid,uuid,boolean)']) f;
+select t.ok(not has_function_privilege('public', f, 'execute'), 'and the public cannot call ' || f)
+  from unnest(array['public.chat_event_next(timestamptz,integer,integer[],integer,timestamptz,timestamptz)',
+                    'public.chat_event_guard(uuid,uuid,boolean)', 'public.save_event(uuid,bigint,text,text,timestamptz,integer,integer[],integer,timestamptz,text)']) f;
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('chat_event_next', 'chat_event_guard', 'group_events', 'my_events', 'save_event', 'delete_event');
+select t.ok((select relrowsecurity from pg_class where oid = 'public.chat_events'::regclass), 'the events table has row level security on');
+select t.ok(not has_table_privilege('authenticated', 'public.chat_events', 'select') and not has_table_privilege('authenticated', 'public.chat_events', 'insert')
+            and not has_table_privilege('authenticated', 'public.chat_events', 'update') and not has_table_privilege('authenticated', 'public.chat_events', 'delete')
+            and not has_table_privilege('anon', 'public.chat_events', 'insert'), 'members cannot touch the events table directly');
+select t.ok(not has_sequence_privilege('authenticated', pg_get_serial_sequence('public.chat_events', 'id'), 'usage'), 'nor its id sequence');
+select t.ok((select count(*) = 0 from pg_policy where polrelid = 'public.chat_events'::regclass), 'there are no row policies: reads go through the readers');
+select t.ok((select count(*) = 3 from pg_indexes where schemaname = 'public' and tablename = 'chat_events'
+                and indexname in ('chat_events_conversation_idx', 'chat_events_created_by_idx', 'chat_events_updated_by_idx')), 'the indexes exist');
+select t.ok(pg_get_constraintdef(oid) like '%''event''%', 'the group log accepts event lines')
+  from pg_constraint where conname = 'group_log_action_check';
+select t.ok(not exists (select 1 from pg_trigger where tgrelid = 'public.chat_events'::regclass and not tgisinternal), 'saving an event runs no trigger (no live signal)');
+-- the table's own rules, below the functions
+select t.raises($$insert into public.chat_events (conversation_id, title, first_at, every_s) select id, 'x', now(), 3600 + 1 from public.conversations limit 1$$, 'chat_events_every_check', 'the table refuses a repeat off the 5-minute grid');
+select t.raises($$insert into public.chat_events (conversation_id, title, first_at, every_s, extra_s) select id, 'x', now(), null, '{300}' from public.conversations limit 1$$, 'chat_events_extra_check', 'the table refuses extra starts without a repeat');
+select t.raises($$insert into public.chat_events (conversation_id, title, first_at, duration_s) select id, 'x', now(), 90 from public.conversations limit 1$$, 'chat_events_duration_check', 'the table refuses a short duration');
+select t.raises($$insert into public.chat_events (conversation_id, title, first_at, until_at) select id, 'x', now(), now() from public.conversations limit 1$$, 'chat_events_until_check', 'the table refuses an end that is not after the start');
+select t.raises($$insert into public.chat_events (conversation_id, title, first_at, kind) select id, 'x', now(), 'zzz' from public.conversations limit 1$$, 'chat_events_kind_check', 'the table refuses an unknown type');
+select t.raises($$insert into public.chat_events (conversation_id, title, first_at) select id, repeat('x', 41), now() from public.conversations limit 1$$, 'chat_events_title_check', 'the table refuses a long title');
 
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');

@@ -13,6 +13,8 @@
  *                                //   my_conversations, no announced_at / announced_by on messages,
  *                                //   and announce_message, get_announcements, announcement_seen and
  *                                //   set_who_can_write do not exist (PGRST202)
+ *     noEvents: true,            // the live database before the events update: group_events, my_events,
+ *                                //   save_event and delete_event do not exist (PGRST202)
  *     oldConvoShape: true }      // my_conversations as the live database had it before the
  *                                //   alliance update (no is_alliance / alliance_tag / … fields);
  *                                //   implies noAnnounceShape (that database is older still)
@@ -38,11 +40,13 @@
     reactions: [],                                         // { message_id, user_id, emoji, created_at }
     log: [],                                               // the group log: { id, conversation_id, actor, action, target, detail, created_at }
     announceHits: {}, writerHits: {},                      // rate limits: user → times (ms) of announces / "who can write" changes
+    chatEvents: [], nextEventId: 1, eventHits: {},         // Wave 4 step 1: the group's events (db.events is something else: live notices)
   };
   window.__fakeChat = db;
   // the database before the announcements update (and the one before alliances, older still)
   const noAnnounce = !!(seed.noAnnounceShape || seed.oldConvoShape);
   const ANNOUNCE_FNS = new Set(['announce_message', 'get_announcements', 'announcement_seen', 'set_who_can_write']);
+  const EVENT_FNS = new Set(['group_events', 'my_events', 'save_event', 'delete_event']);
   /** rate_limit() in the database: at most `max` in the last `ms` (a refused try is not counted). */
   const hit = (store, uid, max, ms) => {
     const now = Date.now();
@@ -204,6 +208,7 @@
     if (!left.length) {
       db.convos.delete(cid);
       db.messages = db.messages.filter((m) => m.conversation_id !== cid);
+      db.chatEvents = db.chatEvents.filter((e) => e.conversation_id !== cid);
     } else if (row.role === 'owner' && !left.some((m) => m.role === 'owner')) {
       left.sort((a, b) => a.joined_at.localeCompare(b.joined_at) || a.user_id.localeCompare(b.user_id))[0].role = 'owner';
     }
@@ -802,6 +807,119 @@
     },
   };
 
+  /* ---------- events (Wave 4 step 1: supabase/migrations/20261213000000_chat_events.sql) ---------- */
+  const EV_KINDS = ['bear1', 'bear2', 'joe', 'foundry', 'canyon', 'mercenary', 'other'];
+  /** chat_event_next, written the slow, plain way (every candidate from the first start on):
+   *  the earliest start that is still running or upcoming at `after` (ms); dur 0 = the next start. */
+  const eventNext = (e, after, dur = e.duration_s) => {
+    const first = Date.parse(e.first_at);
+    const end = (s) => s >= after || s + dur * 1000 > after;     // (as the SQL: at or after, or still running)
+    if (!e.every_s) return end(first) ? first : null;
+    const until = e.until_at ? Date.parse(e.until_at) : Infinity;
+    let best = null;
+    const last = Math.max(0, Math.ceil((after - first) / (e.every_s * 1000))) + 2;
+    for (let k = 0; k <= last; k++) {
+      for (const o of [0, ...e.extra_s]) {
+        const t = first + (k * e.every_s + o) * 1000;
+        if (end(t) && t <= until && (best === null || t < best)) best = t;
+      }
+    }
+    return best;
+  };
+  const cleanTitle = (v) => {
+    const t = String(v ?? '').replace(/[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g, '')
+      .replace(/[\u2611\u2705\u2713\u2714\u2716]/g, '').replace(/\s+/g, ' ').trim();
+    return t.slice(0, 40) || null;
+  };
+  const eventDay = (ms) => new Date(ms).toUTCString().slice(0, 3) + ' ' + new Date(ms).toISOString().slice(11, 16);
+  const eventRow = (e, now) => ({ id: e.id, kind: e.kind, title: e.title, first_at: e.first_at, every_s: e.every_s, extra_s: e.extra_s, duration_s: e.duration_s,
+    until_at: e.until_at, note: e.note, next_at: ((t) => (t === null ? null : new Date(t).toISOString()))(eventNext(e, now)), updated_at: e.updated_at, updated_by: e.updated_by });
+  /** Membership, group and rank for save/delete (same words as the database). */
+  const eventRights = (me, cid) => {
+    requireMember(me);
+    const c = db.convos.get(cid);
+    if (!c || !isMember(cid, me)) throw fail('You are not in this chat', '42501');
+    if (!c.is_group) throw fail('Events are only for groups', '22023');
+    if (rankIn(cid, me) < 4) throw fail(c.is_alliance ? 'Only R5/R4 can set events' : 'Only the group\'s owner or leaders can set events', '42501');
+    return c;
+  };
+  const eventHit = (me) => { if (!hit(db.eventHits, me, 30, 3600000)) throw fail('Up to 30 event changes an hour — try again later', '54000'); };
+  const evNames = (e, cid) => {            // the last editor's name — only while they are still a leader here
+    const p = e.updated_by ? db.profiles.get(e.updated_by) : null;
+    return p && rankIn(cid, p.id) >= 4 ? (p.display_name ?? p.username) : null;
+  };
+  /** A test helper: put an event straight into a group (no checks, no log). */
+  db.addEvent = (cid, e) => {
+    const row = { id: db.nextEventId++, conversation_id: cid, kind: 'other', title: 'Event', first_at: new Date(Math.floor(Date.now() / 300000) * 300000 + 3600000).toISOString(), every_s: null, extra_s: [], duration_s: 1800, until_at: null, note: null, created_by: null, updated_by: null, created_at: iso(), updated_at: iso(), ...e };
+    db.chatEvents.push(row);
+    return row.id;
+  };
+  Object.assign(RPC, {
+    group_events(me, { p_conversation }) {
+      requireMember(me);
+      const c = db.convos.get(p_conversation);
+      if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      if (!c.is_group) throw fail('Events are only for groups', '22023');
+      const now = Date.now();
+      return db.chatEvents.filter((e) => e.conversation_id === p_conversation).map((e) => ({ ...eventRow(e, now), updated_by_name: evNames(e, p_conversation) }))
+        .sort((a, b) => (a.next_at === null) - (b.next_at === null) || (a.next_at || '').localeCompare(b.next_at || '') || a.id - b.id).slice(0, 20)
+        .map(({ updated_by, ...r }) => ({ id: r.id, kind: r.kind, title: r.title, first_at: r.first_at, every_s: r.every_s, extra_s: r.extra_s, duration_s: r.duration_s, until_at: r.until_at, note: r.note, next_at: r.next_at, updated_at: r.updated_at, updated_by_name: r.updated_by_name }));
+    },
+    my_events(me) {
+      requireMember(me);
+      const now = Date.now();
+      return db.chatEvents.filter((e) => isMember(e.conversation_id, me)).map((e) => ({ e, r: eventRow(e, now), c: db.convos.get(e.conversation_id) }))
+        .filter((x) => x.r.next_at !== null)
+        .sort((a, b) => a.r.next_at.localeCompare(b.r.next_at) || a.e.id - b.e.id).slice(0, 50)
+        .map(({ r, c }) => ({ id: r.id, conversation_id: c.id, group_name: c.name, is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag ?? null, kind: r.kind, title: r.title, first_at: r.first_at, every_s: r.every_s, extra_s: r.extra_s, duration_s: r.duration_s, until_at: r.until_at, note: r.note, next_at: r.next_at }));
+    },
+    save_event(me, { p_conversation, p_id = null, p_kind, p_title, p_first_at, p_every_s = null, p_extra_s = [], p_duration_s, p_until_at = null, p_note = null }) {
+      eventRights(me, p_conversation);
+      if (!EV_KINDS.includes(p_kind)) throw fail('Unknown event type', '22023');
+      const title = cleanTitle(p_title);
+      if (!title) throw fail('Give the event a name', '22023');
+      const first = p_first_at ? Date.parse(p_first_at) : NaN;
+      if (!Number.isFinite(first) || Math.abs(first - Date.now()) > 400 * 86400000) throw fail('Pick a day within a year', '22023');
+      if ((first / 1000) % 300 !== 0) throw fail('Times go in 5-minute steps', '22023');
+      const every = p_every_s ?? null;
+      if (every !== null && !(Number.isInteger(every) && every >= 3600 && every <= 4838400 && every % 300 === 0)) throw fail('Pick how often it repeats', '22023');
+      const extra = [...new Set((p_extra_s || []).map(Number))].sort((a, b) => a - b);
+      if (every === null ? extra.length > 0 : (extra.length > 6 || extra.some((x) => !Number.isInteger(x) || x <= 0 || x >= every || x % 300 !== 0))) throw fail('Pick when it happens again', '22023');
+      const dur = p_duration_s;
+      if (!Number.isInteger(dur) || dur < 300 || dur > 43200 || dur % 60 !== 0) throw fail('Pick how long it lasts', '22023');
+      const until = p_until_at ?? null;
+      if (until !== null && !(Date.parse(until) > first)) throw fail('The end must be after the start', '22023');
+      const note = String(p_note ?? '').replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g, '').replace(/\s+/g, ' ').trim() || null;
+      if (note && note.length > 200) throw fail('Notes can be up to 200 characters', '22001');
+      const firstIso = new Date(first).toISOString();
+      const row = { kind: p_kind, title, first_at: firstIso, every_s: every, extra_s: extra, duration_s: dur, until_at: until === null ? null : new Date(Date.parse(until)).toISOString(), note };
+      const old = p_id ? db.chatEvents.find((e) => e.id === p_id && e.conversation_id === p_conversation) : null;
+      if (p_id && !old) throw fail('That event is gone', '22023');
+      if (old && ['kind', 'title', 'first_at', 'every_s', 'duration_s', 'until_at', 'note'].every((k) => old[k] === row[k]) && JSON.stringify(old.extra_s) === JSON.stringify(row.extra_s)) return old.id;
+      eventHit(me);
+      if (db.log.filter((x) => x.conversation_id === p_conversation && x.action === 'event' && Date.parse(x.created_at) > Date.now() - 86400000).length >= 60) {
+        throw fail('This group changed its events 60 times today — try again tomorrow', '54000');
+      }
+      let id;
+      if (old) { Object.assign(old, row, { updated_by: me, updated_at: iso() }); id = old.id; }
+      else {
+        if (db.chatEvents.filter((e) => e.conversation_id === p_conversation).length >= 20) throw fail('Up to 20 events per group', '54000');
+        id = db.addEvent(p_conversation, { ...row, created_by: me, updated_by: me });
+      }
+      logAction(p_conversation, me, 'event', null, `${old ? 'Changed' : 'Added'}: ${title} · ${eventDay(first)} UTC`);
+      return id;
+    },
+    delete_event(me, { p_id }) {
+      const e = db.chatEvents.find((x) => x.id === p_id);
+      if (!e) return;
+      eventRights(me, e.conversation_id);
+      eventHit(me);
+      db.chatEvents = db.chatEvents.filter((x) => x.id !== p_id);
+      logAction(e.conversation_id, me, 'event', null, `Removed: ${e.title}`);
+    },
+  });
+  db.eventNext = (e, after, dur) => eventNext(e, after, dur);
+
   function runOrError(fn) {
     try { return { data: fn() ?? null, error: null }; } catch (e) { return { data: null, error: { message: e.message, code: e.code, details: null, hint: null } }; }
   }
@@ -810,7 +928,7 @@
     db.calls.push({ uid, name, args });
     const injected = db.failNext.get(name);
     if (injected) { db.failNext.delete(name); throw fail(injected.message, injected.code || 'P0001'); }
-    const fn = noAnnounce && ANNOUNCE_FNS.has(name) ? null : RPC[name];
+    const fn = (noAnnounce && ANNOUNCE_FNS.has(name)) || (seed.noEvents && EVENT_FNS.has(name)) ? null : RPC[name];
     if (!fn) throw fail(`Could not find the function public.${name}`, 'PGRST202');
     if (!uid) throw fail(`permission denied for function ${name}`, '42501');
     return fn(uid, args || {});
@@ -1017,7 +1135,7 @@
   // seed.persist: keep the backend across page reloads in this tab ("the phone closed the app")
   const PERSIST = '__fakeChatDb';
   const MAPS = ['users', 'profiles', 'invites', 'convos'];
-  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log', 'joinRequests'];
+  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log', 'joinRequests', 'chatEvents'];
   let saved = null;
   if (seed.persist) {
     try { saved = JSON.parse(sessionStorage.getItem(PERSIST) || 'null'); } catch { saved = null; }

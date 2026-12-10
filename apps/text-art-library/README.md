@@ -95,6 +95,7 @@ apps/text-art-library/
 ├── README.md
 │
 ├── chat/                 # Frostline chat (browser side) — see "Chat" below
+├── tools/                # ☰ Game tools (no account): Game time & events — see "Chat" below
 ├── vendor/               # pinned third-party files (Supabase browser library)
 ├── supabase/             # chat backend: migrations/ (database) + functions/ (Edge Function)
 │
@@ -154,7 +155,7 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123 → wos129)
+## Chat (wos123 → wos130)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
@@ -299,6 +300,27 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     times. "Seen" means "opened the chat", not "read it" (the sheet says so). The sender, the announcer
     and anyone who joined later are not counted. It is worked out when asked (a snapshot that never
     updates by itself), so nobody can watch the count change. Members never see it.
+- **Wave 4, step 1 — Alliance events and ☰ Game tools** (wos130, `20261213000000_chat_events.sql`; research in
+  `docs/chat-wave4-research.md`; screens in `chat/chat-events.js` and `chat/chat-event-edit.js`):
+  - **Events.** The owner and leaders (R5/R4 in an alliance; also in ordinary groups) add, change and
+    remove a group's events: Bear Trap 1/2, Crazy Joe, Foundry, Canyon Clash, Mercenary, Other. The editor
+    asks "When is the next one?" (a UTC day and a time in 5-minute steps, with your own time live under it);
+    the repeat, how long it lasts and a note are optional. Joe and Canyon have **no repeat chosen for the
+    leader** ("Check in your game calendar"; the game's own rule is disputed). Each event is one *cycle*
+    (first start + repeat + "and again N later" + length), counted in plain seconds, so a clock change never
+    moves a game time. Every time is shown as "19:00 UTC · 20:00 your time (Thu)": UTC is always 24-hour,
+    your time follows the phone's own 12/24-hour setting. Limits: 20 events per group, 30 changes an hour
+    per person, 60 a day per group. No live signals, no push (reminders come in step 2).
+  - **On each event:** 📋 Copy for WoS (a plain line to paste in the game chat) and 📅 Add to calendar (a
+    `.ics` file; alarm chips 60/30/10, 10 ticked; "again" times are extra calendar events; calendar copies
+    never follow later changes). The group info page (ⓘ) has a "📅 Events" part with the next one; it hides
+    itself on a database without the update.
+  - **☰ → Game tools → 🕒 Game time & events** (`tools/`, works for everyone with no sign-in and loads no chat
+    or Supabase code): game time (UTC), your time and zone, countdowns to the daily reset and the new game week
+    (Monday 00:00 UTC), and a UTC ↔ my time converter. Members also see their groups' events, the next one on
+    top; a row opens the chat Events screen and Back (the "‹ Game time" link, or the phone's Back) returns to
+    the tool. The tool's code loads on the first tap (`tools/tools-boot.js` is the only part that loads with
+    the gallery). Tests: `tools.test.mjs`, `events.test.mjs`, `wos-time.test.mjs`.
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".

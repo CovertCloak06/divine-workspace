@@ -5,6 +5,8 @@
 import { ChatApi, loadLibrary, friendlyError, isAuthError, normInvite, USERNAME_RE, hasSavedSession } from './chat-api.js';
 import { h, clear, add, avatar, nameOf, shortTime, field, busy, rankOf, copyText } from './chat-dom.js';
 import { conversationScreen, conversationInfoScreen } from './chat-convo.js';
+import { eventsScreen } from './chat-events.js';
+import { resetEventData } from './chat-event-data.js';
 import { friendsScreen, newChatScreen, settingsScreen, shareScreen, adminScreen } from './chat-people.js';
 import { Outbox, drafts, recentArt } from './chat-store.js';
 import { joinScreen, joinConfirmScreen, waitingScreen, extractCode, allianceTitle } from './chat-alliance.js';
@@ -16,7 +18,7 @@ const JOIN_KEY = 'frostline:join';
 const JOIN_SCREENS = new Set(['join', 'join-confirm', 'loading', 'auth', 'problem']);
 function forgetJoinCode() { try { sessionStorage.removeItem(JOIN_KEY); } catch { /* blocked */ } }
 /** Chat screens the menu (☰) can open directly (chat/boot.js data-chat-go). */
-const MENU_SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info']);
+const MENU_SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info', 'events']);
 /** The one chat controller for this page. */
 export function ensureChat() {
   if (!instance) instance = new ChatApp();
@@ -62,6 +64,17 @@ export class ChatApp {
     window.addEventListener('popstate', () => this.onPopState());
   }
 
+  /** My events in all my groups, soonest first: [] when signed out, waiting, or the database
+   *  has no events yet; null when they could not be loaded (the Game time tool says so). */
+  async myEvents() {
+    try {
+      const api = await this.getApi();
+      if (!this.ready) { await api.init(); this.ready = true; this.publishState(); }
+      if (!this.me || this.me.pending) return [];
+      return await api.myEvents();
+    } catch (e) { return e?.code === 'PGRST202' ? [] : null; }
+  }
+
   /* ---------- the Supabase connection ---------- */
   getApi() {
     if (this.api) return Promise.resolve(this.api);
@@ -96,8 +109,9 @@ export class ChatApp {
   async open(opts = {}) {
     this.buildShell();
     if (opts.share) this.pendingShare = opts.share;
-    this.pendingScreen = MENU_SCREENS.has(opts.screen) ? { screen: opts.screen, id: opts.id || null } : null;
-    this.show({ fromMenu: !!opts.fromMenu });
+    // (returnTo: 'tool:time' — opened from a Game tool; Back there goes back to the tool)
+    this.pendingScreen = MENU_SCREENS.has(opts.screen) ? { screen: opts.screen, id: opts.id || null, returnTo: opts.returnTo || null } : null;
+    this.show({ fromMenu: !!opts.fromMenu, fromTool: !!opts.fromTool });
     if (opts.join) { this.pendingScreen = null; await this.openJoin(opts.join); return; }
     if (this.me && this.ready) {
       if (this.me.pending) { this.pendingScreen = null; this.reset(waitingScreen); return; }
@@ -143,6 +157,7 @@ export class ChatApp {
       case 'admin': if (this.me.is_admin) this.go(adminScreen); break;
       case 'alliance': if (p.id) this.go(conversationScreen, { id: p.id }); break;
       case 'alliance-info': if (p.id) this.go(conversationInfoScreen, { id: p.id }); break;
+      case 'events': if (p.id) this.go(eventsScreen, { id: p.id, returnTo: p.returnTo }); break;
       case 'code': this.askJoinCode(); break;
       default: break;
     }
@@ -282,9 +297,10 @@ export class ChatApp {
     }, true);
   }
 
-  show({ fromMenu = false } = {}) {
+  show({ fromMenu = false, fromTool = false } = {}) {
     if (this.isOpen()) return;
     this.lastFocus = document.activeElement;
+    if (fromTool) this.lastFocus = document.getElementById('hamburger');
     // opened from the menu, which closes (perhaps before chat finished loading): give
     // focus back to the menu button afterwards
     if (fromMenu || this.lastFocus?.closest?.('#themes-drawer')) this.lastFocus = document.getElementById('hamburger');
@@ -292,7 +308,8 @@ export class ChatApp {
     document.documentElement.classList.add('chat-open');
     requestAnimationFrame(() => this.el.classList.add('open'));
     if (!this.historyPushed) {
-      try { history.pushState({ frostlineChat: true }, ''); this.historyPushed = true; } catch { /* no history API */ }
+      // (from a Game tool: its history entry becomes chat's, so Back does not stack up)
+      try { history[fromTool ? 'replaceState' : 'pushState']({ frostlineChat: true }, ''); this.historyPushed = true; } catch { /* no history API */ }
     }
     const btn = document.getElementById('btn-chat');
     if (btn) btn.setAttribute('aria-expanded', 'true');
@@ -305,6 +322,8 @@ export class ChatApp {
     this.pendingScreen = null;
     forgetJoinCode();
     this.top()?.onHide?.({ closing: true });     // (the screen stays; opening chat again shows it)
+    const topS = this.top();
+    if (topS?.returnTo) { topS.returnTo = null; topS.onData?.('returnTo'); }   // no "‹ Game time" after a plain close
     this.el.classList.remove('open');
     this.el.hidden = true;
     document.documentElement.classList.remove('chat-open');
@@ -323,6 +342,7 @@ export class ChatApp {
     if (!this.isOpen() || !this.historyPushed) return;
     this.historyPushed = false;
     if (this.dialog) { this.dialog.cancel(); this.repush(); return; }
+    if (this.top()?.returnTo && this.leaveForTool({ popped: true })) return;
     if (this.stack.length > 1) { this.back(); this.repush(); return; }
     this.close({ fromHistory: true });
   }
@@ -344,8 +364,33 @@ export class ChatApp {
     return s;
   }
 
+  /** Opened from a Game tool ('tool:time'): chat closes and the tool opens again. popped:
+   *  the phone's Back already took chat's history entry; otherwise the tool reuses it. */
+  leaveForTool({ popped = false } = {}) {
+    const name = /^tool:([a-z]+)$/.exec(this.top()?.returnTo || '')?.[1];
+    const tools = window.FrostlineTools;
+    if (!name || !tools) return false;
+    const reuse = this.historyPushed && !popped;
+    const s = this.stack.pop();
+    s.onHide?.();
+    s.destroy?.();
+    this.render();
+    this.historyPushed = false;
+    this.close({ fromHistory: true });
+    tools.open(name, { reuseEntry: reuse });
+    return true;
+  }
+
   back() {
     if (this.dialog) { this.dialog.cancel(); return; }
+    if (this.top()?.returnTo && this.leaveForTool()) return;
+    // a screen with unsaved work (the event editor) asks before it lets you go
+    const ask = this.top()?.guard?.();
+    if (ask) {
+      const here = this.top();
+      this.confirm(ask, { ok: 'Leave', cancel: 'Keep editing', danger: true }).then((ok) => { if (ok && this.top() === here) { here.guard = null; this.back(); } });
+      return;
+    }
     if (this.stack.length <= 1) { this.close(); return; }
     const s = this.stack.pop();
     s.onHide?.();
@@ -646,6 +691,7 @@ export class ChatApp {
     this.gen.convos += 1;                    // anything still in flight is now stale
     this.gen.friends += 1;
     this.blockedSig = '';
+    resetEventData();                        // the next account sees only its own groups' events
     clearTimeout(this.timers.poll);
     this.updateBadge();
     if (this.isOpen()) this.reset(authScreen, { mode: 'signin', note });

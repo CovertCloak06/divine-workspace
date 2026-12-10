@@ -271,6 +271,19 @@ export class ChatApi extends EventTarget {
   announcements(conversationId) { return this.rpc('get_announcements', { p_conversation: conversationId }).then((r) => r || []); }
   /** R5/R4: who has opened the chat since a message was announced (names, never times). */
   announcementSeen(messageId) { return this.rpc('announcement_seen', { p_message: messageId }).then((r) => r || []); }
+  // ---- events (Wave 4 step 1) ----
+  /** A group's events with their next start (soonest first, up to 20). */
+  groupEvents(conversationId) { return this.rpc('group_events', { p_conversation: conversationId }).then((r) => r || []); }
+  /** My events in all my groups (soonest first, up to 50). */
+  myEvents() { return this.rpc('my_events').then((r) => r || []); }
+  /** R5/R4 (a group's owner or leaders): add (id null) or change an event. Resolves its id. */
+  saveEvent(conversationId, id, e) {
+    return this.rpc('save_event', {
+      p_conversation: conversationId, p_id: id || null, p_kind: e.kind, p_title: e.title, p_first_at: e.first_at,
+      p_every_s: e.every_s ?? null, p_extra_s: e.extra_s || [], p_duration_s: e.duration_s, p_until_at: e.until_at ?? null, p_note: e.note || null,
+    });
+  }
+  deleteEvent(id) { return this.rpc('delete_event', { p_id: id }); }
   /** The group's owner/R5: everyone may write (false), or only the owner and leaders (true). */
   setWhoCanWrite(conversationId, leadersOnly) {
     return this.rpc('set_who_can_write', { p_conversation: conversationId, p_leaders_only: !!leadersOnly });
