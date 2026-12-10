@@ -807,6 +807,113 @@ select public.send_message(:'wg', 'still numbered') as r8 \gset
 select t.ok((select seq > :wg_sig from public.get_messages(:'wg') where id = :r8), 'new messages still get new numbers');
 reset role;
 
+\echo '# wave 2, step 1: ranks (owner / leader / member), the group log'
+\set ro '00000000-0000-4000-8000-0000000000e1'
+\set rl '00000000-0000-4000-8000-0000000000e2'
+\set rm '00000000-0000-4000-8000-0000000000e3'
+\set rn '00000000-0000-4000-8000-0000000000e4'
+\set rx '00000000-0000-4000-8000-0000000000e5'
+insert into public.invites (code) values ('RANKS0A1'), ('RANKS0B1'), ('RANKS0C1'), ('RANKS0D1'), ('RANKS0E1');
+set role supabase_auth_admin;
+select t.signup(:'ro', 'r_owner', 'RANKS0A1', 'Olga');
+select t.signup(:'rl', 'r_lead', 'RANKS0B1', 'Leo');
+select t.signup(:'rm', 'r_mem', 'RANKS0C1', 'Mia');
+select t.signup(:'rn', 'r_new', 'RANKS0D1', 'Ned');
+select t.signup(:'rx', 'r_out', 'RANKS0E1');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(a, b), greatest(a, b), a, 'accepted'
+  from (values (:'ro'::uuid, :'rl'::uuid), (:'ro'::uuid, :'rm'::uuid), (:'rl'::uuid, :'rn'::uuid), (:'rl'::uuid, :'rx'::uuid)) f (a, b);
+
+select set_config('request.jwt.claim.sub', :'ro', false);
+set role authenticated;
+select public.create_group('Rank test', array[:'rl'::uuid, :'rm'::uuid]) as rg \gset
+select public.send_message(:'rg', 'owner speaking') as o1 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'rm', false);
+set role authenticated;
+select public.send_message(:'rg', 'member speaking') as m1 \gset
+select t.raises(format('select public.set_group_role(%L, %L, %L)', :'rg', :'rl', 'leader'), 'only the group''s owner', 'a member cannot hand out ranks');
+select t.raises(format('select public.add_group_members(%L, array[%L::uuid])', :'rg', :'rn'), 'owner or leaders', 'a member cannot add people');
+select t.raises(format('select public.delete_message(%s)', :o1), 'only delete your own', 'a member cannot delete someone else''s message');
+reset role;
+
+select set_config('request.jwt.claim.sub', :'ro', false);
+set role authenticated;
+select public.set_group_role(:'rg', :'rl', 'leader');
+select t.ok((select role = 'leader' from public.conversation_people(:'rg') where user_id = :'rl'::uuid), 'the owner makes someone a leader');
+select t.raises(format('select public.set_group_role(%L, %L, %L)', :'rg', :'ro', 'member'), 'own rank', 'nobody changes their own rank');
+select t.raises(format('select public.set_group_role(%L, %L, %L)', :'rg', :'rx', 'leader'), 'not in this group', 'only people in the group get a rank');
+select t.raises(format('select public.set_group_role(%L, %L, %L)', :'rg', :'rl', 'boss'), 'owner, leader or member', 'only the three ranks exist');
+reset role;
+
+select set_config('request.jwt.claim.sub', :'rl', false);
+set role authenticated;
+select public.add_group_members(:'rg', array[:'rn'::uuid]);
+select t.ok((select count(*) = 1 from public.conversation_people(:'rg') where user_id = :'rn'::uuid), 'a leader adds a friend to the group');
+select t.raises(format('select public.set_group_role(%L, %L, %L)', :'rg', :'rn', 'leader'), 'only the group''s owner', 'a leader cannot make leaders');
+select public.delete_message(:m1);
+select t.ok((select deleted_at is not null and body is null from public.get_messages(:'rg') where id = :m1), 'a leader deletes a member''s message');
+select t.raises(format('select public.delete_message(%s)', :o1), 'only delete your own', 'but never the owner''s');
+select t.raises(format('select public.remove_group_member(%L, %L)', :'rg', :'ro'), 'leader rank first', 'a leader cannot remove the owner');
+select public.remove_group_member(:'rg', :'rn');
+select t.ok((select count(*) = 0 from public.conversation_people(:'rg') where user_id = :'rn'::uuid), 'a leader removes a member');
+select t.ok((select count(*) >= 3 from public.group_log_list(:'rg')), 'leaders can read the group log');
+select t.ok((select detail = 'member speaking' and actor_username = 'r_lead' and target_username = 'r_mem'
+               from public.group_log_list(:'rg') where action = 'delete'), 'a leader''s delete keeps the text in the log, with who did it');
+select t.ok((select count(*) = 1 from public.group_log_list(:'rg') where action = 'add' and target_username = 'r_new'), 'adds are logged');
+select t.ok((select count(*) = 1 from public.group_log_list(:'rg') where action = 'remove' and target_username = 'r_new'), 'removals are logged');
+reset role;
+
+select set_config('request.jwt.claim.sub', :'rm', false);
+set role authenticated;
+select t.raises(format('select * from public.group_log_list(%L)', :'rg'), 'owner or leaders', 'members cannot read the log');
+select t.raises('select * from public.group_log', 'permission denied', 'nor the log table');
+reset role;
+
+-- a leader cannot touch another leader; the owner takes the rank away first
+select set_config('request.jwt.claim.sub', :'ro', false);
+set role authenticated;
+select public.set_group_role(:'rg', :'rm', 'leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'rl', false);
+set role authenticated;
+select public.send_message(:'rg', 'leader two speaking');
+reset role;
+select id as l2 from public.messages where body = 'leader two speaking' \gset
+select set_config('request.jwt.claim.sub', :'rm', false);
+set role authenticated;
+select t.raises(format('select public.delete_message(%s)', :l2), 'only delete your own', 'a leader cannot delete another leader''s message');
+select t.raises(format('select public.remove_group_member(%L, %L)', :'rg', :'rl'), 'leader rank first', 'nor remove another leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'ro', false);
+set role authenticated;
+select t.raises(format('select public.remove_group_member(%L, %L)', :'rg', :'rm'), 'leader rank first', 'even the owner takes the rank away before removing a leader');
+select public.set_group_role(:'rg', :'rm', 'member');
+select public.remove_group_member(:'rg', :'rm');
+select t.ok((select count(*) = 0 from public.conversation_people(:'rg') where user_id = :'rm'::uuid), 'then removes them');
+-- hand-over: exactly one owner, the old one becomes a leader
+select public.set_group_role(:'rg', :'rl', 'owner');
+select t.ok((select string_agg(role, ',' order by role) = 'leader,owner' from public.conversation_people(:'rg')), 'hand-over: the old owner becomes a leader');
+select t.ok((select user_id = :'rl'::uuid from public.conversation_people(:'rg') where role = 'owner'), 'and the new owner is who was chosen');
+select t.raises(format('select public.set_group_role(%L, %L, %L)', :'rg', :'rl', 'member'), 'only the group''s owner', 'the old owner has no owner powers left');
+reset role;
+select t.raises(format('update public.conversation_members set role = %L where conversation_id = %L', 'owner', :'rg'), 'duplicate key', 'the database never allows two owners');
+select t.ok((select count(*) = 1 from public.group_log where conversation_id = :'rg' and action = 'handover'), 'the hand-over is logged');
+-- a removed account's messages can be cleaned up by leaders
+select set_config('request.jwt.claim.sub', :'rl', false);
+set role authenticated;
+select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete(bigint)', 'execute'), 'members cannot call the delete helper directly');
+select t.ok(not has_function_privilege('authenticated', 'public.chat_log(uuid,uuid,text,uuid,text)', 'execute'), 'or write the log');
+reset role;
+-- admins can read any group's log (for escalations), without being in it
+update public.profiles set is_admin = true where id = :'rx';
+select set_config('request.jwt.claim.sub', :'rx', false);
+set role authenticated;
+select t.ok((select count(*) >= 5 from public.group_log_list(:'rg')), 'a site admin can read a group''s log');
+reset role;
+update public.profiles set is_admin = false where id = :'rx';
+
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');
 select t.ok(not has_function_privilege('anon', 'public.get_message_changes(uuid,bigint,integer)', 'execute'), 'anon cannot read changes');
