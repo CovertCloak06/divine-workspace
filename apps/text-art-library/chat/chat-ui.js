@@ -6,6 +6,7 @@ import { ChatApi, loadLibrary, friendlyError, isAuthError, normInvite, USERNAME_
 import { h, clear, add, avatar, nameOf, shortTime, field, busy, rankOf, copyText } from './chat-dom.js';
 import { conversationScreen, conversationInfoScreen } from './chat-convo.js';
 import { eventsScreen } from './chat-events.js';
+import { resetEventData } from './chat-event-data.js';
 import { friendsScreen, newChatScreen, settingsScreen, shareScreen, adminScreen } from './chat-people.js';
 import { Outbox, drafts, recentArt } from './chat-store.js';
 import { joinScreen, joinConfirmScreen, waitingScreen, extractCode, allianceTitle } from './chat-alliance.js';
@@ -63,15 +64,15 @@ export class ChatApp {
     window.addEventListener('popstate', () => this.onPopState());
   }
 
-  /** My events in all my groups, soonest first ([] when signed out, waiting, or on any
-   *  error: the Game time tool then simply has none to show). */
+  /** My events in all my groups, soonest first: [] when signed out, waiting, or the database
+   *  has no events yet; null when they could not be loaded (the Game time tool says so). */
   async myEvents() {
     try {
       const api = await this.getApi();
       if (!this.ready) { await api.init(); this.ready = true; this.publishState(); }
       if (!this.me || this.me.pending) return [];
       return await api.myEvents();
-    } catch { return []; }
+    } catch (e) { return e?.code === 'PGRST202' ? [] : null; }
   }
 
   /* ---------- the Supabase connection ---------- */
@@ -690,6 +691,7 @@ export class ChatApp {
     this.gen.convos += 1;                    // anything still in flight is now stale
     this.gen.friends += 1;
     this.blockedSig = '';
+    resetEventData();                        // the next account sees only its own groups' events
     clearTimeout(this.timers.poll);
     this.updateBadge();
     if (this.isOpen()) this.reset(authScreen, { mode: 'signin', note });

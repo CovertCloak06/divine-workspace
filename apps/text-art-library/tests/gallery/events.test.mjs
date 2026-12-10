@@ -324,6 +324,98 @@ siteSuite('events', (env) => {
     assert.deepEqual(errors, []);
   });
 
+  test('Change on a Joe event whose next start is the "again 2 days later" one: the MAIN series is pre-selected, an unchanged Save writes nothing, a note change keeps the schedule', async () => {
+    const { page, errors } = await eventsApp(env);
+    const gid = await makeAlliance(page);
+    // Tue 8 Dec 19:00, every 2 weeks, again 2 days later: the next start is the extra one (Thu 10 Dec)
+    await addEvent(page, gid, { kind: 'joe', title: 'Crazy Joe', first_at: '2026-12-08T19:00:00.000Z', every_s: 1209600, extra_s: [172800] });
+    const times = () => page.$$eval('.ev-preview .ev-when', (t) => t.map((x) => x.textContent));
+    const change = async () => {
+      await page.click(`${card('Crazy Joe')} button:has-text("✎ Change")`);
+      await page.waitForSelector('.ev-edit');
+    };
+    await openEvents(page);
+    await change();
+    assert.equal(await checked(page, 'Tue 22 Dec'), 'true', 'the next start of the main series, not the extra one');
+    assert.equal(await checked(page, 'Today · Thu 10 Dec'), 'false');
+    assert.equal(await page.inputValue('select[aria-label="Hour (UTC)"]'), '19');
+    assert.equal(await page.isChecked('.ev-edit .chat-check input'), true, '"and again 2 days later" stays ticked');
+    assert.deepEqual(await times(), [
+      'Thu 10 Dec · 19:00 UTC · 20:00 your time', 'Tue 22 Dec · 19:00 UTC · 20:00 your time', 'Thu 24 Dec · 19:00 UTC · 20:00 your time',
+    ], 'the times the event really has, the extra one first');
+    // Save with nothing changed: the database is asked, but nothing moves and nothing is logged
+    await page.click('.ev-edit button:text-is("Save")');
+    await toastIs(page, 'Saved');
+    await page.waitForSelector('.chat-panel[data-screen=events]');
+    let [ev] = await stored(page);
+    assert.equal(ev.first_at, '2026-12-08T19:00:00.000Z', 'an unchanged save keeps the first time');
+    assert.deepEqual(await logged(page, gid), [], 'and writes no log line');
+    // only the note changes: the schedule stays Tue + Thu
+    await change();
+    await page.fill('.ev-edit textarea', 'Bring healers');
+    await page.click('.ev-edit button:text-is("Save")');
+    await toastIs(page, 'Saved');
+    await page.waitForSelector('.chat-panel[data-screen=events]');
+    [ev] = await stored(page);
+    assert.deepEqual({ first_at: ev.first_at, every_s: ev.every_s, extra_s: ev.extra_s, note: ev.note },
+      { first_at: '2026-12-08T19:00:00.000Z', every_s: 1209600, extra_s: [172800], note: 'Bring healers' });
+    assert.equal((await logged(page, gid)).length, 1);
+    // moving the time does move the series (from the chosen main start)
+    await change();
+    await page.selectOption('select[aria-label="Hour (UTC)"]', '20');
+    assert.deepEqual(await times(), [
+      'Tue 22 Dec · 20:00 UTC · 21:00 your time', 'Thu 24 Dec · 20:00 UTC · 21:00 your time', 'Tue 5 Jan · 20:00 UTC · 21:00 your time',
+    ]);
+    await page.click('.ev-edit button:text-is("Save")');
+    await toastIs(page, 'Saved');
+    [ev] = await stored(page);
+    assert.equal(ev.first_at, '2026-12-22T20:00:00.000Z');
+    assert.deepEqual(ev.extra_s, [172800]);
+    assert.deepEqual(errors, []);
+  });
+
+  test('a series older than a year sends its next start (the database takes start times within 400 days only); the Group log says "changed the events"', async () => {
+    const { page, errors } = await eventsApp(env);
+    const gid = await makeAlliance(page);
+    await addEvent(page, gid, { first_at: '2025-11-01T19:00:00.000Z', every_s: 172800 });     // every 2 days since 1 Nov 2025
+    await openEvents(page);
+    await page.click(`${card('Bear Trap 1')} button:has-text("✎ Change")`);
+    await page.waitForSelector('.ev-edit');
+    await page.fill('.ev-edit textarea', 'Rally at 18:55');
+    await page.click('.ev-edit button:text-is("Save")');
+    await toastIs(page, 'Saved');
+    await page.waitForSelector('.chat-panel[data-screen=events]');
+    const [ev] = await stored(page);
+    assert.equal(ev.first_at, '2026-12-10T19:00:00.000Z', 'the next start of the same series (1 Nov 2025 + 2-day steps)');
+    assert.equal(ev.note, 'Rally at 18:55');
+    // the Group log line for it
+    await page.click('.chat-back');
+    await page.waitForSelector('.chat-panel[data-screen=convo-info]');
+    await page.click('.chat-panel button:has-text("📜 Group log")');
+    await page.waitForSelector('.chat-log-row:has-text("You changed the events")');
+    assert.match(await page.textContent('.chat-log-row:has-text("You changed the events") .chat-log-detail'), /^Changed: Bear Trap 1 · /);
+    assert.equal(await page.locator('.chat-log-row:has-text("Removed member")').count(), 0);
+    assert.deepEqual(errors, []);
+  });
+
+  test('the Game time tool tells "could not load" apart from "no events"', async () => {
+    const { page, errors } = await eventsApp(env, { as: 'bob' });
+    const gid = await makeAlliance(page);
+    await addEvent(page, gid);
+    await backend(page, () => window.__fakeChat.failNext.set('my_events', { message: 'Failed to fetch', code: '08006' }));
+    await page.click('#hamburger');
+    await page.click('#drawer-time-btn');
+    await page.waitForSelector('.wt-card:has-text("Couldn’t load your alliance’s events. Check your connection and open this again.")');
+    assert.equal(await page.locator('.wt-card:has-text("No events yet")').count(), 0, 'not told there are none');
+    // opened again: they load
+    await page.click('#tool-overlay .tool-close');
+    await page.waitForSelector('#tool-overlay', { state: 'hidden' });
+    await page.click('#hamburger');
+    await page.click('#drawer-time-btn');
+    await page.waitForSelector('#tool-overlay.open .wt-event:has-text("Bear Trap 1")');
+    assert.deepEqual(errors, []);
+  });
+
   test('Back from the editor asks "Leave without saving?" only when something changed', async () => {
     const { page, errors } = await eventsApp(env);
     await makeAlliance(page);

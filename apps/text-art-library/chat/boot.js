@@ -152,8 +152,8 @@ window.FrostlineChat = {
   }),
   /** This device has a saved chat login (the Game time tool shows "Your alliance's events"). */
   hasAccount: () => hasSavedSession(),
-  /** My events in all my groups, soonest first; [] when signed out or on any error. */
-  myEvents: () => (hasSavedSession() ? loadUi().then((c) => c.myEvents()).catch(() => []) : Promise.resolve([])),
+  /** My events in all my groups, soonest first; [] when signed out, null when they could not be loaded. */
+  myEvents: () => (hasSavedSession() ? loadUi().then((c) => c.myEvents()).catch(() => null) : Promise.resolve([])),
   /** An alliance join link / code: the join screen (or one tap, when signed in). */
   join: (code) => open({ join: code }),
   /** art: { id, title, art } — opens chat on "Send to…" for that piece. */

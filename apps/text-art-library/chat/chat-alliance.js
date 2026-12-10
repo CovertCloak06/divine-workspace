@@ -435,6 +435,7 @@ const LOG_WORDS = {
   link_stop: (a) => `${a} stopped the join link`,
   start: (a) => `${a} started the alliance`,
   writers: (a) => `${a} changed who can write`,
+  event: (a) => `${a} changed the events`,
 };
 
 export function groupLogSheet(app, convoId) {
@@ -458,7 +459,7 @@ export function groupLogSheet(app, convoId) {
       body: [
         h('div', { class: 'chat-sheet-head' }, h('h3', { class: 'chat-sheet-title', text: 'Group log' }),
           h('button', { class: 'chat-icon-btn chat-sheet-close', type: 'button', 'aria-label': 'Close', onclick: () => done(null) }, h('span', { 'aria-hidden': 'true', text: '×' }))),
-        h('p', { class: 'chat-dim', text: 'Who added, removed, let in, promoted, deleted or changed who can write — the last 90 days. Only the owner/R5, leaders/R4 and Frostline admins see this.' }),
+        h('p', { class: 'chat-dim', text: 'Who added, removed, let in, promoted, deleted, changed who can write or changed the events — the last 90 days. Only the owner/R5, leaders/R4 and Frostline admins see this.' }),
         list,
       ],
     };

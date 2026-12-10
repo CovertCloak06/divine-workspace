@@ -268,7 +268,7 @@ siteSuite('announcements', (env) => {
     await page.click('.chat-panel button:has-text("📜 Group log")');
     await page.waitForSelector('.chat-log-row:has-text("You changed who can write")');
     assert.equal(await page.textContent('.chat-log-row:has-text("You changed who can write") .chat-log-detail'), 'Only the owner and leaders can write');
-    assert.match(await page.textContent('.chat-sheet'), /deleted or changed who can write — the last 90 days/);
+    assert.match(await page.textContent('.chat-sheet'), /deleted, changed who can write or changed the events — the last 90 days/);
     await closeSheet(page);
     await page.click('.chat-back');
     await page.waitForSelector('.chat-panel[data-screen=conversation]');

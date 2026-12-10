@@ -103,8 +103,13 @@ export function mount(body, ctx) {
   async function loadEvents() {
     events.append(card('Your alliance’s events', el('p', { class: 'wt-dim', text: 'Loading…' })));
     let list = [];
-    try { list = await (window.FrostlineChat?.myEvents?.() ?? []); } catch { list = []; }
+    try { list = await (window.FrostlineChat?.myEvents?.() ?? []); } catch { list = null; }
     if (!events.isConnected) return;
+    if (!Array.isArray(list)) {                           // could not load: not the same as "none"
+      events.textContent = '';
+      events.append(card('Your alliance’s events', el('p', { class: 'wt-dim', role: 'status', text: 'Couldn’t load your alliance’s events. Check your connection and open this again.' })));
+      return;
+    }
     const now = Date.now();
     rows = list.map((ev) => ({ ev, s: nextStart(ev, now) })).filter((r) => r.s !== null).sort((a, b) => a.s - b.s)
       .map((r) => ({ ev: r.ev, when: el('span', { class: 'wt-ev-when' }), left: el('span', { class: 'wt-ev-left' }) }));

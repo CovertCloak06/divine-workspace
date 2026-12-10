@@ -29,8 +29,14 @@ export function eventEditScreen(app, { id, event = null }) {
     st.kind = kind;
     if (!editing) { st.every = p.needsRepeat ? undefined : p.every; st.duration = p.duration; st.extra = []; }
   };
+  // Editing: "When is the next one?" shows the next start of the MAIN series only — never an
+  // extra start ("and again 2 days later"), which would shift the whole schedule on save.
+  // Saved with the time and repeat untouched, the original first time is sent back as it was,
+  // so an unchanged save costs nothing and writes no log line.
+  let baseStart = null;
   if (editing) {
-    const start = nextStart(event, Date.now()) ?? Date.parse(event.first_at);
+    const start = nextStart({ ...event, extra_s: [] }, Date.now()) ?? Date.parse(event.first_at);
+    baseStart = start;
     const d = new Date(start);
     Object.assign(st, { dayMs: Math.floor(start / DAY) * DAY, hour: d.getUTCHours(), minute: d.getUTCMinutes(), every: event.every_s ?? null, extra: [...(event.extra_s || [])], duration: event.duration_s });
     st.other = !days.includes(st.dayMs);
@@ -41,6 +47,11 @@ export function eventEditScreen(app, { id, event = null }) {
   let slotKind = null;
 
   const firstMs = () => (st.hour === null ? null : (st.dayMs ?? today) + st.hour * HOUR + st.minute * MIN);
+  // Time and repeat untouched: the series stays as it was (its own first time is sent back;
+  // one older than a year sends its next start instead — the database takes start times
+  // within 400 days only, and both give the same times).
+  const sameSeries = (f) => editing && f === baseStart && st.every === (event.every_s ?? null)
+    && Math.abs(Date.parse(event.first_at) - Date.now()) < 365 * DAY;
   function problem() {
     if (!st.title.trim()) return 'Give the event a name';
     if (st.dayMs === null) return 'Pick the day';
@@ -143,7 +154,10 @@ export function eventEditScreen(app, { id, event = null }) {
     // "Next 3 times"
     preview.replaceChildren();
     if (f !== null && st.dayMs !== null && st.every !== undefined) {
-      const list = nextStarts({ first_at: f, every_s: st.every, extra_s: st.extra, duration_s: st.duration, until_at: event?.until_at ?? null }, f, 3);
+      // the times the saved series will really have, from now (an extra start that comes
+      // before the next main one shows first)
+      const first = sameSeries(f) ? Date.parse(event.first_at) : f;
+      const list = nextStarts({ first_at: first, every_s: st.every, extra_s: st.extra, duration_s: st.duration, until_at: event?.until_at ?? null }, Math.min(f, Date.now()), 3);
       preview.append(h('div', { class: 'chat-field-label', text: 'Next 3 times' }), ...list.map((t) => h('p', { class: 'ev-when', text: whenLine(t) })));
     }
     const bad = problem();
@@ -157,8 +171,9 @@ export function eventEditScreen(app, { id, event = null }) {
     saving = true;
     refresh();
     try {
+      const f = firstMs();
       await api.saveEvent(id, event?.id, {
-        kind: st.kind, title: st.title.trim(), first_at: new Date(firstMs()).toISOString(), every_s: st.every,
+        kind: st.kind, title: st.title.trim(), first_at: sameSeries(f) ? event.first_at : new Date(f).toISOString(), every_s: st.every,
         extra_s: st.every === null ? [] : st.extra, duration_s: st.duration, until_at: event?.until_at ?? null, note: st.note.trim() || null,
       });
       forgetEvents(id);
