@@ -1840,6 +1840,29 @@ select t.ok((select md5(string_agg(id || ':' || seq || ':' || announced_at, ',' 
             'their change numbers and times are unchanged');
 select t.ok((select seq = :gs_before from public.chat_signals where conversation_id = :'ang'), 'removing an announcer floods no signals');
 
+-- a leader can undo an announcement whose announcer is gone, or has lost their rank
+select split_part(:'lids', ',', 1)::bigint as gone1 \gset
+select set_config('request.jwt.claim.sub', :'an4b', false);
+set role authenticated;
+select public.announce_message(:gone1, false);
+reset role;
+select t.ok((select announced_at is null and announced_by is null from public.messages where id = :gone1),
+            'a leader can undo an announcement whose announcer''s account is gone');
+set role authenticated;
+select public.announce_message(:mm1);
+reset role;
+select set_config('request.jwt.claim.sub', :'an5', false);
+set role authenticated;
+select public.set_group_role(:'ang', :'an4b', 'member');
+select public.set_group_role(:'ang', :'anm', 'leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'anm', false);
+set role authenticated;
+select public.announce_message(:mm1, false);
+reset role;
+select t.ok((select announced_at is null from public.messages where id = :mm1),
+            'a leader can undo the announcement of someone who has lost their leader rank');
+
 -- structure and privileges
 select t.ok((select count(*) = 2 from pg_indexes where schemaname = 'public' and indexname in ('messages_announced_idx', 'messages_announced_by_idx')),
             'the announcement indexes exist');

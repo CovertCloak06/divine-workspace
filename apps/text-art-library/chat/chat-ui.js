@@ -697,7 +697,7 @@ export class ChatApp {
   /** An announcement for WoS: its text exactly as written (plain spaces, so it still wraps
    *  in the game) — no 📣 header, no "Announced by". Art alone is copied the art way. */
   async copyForWos(m, btn) {
-    if (true) { await this.copyArtForWos(m, btn); return; }
+    if (!m.body) { await this.copyArtForWos(m, btn); return; }
     await copyText(m.body);
     this.toast('Copied — paste it in WoS');
   }

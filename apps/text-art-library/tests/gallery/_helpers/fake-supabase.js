@@ -145,11 +145,12 @@
     if (listChanged) db.msgSeq[m.conversation_id] = m.seq;
     emit('chat_signals', 'UPDATE', { conversation_id: m.conversation_id, seq: m.seq, msg_seq: db.msgSeq[m.conversation_id] || 0, changed_at: iso() });
   }
-  const withNames = (m) => { const p = db.profiles.get(m.sender_id); return { ...m, sender_username: p ? p.username : null, sender_display_name: p ? p.display_name : null }; };
   const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🙏'];
-  /** A message the way get_messages shows it (chat_decorate in the database). */
+  /** A message the way get_messages shows it (chat_decorate in the database): exactly its
+   *  columns, in its order — no conversation_id; and on the database before the
+   *  announcements update, no announced_at / announced_by at all. */
   function decorate(m, me) {
-    const base = withNames(m);
+    const p = db.profiles.get(m.sender_id);
     const r = m.reply_to ? db.messages.find((x) => x.id === m.reply_to) : null;
     const rp = r ? db.profiles.get(r.sender_id) : null;
     const groups = new Map();
@@ -160,8 +161,11 @@
       g.n += 1;
       if (q.user_id === me) g.me = true;
     }
-    return {
-      ...base,
+    const row = {
+      id: m.id, seq: m.seq, sender_id: m.sender_id,
+      sender_username: p ? p.username : null, sender_display_name: p ? p.display_name : null,
+      body: m.body, art_id: m.art_id, art_title: m.art_title, art_text: m.art_text,
+      created_at: m.created_at, deleted_at: m.deleted_at || null,
       reply_to: m.reply_to || null,
       reply_sender_id: r ? r.sender_id : null,
       reply_sender_name: rp ? (rp.display_name || rp.username) : null,
@@ -172,8 +176,9 @@
       pinned_by: m.pinned_by || null,
       reactions: [...groups.values()],
       client_id: m.sender_id === me ? (m.client_id || null) : null,
-      ...(noAnnounce ? {} : { announced_at: m.announced_at || null, announced_by: m.announced_by || null }),
     };
+    if (!noAnnounce) Object.assign(row, { announced_at: m.announced_at || null, announced_by: m.announced_by || null });
+    return row;
   }
   const canWrite = (cid, me) => {
     const c = db.convos.get(cid);
@@ -536,7 +541,7 @@
           && x.sender_id !== me && x.announced_by !== me && !iBlockedThem(me, x.sender_id)) : [];
         // for you, in groups: mentions of you and replies to you, plus new announcements — each message once
         const forMe = c.is_group
-          ? new Set([...unread.filter((x) => (x.mentions || []).includes(me) || db.messages.some((r) => r.id === x.reply_to && r.sender_id === me)).map((x) => x.id),
+          ? new Set([...unread.filter((x) => (x.mentions || []).includes(me) || db.messages.some((r) => r.id === x.reply_to && r.sender_id === me && !r.deleted_at)).map((x) => x.id),
             ...news.map((x) => x.id)]).size
           : unread.length;
         const announced = msgs.filter((x) => x.announced_at && !x.deleted_at).map((x) => x.announced_at).sort();
@@ -998,6 +1003,7 @@
       // like the foreign keys (on delete set null): nothing is renumbered, no signal goes out
       for (const m of db.messages) {
         if (m.sender_id === target) m.sender_id = null;
+        if (m.pinned_by === target) m.pinned_by = null;
         if (m.announced_by === target) m.announced_by = null;
       }
       db.profiles.delete(target);
