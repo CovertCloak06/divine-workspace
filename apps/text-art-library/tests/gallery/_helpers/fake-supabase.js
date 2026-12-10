@@ -36,6 +36,9 @@
   const friendship = (a, b) => { const [x, y] = pair(a, b); return db.friendships.find((f) => f.a === x && f.b === y) || null; };
   const areFriends = (a, b) => friendship(a, b)?.status === 'accepted';
   const blockedBetween = (a, b) => db.blocks.some((k) => (k.blocker === a && k.blocked === b) || (k.blocker === b && k.blocked === a));
+  const iBlockedThem = (me, u) => db.blocks.some((k) => k.blocker === me && k.blocked === u);
+  /** Deleting a message refreshes the replies that quote it (new change numbers). */
+  const touchReplies = (id) => { for (const r of db.messages) if (r.reply_to === id && !r.deleted_at) touch(r); };
   const isMember = (cid, uid) => db.members.some((m) => m.conversation_id === cid && m.user_id === uid);
   const membersOf = (cid) => db.members.filter((m) => m.conversation_id === cid);
   const isAdmin = (uid) => !!db.profiles.get(uid)?.is_admin;
@@ -71,7 +74,8 @@
     const r = m.reply_to ? db.messages.find((x) => x.id === m.reply_to) : null;
     const rp = r ? db.profiles.get(r.sender_id) : null;
     const groups = new Map();
-    for (const q of db.reactions.filter((x) => x.message_id === m.id).sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+    const iBlocked = (u) => db.blocks.some((k) => k.blocker === me && k.blocked === u);
+    for (const q of db.reactions.filter((x) => x.message_id === m.id && !iBlocked(x.user_id)).sort((a, b) => a.created_at.localeCompare(b.created_at))) {
       if (!groups.has(q.emoji)) groups.set(q.emoji, { e: q.emoji, n: 0, me: false });
       const g = groups.get(q.emoji);
       g.n += 1;
@@ -289,9 +293,9 @@
           member_count: membersOf(c.id).length, last_message_at: c.last_message_at,
           last_preview: last ? (last.deleted_at ? 'Message deleted' : last.body === null ? `Shared art: ${last.art_title || 'untitled'}` : last.body.slice(0, 120)) : null,
           last_sender: last ? last.sender_id : null,
-          unread: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at).length,
+          unread: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at && !iBlockedThem(me, x.sender_id)).length,
           my_role: mine.role, created_at: c.created_at,
-          for_me: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at
+          for_me: msgs.filter((x) => x.created_at > mine.last_read_at && x.sender_id !== me && !x.deleted_at && !iBlockedThem(me, x.sender_id)
             && (!c.is_group || (x.mentions || []).includes(me) || db.messages.some((r) => r.id === x.reply_to && r.sender_id === me))).length,
           my_last_read_at: mine.last_read_at,
           pin_count: msgs.filter((x) => x.pinned_at && !x.deleted_at).length,
@@ -399,6 +403,7 @@
       Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
       db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
       touch(m);
+      touchReplies(m.id);
     },
     mark_read(me, { p_conversation }) {
       requireMember(me);
@@ -461,6 +466,7 @@
         Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null });
         db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
         touch(m);
+        touchReplies(m.id);
       }
     },
   };

@@ -914,6 +914,68 @@ select t.ok((select count(*) >= 5 from public.group_log_list(:'rg')), 'a site ad
 reset role;
 update public.profiles set is_admin = false where id = :'rx';
 
+\echo '# wave 1 review fixes'
+\set ba '00000000-0000-4000-8000-0000000000f1'
+\set bb '00000000-0000-4000-8000-0000000000f2'
+\set bc '00000000-0000-4000-8000-0000000000f3'
+insert into public.invites (code) values ('FIXES0A1'), ('FIXES0B1'), ('FIXES0C1');
+set role supabase_auth_admin;
+select t.signup(:'ba', 'f_ann', 'FIXES0A1');
+select t.signup(:'bb', 'f_bob', 'FIXES0B1');
+select t.signup(:'bc', 'f_cat', 'FIXES0C1');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(a, b), greatest(a, b), a, 'accepted'
+  from (values (:'bc'::uuid, :'ba'::uuid), (:'bc'::uuid, :'bb'::uuid)) f (a, b);
+select set_config('request.jwt.claim.sub', :'bc', false);
+set role authenticated;
+select public.create_group('Fix test', array[:'ba'::uuid, :'bb'::uuid]) as fg \gset
+reset role;
+-- deleting a message refreshes the replies that quote it
+select set_config('request.jwt.claim.sub', :'ba', false);
+set role authenticated;
+select public.send_message(:'fg', 'original text') as orig \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'bb', false);
+set role authenticated;
+select public.send_message(:'fg', 'my answer', p_reply_to => :orig) as ans \gset
+select seq as ans_seq from public.get_messages(:'fg') where id = :ans \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'ba', false);
+set role authenticated;
+select public.delete_message(:orig);
+select t.ok((select seq > :ans_seq and reply_deleted and reply_preview is null from public.get_messages(:'fg') where id = :ans),
+            'deleting a message gives its replies a new change number, so phones drop the quoted text');
+select t.ok((select count(*) = 1 from public.get_message_changes(:'fg', :ans_seq) where id = :ans), 'and the reply comes back as a change');
+-- people you blocked do not light your badge, count as unread, or show their reactions to you
+select public.send_message(:'fg', 'ann says hi') as hi \gset
+select public.block_user(:'bb');
+select public.mark_read(:'fg');
+reset role;
+select set_config('request.jwt.claim.sub', :'bb', false);
+set role authenticated;
+select public.send_message(:'fg', '@f_ann look at me', p_reply_to => :hi);
+select public.react(:hi, '😂');
+reset role;
+select set_config('request.jwt.claim.sub', :'bc', false);
+set role authenticated;
+select public.react(:hi, '👍');
+reset role;
+select set_config('request.jwt.claim.sub', :'ba', false);
+set role authenticated;
+select t.ok((select for_me = 0 and unread = 0 from public.my_conversations() where id = :'fg'::uuid),
+            'a blocked member''s @mention and reply do not count for you (or as unread)');
+select t.ok((select reactions = '[{"e":"👍","n":1,"me":false}]'::jsonb from public.get_messages(:'fg') where id = :hi),
+            'and their reactions are not shown to you (other people''s still are)');
+reset role;
+select set_config('request.jwt.claim.sub', :'bc', false);
+set role authenticated;
+select t.ok((select jsonb_array_length(reactions) = 2 from public.get_messages(:'fg') where id = :hi), 'people who did not block them still see both reactions');
+select t.ok((select for_me = 0 and unread >= 1 from public.my_conversations() where id = :'fg'::uuid), 'and their messages still count as unread for others');
+reset role;
+-- the unread count uses an index on (chat, time)
+select t.ok(exists (select 1 from pg_indexes where indexname = 'messages_conversation_created_idx'), 'unread counting has its index');
+
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');
 select t.ok(not has_function_privilege('anon', 'public.get_message_changes(uuid,bigint,integer)', 'execute'), 'anon cannot read changes');

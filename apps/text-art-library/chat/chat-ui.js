@@ -55,7 +55,15 @@ export class ChatApp {
         const api = new ChatApi({ lib });
         api.addEventListener('signal', (e) => this.onSignal(e.detail));
         api.addEventListener('event', (e) => this.onLiveEvent(e.detail));
-        api.addEventListener('live', () => this.schedulePolls());
+        api.addEventListener('live', (e) => {
+          // (re)connected: anything sent while the connection was being set up is fetched now
+          if (e.detail && this.me) {
+            const s = this.isOpen() ? this.top() : null;
+            s?.poll?.()?.catch?.(() => {});
+            this.debounce('convos', () => this.refreshConvos(), 0);
+          }
+          this.schedulePolls();
+        });
         api.addEventListener('signed-out', () => this.onSignedOut({ note: 'You were signed out. Sign in again to keep chatting.' }));
         api.addEventListener('auth-problem', () => this.onAuthProblem());
         this.api = api;
@@ -147,6 +155,9 @@ export class ChatApp {
     // e.g. closing the picture view underneath — does not fire as well).
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || !this.isOpen()) return;
+      if (e.isComposing) return;   // the keyboard's own composing comes first
+      // the message box closes its @mention suggestions itself (and stops the key there)
+      if (e.target?.closest?.('.cm-compose-wrap')?.querySelector('.cm-mentions:not([hidden])')) return;
       e.stopImmediatePropagation();
       e.preventDefault();
       if (this.dialog) this.dialog.cancel();
@@ -369,14 +380,28 @@ export class ChatApp {
     this.timers[key] = setTimeout(fn, ms);
   }
 
+  /** Run fn at most once per `ms` (later calls in the window ride along with the first). */
+  throttle(key, fn, ms) {
+    if (this.timers[key]) return;
+    this.timers[key] = setTimeout(() => { this.timers[key] = null; fn(); }, ms);
+  }
+
   /* ---------- live updates + polling fallback ---------- */
   /** A chat changed (new, deleted or edited messages): the open conversation fetches just
    *  the changes; the chats list refreshes shortly after. */
   onSignal(sig) {
     if (!sig || !this.me) return;
-    const s = this.top();
-    if (s && s.convoId === sig.conversation_id && s.onSignal) s.onSignal(Number(sig.seq));
-    this.debounce('convos', () => this.refreshConvos(), 400);
+    const s = this.isOpen() && !document.hidden ? this.top() : null;
+    if (s && s.convoId === sig.conversation_id && s.onSignal) {
+      // the open chat fetches just its changes; the chats list catches up when you go back
+      s.onSignal(Number(sig.seq));
+      this.convosStale = true;
+      return;
+    }
+    // the list (and the badge) catch up shortly — at most once every 2 s while chat is
+    // closed, so a busy chat doesn't refetch it on every message (and never starves it)
+    if (this.isOpen()) this.debounce('convos', () => this.refreshConvos(), 600);
+    else this.throttle('convos-bg', () => this.refreshConvos(), 2000);
   }
 
   onLiveEvent(ev) {
@@ -504,13 +529,18 @@ export class ChatApp {
     return new Promise((resolve) => {
       let finished = false;
       const back = document.activeElement;
+      const inerted = [];
       const done = (v) => {
         if (finished) return;
         finished = true;
         wrap.remove();
+        for (const el of inerted) el.inert = false;
         this.dialog = null;
         resolve(v ?? null);
-        try { if (back && document.contains(back)) back.focus({ preventScroll: true }); } catch { /* gone */ }
+        try {
+          if (back && document.contains(back) && back !== document.body) back.focus({ preventScroll: true });
+          else this.top()?.focus?.focus?.({ preventScroll: true });
+        } catch { /* gone */ }
       };
       const spec = build(done);
       const sheet = h('div', { class: `chat-sheet ${cls}`.trim(), role: 'dialog', 'aria-modal': 'true', 'aria-label': label },
@@ -518,11 +548,16 @@ export class ChatApp {
       const wrap = h('div', { class: 'chat-sheet-wrap' }, sheet);
       wrap.addEventListener('click', (e) => { if (e.target === wrap) done(null); });
       this.panel.append(wrap);
+      // only the sheet can be reached while it is open (the toast stays readable)
+      for (const el of this.panel.children) {
+        if (el !== wrap && el !== this.toastEl && !el.inert) { el.inert = true; inerted.push(el); }
+      }
       this.dialog = { cancel: () => done(null) };
       requestAnimationFrame(() => {
         wrap.classList.add('open');
         const f = spec.focus || sheet.querySelector('button:not(.chat-sheet-close)') || sheet.querySelector('button');
-        if (f && !window.matchMedia?.('(pointer: coarse)').matches) f.focus({ preventScroll: true });
+        const typing = f && f.matches('input, textarea');
+        if (f && !(typing && window.matchMedia?.('(pointer: coarse)').matches)) f.focus({ preventScroll: true });
       });
     });
   }
@@ -762,7 +797,11 @@ export function homeScreen(app) {
     for (const c of app.convos) list.append(row(c));
   }
   s.onData = draw;
-  s.onShow = () => { draw(); app.updateBadge(); };
+  s.onShow = () => {
+    draw();
+    app.updateBadge();
+    if (app.convosStale) { app.convosStale = false; app.refreshConvos(); }
+  };
   s.body = h('div', { class: 'chat-home' }, list);
   draw();
   return s;

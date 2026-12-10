@@ -82,6 +82,10 @@ export function pinsSheet(app, { convoId, canPin, isGroup, senderName }) {
       clear(list);
       if (!rows.length) { list.append(h('p', { class: 'chat-dim', text: 'Nothing is pinned any more.' })); return; }
       for (const m of rows) {
+        if (m.sender_id && m.sender_id !== app.me.id && app.blockedIds.has(m.sender_id)) {
+          list.append(h('div', { class: 'chat-pin' }, h('span', { class: 'cm-deleted', text: 'Pinned message from someone you blocked' })));
+          continue;
+        }
         const copyBtn = m.art_text ? h('button', { class: 'chat-btn small cm-art-copy', type: 'button', text: '📋 Copy for WoS' }) : null;
         copyBtn?.addEventListener('click', () => app.copyArtForWos(m, copyBtn));
         list.append(h('div', { class: 'chat-pin' },
@@ -171,11 +175,14 @@ export function artDrawer(app) {
         const on = chosen && chosen.id === p.id;
         grid.append(h('button', {
           class: `cm-drawer-tile${on ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(!!on), 'aria-label': p.title || 'Art',
-          onclick: () => {
-            chosen = on ? null : p;
+          onclick: (e) => {
+            const tile = e.currentTarget;
+            const was = chosen && chosen.id === p.id;
+            chosen = was ? null : p;
+            for (const t of grid.querySelectorAll('.cm-drawer-tile.is-on')) { t.classList.remove('is-on'); t.setAttribute('aria-pressed', 'false'); }
+            if (!was) { tile.classList.add('is-on'); tile.setAttribute('aria-pressed', 'true'); }
             sendBtn.disabled = !chosen;
             sendBtn.textContent = chosen ? `Send “${chosen.title || 'Art'}”` : 'Pick a piece to send';
-            draw();
           },
         }, h('pre', { class: 'cm-drawer-pre', 'aria-hidden': 'true', text: p.art }), h('span', { class: 'cm-drawer-name', text: p.title || 'Art' })));
       }

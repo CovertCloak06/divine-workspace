@@ -525,7 +525,9 @@ select.chat-input { appearance: auto; }
 @keyframes cm-flash { 0%, 40% { box-shadow: 0 0 0 3px #ffd166; } 100% { box-shadow: 0 0 0 0 transparent; } }
 .cm-msg.is-swiping .cm-bubble { box-shadow: -6px 0 0 -2px var(--c-accent-2); }
 .cm-msg.for-me .cm-bubble { box-shadow: inset 3px 0 0 #ffd166; }
-.cm-bubble { touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.cm-bubble { touch-action: pan-y pinch-zoom; }
+/* phones: a long-press opens the message menu (with Copy), not the text-selection handles */
+@media (pointer: coarse) { .cm-bubble { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; } }
 .cm-mention { color: #a8dcff; font-weight: 800; }
 .cm-mention.is-me { color: #1a1300; background: #ffd166; border-radius: 4px; padding: 0 3px; }
 .cm-msg.mine .cm-mention { color: #e8f6ff; text-decoration: underline; text-underline-offset: 2px; }
@@ -540,6 +542,7 @@ select.chat-input { appearance: auto; }
 .cm-quote.is-static { cursor: default; }
 .cm-quote.is-gone .cm-quote-text { font-style: italic; color: var(--c-dim); }
 .cm-quote-name { font-size: 12px; font-weight: 800; color: var(--c-accent-2); }
+.cm-msg.mine .cm-quote-name { color: #e8f6ff !important; }
 .cm-quote-text { font-size: 13px; font-weight: 600; opacity: 0.9; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 
 /* reactions under a bubble */
@@ -560,12 +563,14 @@ select.chat-input { appearance: auto; }
 .cm-wos-pre {
   margin: 0 auto; width: calc(var(--wos-cols, 17.5) * 1em); max-width: 100%;
   font-family: var(--art-font, 'Frostline Art', 'Noto Sans', system-ui, sans-serif); font-weight: 700;
-  font-size: 13px; font-size: min(18px, calc(100cqi / var(--wos-cols, 17.5)));
+  font-size: 13px;
   line-height: var(--art-line-height, 1.3); color: var(--wos-ink, #1a6614);
   white-space: pre-wrap; overflow-wrap: anywhere; text-align: left;
   max-height: 420px; overflow-y: auto; -webkit-user-select: text; user-select: text;
 }
 .cm-wos.is-big .cm-wos-pre { max-height: none; }
+/* scale the art so a full 17½-character line fits the bubble (where the browser can) */
+@supports (font-size: 1cqi) { .cm-wos-pre { font-size: min(18px, calc(100cqi / 17.5)); } }
 .cm-msg.has-art { width: min(94%, 360px); }
 .cm-msg.has-art .cm-bubble { width: 100%; }
 
@@ -574,7 +579,7 @@ select.chat-input { appearance: auto; }
 .cm-msg.is-failed .cm-bubble { opacity: 1; box-shadow: 0 0 0 1.5px #e5484d; }
 .cm-pending-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 10px; }
 .cm-msg.is-failed .cm-pending-meta { color: #ffb3b5; }
-.cm-link-btn { border: 0; background: none; padding: 4px 2px; color: var(--c-accent-2); font: 800 12px/1 'Nunito', system-ui, sans-serif; text-decoration: underline; cursor: pointer; }
+.cm-link-btn { min-height: 36px; border: 0; background: none; padding: 8px 6px; color: var(--c-accent-2); font: 800 13px/1 'Nunito', system-ui, sans-serif; text-decoration: underline; cursor: pointer; }
 
 /* ---------- message box ---------- */
 .cm-art-btn {
@@ -655,7 +660,7 @@ select.chat-input { appearance: auto; }
 .cm-drawer-tab.is-on { background: var(--c-accent); border-color: var(--c-accent); color: #fff; }
 .cm-drawer-grid {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
-  gap: 8px; align-content: start; padding: 2px;
+  grid-auto-rows: max-content; gap: 8px; align-content: start; padding: 2px;
 }
 .cm-drawer-grid > .chat-dim { grid-column: 1 / -1; }
 .cm-drawer-tile {

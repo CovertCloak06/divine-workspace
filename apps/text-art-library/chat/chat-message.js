@@ -56,6 +56,27 @@ function reactionsEl(m, ctx) {
   return row;
 }
 
+/** After a long-press or a swipe the browser may still send a click when the finger lifts,
+ *  and it lands on whatever is under the finger then (often the sheet that just opened).
+ *  Eat that one click; if none comes, the next finger-down disarms it. */
+let eating = null;
+function eatNextClick() {
+  if (eating) eating();
+  const eat = (e) => { e.stopImmediatePropagation(); e.preventDefault(); done(); };
+  const done = () => {
+    document.removeEventListener('click', eat, true);
+    document.removeEventListener('contextmenu', eat, true);
+    document.removeEventListener('pointerdown', later, true);
+    eating = null;
+  };
+  // the finger that is still down lifts first; a NEW finger-down means no click came
+  const later = (e) => { if (e.isPrimary) setTimeout(done, 0); };
+  document.addEventListener('click', eat, true);
+  document.addEventListener('contextmenu', eat, true);
+  setTimeout(() => document.addEventListener('pointerdown', later, true), 0);
+  eating = done;
+}
+
 /** Hold a finger down (about half a second) — the phone's own long-press. */
 export function longPress(el, fn) {
   let timer = null;
@@ -65,17 +86,13 @@ export function longPress(el, fn) {
     if (e.pointerType === 'mouse') return;
     start = { x: e.clientX, y: e.clientY };
     cancel();
-    timer = setTimeout(() => { timer = null; el.dataset.longPressed = '1'; fn(); }, 450);
+    timer = setTimeout(() => { timer = null; eatNextClick(); fn(); }, 450);
   });
   el.addEventListener('pointermove', (e) => {
     if (timer && start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) cancel();
   });
   el.addEventListener('pointerup', cancel);
   el.addEventListener('pointercancel', cancel);
-  // the click that follows a long-press must not count as a tap as well
-  el.addEventListener('click', (e) => {
-    if (el.dataset.longPressed) { delete el.dataset.longPressed; e.stopImmediatePropagation(); e.preventDefault(); }
-  }, true);
 }
 
 /** Swipe a message to the right to reply to it (like most chat apps). */
@@ -101,7 +118,7 @@ function swipeToReply(row, bubble, fn) {
     start = null;
     row.style.transform = '';
     row.classList.remove('is-swiping');
-    if (dx > 56) { bubble.dataset.longPressed = '1'; fn(); }   // and swallow the click that follows
+    if (dx > 56) { eatNextClick(); fn(); }   // and swallow the click that follows
     dx = 0;
   };
   bubble.addEventListener('pointerup', end);
@@ -156,14 +173,18 @@ export function messageEl(m, prev, ctx) {
   live ? reactionsEl(m, ctx) : null,
   meta);
   if (live) {
+    // a group, so screen readers read the message itself; Enter on it opens the menu
     bubble.setAttribute('tabindex', '0');
-    bubble.setAttribute('role', 'button');
-    bubble.setAttribute('aria-haspopup', 'dialog');
-    bubble.setAttribute('aria-label', `${mine ? 'Your message' : `Message from ${nameOf(sender)}`} — react, reply and more`);
+    bubble.setAttribute('role', 'group');
+    bubble.setAttribute('aria-roledescription', 'message');
+    bubble.setAttribute('aria-label', `${mine ? 'You' : nameOf(sender)} — press Enter to react, reply and more`);
     const open = () => ctx.onOpen(m);
     bubble.addEventListener('click', open);
     bubble.addEventListener('contextmenu', (e) => { e.preventDefault(); open(); });
-    bubble.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+    bubble.addEventListener('keydown', (e) => {
+      if (e.target !== bubble) return;            // the quote and art buttons inside do their own thing
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+    });
     longPress(bubble, open);
     swipeToReply(el, bubble, () => ctx.onReply(m));
   }
@@ -191,7 +212,8 @@ export function pendingEl(item, ctx) {
       wosArt(item.art.art)));
   }
   const meta = h('div', { class: 'cm-meta cm-pending-meta', role: item.state === 'failed' ? 'alert' : null },
-    h('span', { text: item.state === 'failed' && item.error ? `Not sent: ${item.error}` : STATE_TEXT[item.state] || STATE_TEXT.sending }));
+    h('span', { text: item.state === 'failed' && item.error ? `Not sent: ${item.error}`
+      : item.state === 'waiting' && item.error ? `Waiting — ${item.error}` : STATE_TEXT[item.state] || STATE_TEXT.sending }));
   if (item.state === 'failed') {
     meta.append(
       h('button', { class: 'cm-link-btn', type: 'button', text: 'Try again', onclick: () => ctx.retry(item) }),

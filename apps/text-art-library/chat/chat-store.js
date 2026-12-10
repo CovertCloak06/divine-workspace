@@ -52,6 +52,7 @@ export class Outbox extends EventTarget {
     this.uid = null;
     this.items = [];
     this.sending = false;
+    this.again = false;      // something new arrived while a run was busy: run once more after it
     this.timer = null;
     this.tries = 0;
     window.addEventListener('online', () => this.kick(true));
@@ -66,7 +67,7 @@ export class Outbox extends EventTarget {
     this.uid = uid;
     const now = Date.now();
     this.items = (read(OUTBOX(uid), []) || [])
-      .filter((x) => x && x.client_id && x.convo && now - Date.parse(x.created_at) < WEEK)
+      .filter((x) => x && x.client_id && x.convo && now - Date.parse(x.created_at) < WEEK && (x.body || x.art))
       .map((x) => ({ ...x, state: x.state === 'failed' ? 'failed' : 'waiting' }));
     this.emit('change');
     this.kick(true);
@@ -118,10 +119,14 @@ export class Outbox extends EventTarget {
   kick(now = false) {
     clearTimeout(this.timer);
     if (now) this.tries = 0;
-    if (!this.uid || this.sending) return;
+    if (!this.uid) return;
+    if (this.sending) { this.again = true; return; }
     if (!this.items.some((x) => x.state !== 'failed')) return;
     this.sending = true;
-    this.run().finally(() => { this.sending = false; });
+    this.run().finally(() => {
+      this.sending = false;
+      if (this.again) { this.again = false; this.kick(); }
+    });
   }
 
   async run() {
@@ -143,7 +148,14 @@ export class Outbox extends EventTarget {
         this.emit('change');
       } catch (e) {
         if (this.uid !== uid) return;
-        if (isTransient(e)) { this.wait(it); return; }
+        // the message it answers was deleted meanwhile: send it as a plain message instead
+        if (it.reply_to && /replying to is gone/i.test(String(e?.message ?? ''))) {
+          it.reply_to = null; it.reply_preview = null; it.reply_name = null;
+          this.save();
+          this.again = true;
+          return;
+        }
+        if (isTransient(e)) { this.wait(it, e); return; }
         it.state = 'failed';
         it.error = friendlyError(e);
         this.save();
@@ -153,8 +165,10 @@ export class Outbox extends EventTarget {
   }
 
   /** No signal: show "waiting" and try again a little later (2 s, 5 s, 10 s … 1 min). */
-  wait(it) {
+  wait(it, err = null) {
     it.state = 'waiting';
+    // "too many messages" is not bad signal: say what it really is
+    it.error = err && (err.code === '54000' || /slow down|a lot of sending/i.test(String(err.message ?? ''))) ? friendlyError(err) : null;
     this.save();
     this.emit('change');
     const steps = [2000, 5000, 10000, 20000, 30000, 60000];
@@ -176,7 +190,7 @@ export const drafts = {
   get(uid, convo) { return (read(DRAFTS(uid), {}) || {})[convo] || null; },
   set(uid, convo, draft) {
     const all = read(DRAFTS(uid), {}) || {};
-    const has = draft && (draft.text || draft.replyTo);
+    const has = draft && (draft.text || draft.reply);
     if (!has) { if (!(convo in all)) return; delete all[convo]; } else all[convo] = { ...draft, at: Date.now() };
     const keys = Object.keys(all);
     if (keys.length > DRAFTS_MAX) {

@@ -191,7 +191,9 @@ export function conversationScreen(app, { id }) {
     canOpenPiece: (pid) => typeof app.host.hasPiece === 'function' && app.host.hasPiece(pid),
     openInGallery: (pid) => { app.close(); app.host.openPiece(pid); },
     retry: (item) => app.outbox.retry(item.client_id),
-    discard: (item) => app.outbox.remove(item.client_id),
+    discard: async (item) => {
+      if (await app.confirm('Delete this unsent message?', { ok: 'Delete', danger: true })) app.outbox.remove(item.client_id);
+    },
   };
 
   function startReply(m) {
@@ -232,7 +234,8 @@ export function conversationScreen(app, { id }) {
     const n = Number(c?.pin_count || 0);
     pinBar.hidden = !n || gone;
     if (!n) return;
-    const latest = msgs.filter((m) => m.pinned_at && !m.deleted_at).sort((a, b) => Date.parse(b.pinned_at) - Date.parse(a.pinned_at))[0];
+    const hidden = (m) => m.sender_id && m.sender_id !== me && app.blockedIds.has(m.sender_id);
+    const latest = msgs.filter((m) => m.pinned_at && !m.deleted_at && !hidden(m)).sort((a, b) => Date.parse(b.pinned_at) - Date.parse(a.pinned_at))[0];
     clear(pinBar).append(
       h('span', { class: 'cm-pinbar-icon', 'aria-hidden': 'true', text: '📌' }),
       h('span', { class: 'cm-pinbar-text', text: latest ? previewOf(latest) : (c.is_group ? 'Pinned messages and art' : 'Pinned messages') }),
@@ -263,6 +266,9 @@ export function conversationScreen(app, { id }) {
       await api.markRead(id);
       const c = convo();                 // the list may have been refreshed meanwhile
       if (c && (c.unread || c.for_me)) { c.unread = 0; c.for_me = 0; app.updateBadge(); }
+      // a list refresh asked before this read would bring the old counts back: drop it
+      app.gen.convos += 1;
+      app.debounce('convos', () => app.refreshConvos(), 300);
     } catch { /* next time */ }
   }
 
@@ -391,7 +397,7 @@ export function conversationScreen(app, { id }) {
     s.poll();
   }
   function onOutboxChange() {
-    if (!loaded) return;
+    if (!loaded || !ready) return;          // (an error with "Try again" stays on screen)
     const wasNear = nearBottom();
     draw();
     if (wasNear) toBottom();
