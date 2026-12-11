@@ -6,7 +6,10 @@
 // that starts a poll is chat-poll-edit.js.
 // Live updates: the card reads the results again only when its message got a newer change number
 // (the database renumbers it at most once a minute per poll) — and at most once a minute here too,
-// whatever else renumbers it (reactions). My own vote reads them again at once.
+// whatever else renumbers it (reactions). My own vote reads them again at once (right after a read
+// already on its way, if there is one), and so does the deadline passing (once: the final counts).
+// A closed poll already read is final: only a newer change number or my own doing reads it again.
+// At most 3 reads are on their way at once (opening a chat full of cards reads a few at a time).
 // A database without polls (PGRST202): cards are drawn as their plain text and 📊 hides itself.
 // Everything a member typed goes on the page with textContent; names and answers sit in <bdi>.
 import { friendlyError } from './chat-api.js';
@@ -19,10 +22,14 @@ import { slotUtc, slotYours, slotLine, fmtLeft, nextStart, whenLine, iconOf, DAY
 /** At most one read of a poll's results per this many ms, unless it is my own doing (tests shorten it). */
 const gap = () => Number((globalThis.__frostlineChatTimeouts || {}).pollGap ?? 60000);
 
-const store = new Map();          // poll id → { rows, seq, loading, cool, again, error, timer, draft, names, busy }
+const store = new Map();          // poll id → { rows, seq, loading, cool, again, wanted, force, error, timer, draft, names, busy, final, demoted }
 const cards = new Set();          // the cards on screen: { el, m, app, opts }
 let missing = false;              // this database has no poll functions
 let ticker = null;
+/** At most this many results reads on their way at once. */
+const READS_AT_ONCE = 3;
+let reading = 0;                  // reads on their way
+let waiting = [];                 // reads waiting for their turn (my own doing first)
 
 /** True when this database has no polls (the 📊 button hides, cards are plain text). */
 export const pollsMissing = () => missing;
@@ -33,11 +40,13 @@ export function resetPollData() {
   store.clear();
   cards.clear();
   missing = false;
+  reading = 0;
+  waiting = [];
   clearInterval(ticker);
   ticker = null;
 }
 const entry = (id) => {
-  if (!store.has(id)) store.set(id, { rows: null, seq: -1, loading: false, cool: false, again: false, error: null, timer: null, draft: null, names: false, busy: false });
+  if (!store.has(id)) store.set(id, { rows: null, seq: -1, loading: false, cool: false, again: false, wanted: -1, force: false, error: null, timer: null, draft: null, names: false, busy: false, final: false, demoted: false });
   return store.get(id);
 };
 
@@ -66,17 +75,38 @@ export function pollOutcome(rows, winners = 1) {
 }
 
 /* ---------------- reading the results ---------------- */
+/** The card wants the results: seq is its message's change number now; force = my own doing. */
 function want(app, id, seq, force = false) {
   const e = entry(id);
-  if (!force && e.rows && seq !== null && seq !== undefined && Number(seq) <= e.seq) return;   // up to date
-  if (!force && !e.rows && e.error) return;                                                   // (Try again reads it)
-  if (e.loading || (e.cool && !force)) { e.again = true; return; }
-  read(app, id);
+  const known = seq !== null && seq !== undefined;
+  const newer = known && Number(seq) > e.seq;
+  if (!force && e.rows && !newer && (known || e.rows[0]?.closed)) return;   // up to date (a closed poll: final)
+  if (!force && !e.rows && e.error) return;                                 // (Try again reads it)
+  if (e.loading || (e.cool && !force)) {
+    e.again = true;
+    // forced: right after this read; else after the gap, and only if that change number is still news then
+    if (force) e.force = true; else e.wanted = Math.max(e.wanted, known ? Number(seq) : Infinity);
+    return;
+  }
+  read(app, id, force);
 }
-async function read(app, id) {
+/** Starts a read, or queues it while READS_AT_ONCE are on their way (my own doing goes first). */
+function read(app, id, urgent = false) {
   const e = entry(id);
   e.loading = true;
-  e.again = false;
+  const go = () => fetchResults(app, id);
+  if (reading < READS_AT_ONCE) { reading += 1; go(); } else if (urgent) waiting.unshift(go); else waiting.push(go);
+}
+function nextRead() {
+  reading = Math.max(0, reading - 1);
+  const go = waiting.shift();
+  if (go) { reading += 1; go(); }
+}
+async function fetchResults(app, id) {
+  const e = entry(id);
+  e.again = false;                // (what is asked from now on needs a read after this one)
+  e.wanted = -1;
+  e.force = false;
   try {
     const rows = await app.api.pollResults(id);
     e.rows = rows;
@@ -86,10 +116,12 @@ async function read(app, id) {
     if (err?.code === 'PGRST202') missing = true;
     if (!e.rows) e.error = err;
   }
+  nextRead();
   e.loading = false;
   e.cool = true;
   clearTimeout(e.timer);
-  e.timer = setTimeout(() => { e.cool = false; if (e.again) read(app, id); }, gap());
+  e.timer = setTimeout(() => { e.cool = false; if (e.again && !e.loading && e.wanted > e.seq) read(app, id); }, gap());
+  if (e.force) read(app, id, true);   // my own doing asked while this read was on its way: read again now
   repaint(id);
   if (missing) for (const c of cards) c.opts.onMissing?.();
 }
@@ -154,6 +186,15 @@ function paint(card) {
   const info = rows[0];
   const now = Date.now();
   const open = isOpen(info, now);
+  // the deadline passed while this copy still says open: read the final counts once (votes inside the
+  // last minute were held back), so the result, Copy for WoS and Use this time use them
+  if (!info.closed && !open && !e.final) { e.final = true; want(app, id, null, true); }
+  // no longer R5/R4 (owner/leader): the names this phone still holds go, and the card reads again once
+  if (!opts.isLeader() && rows.some((r) => (r.names ?? null) !== null || (r.cant_names ?? null) !== null)) {
+    for (const r of rows) { r.names = null; r.cant_names = null; }
+    e.names = false;
+    if (!e.demoted) { e.demoted = true; want(app, id, null, true); }
+  } else if (opts.isLeader()) e.demoted = false;
   const time = info.mode === 'time';
   const canVote = open && opts.canVote();
   const leader = opts.isLeader() && opts.canVote();
@@ -355,6 +396,8 @@ async function useThisTime(card, win) {
   }
   const ev = res.ev;
   const moved = movedEvent(ev, utcMin, Date.now());
+  // already at that time and this vote is for another event: nothing to change (the vote keeps its event)
+  if (moved?.same && info.event_id && info.event_id !== ev.id) { app.toast(`${ev.title} is already at ${slotUtc(utcMin)}`); return; }
   const ask = moved?.same
     ? `“${ev.title}” is already at ${slotUtc(utcMin)}. Link this vote to it?`
     : `Move “${ev.title}” to ${slotUtc(utcMin)}? Its day and repeat stay the same.${moved?.next ? ` Next: ${whenLine(moved.next)}.` : ''}`;

@@ -543,6 +543,8 @@ export function conversationScreen(app, { id }) {
     const mine = m.sender_id === me;
     const res = await messageSheet(app, m, {
       mine, canPin: canPin(), canWrite: canWrite(), canReply: canSend(), canModDelete: canModDelete(m),
+      // your own poll (it goes with everyone's votes): only while you could start one here
+      canDeleteOwn: !(m.card_kind === 'poll' && (!isGroup() || myRank() < 4)),
       canAnnounce: canAnnounce() && !m.deleted_at && !m.announced_at, canUndoAnnounce: canUndo(m), canSeeSeen: canSeeSeen(m),
     });
     if (!res) return;

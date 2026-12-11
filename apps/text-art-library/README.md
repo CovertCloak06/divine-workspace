@@ -418,10 +418,19 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     time (and the voted weekday, if any); the leader picks the day. The poll then remembers the event.
   - **Live updates and cost:** a vote renumbers the poll's message at most once a minute per poll (votes
     inside that minute are sent by the tick); phones read the results again only for a newer change number,
-    and at most once a minute per poll. Leaving, removal and bans drop that person's votes; deleting the poll
-    message deletes the poll. Limits: 10 polls a day per person, 10 open polls per group, 60 vote changes an
-    hour. On a database without the update, 📊 hides itself and poll messages show as their text. Tests:
-    `polls.test.mjs` and the polls block of `tests/chat-db/test.sql`.
+    and at most once a minute per poll — except my own vote, Close now and Use this time (read at once, even
+    right after a read already on its way) and the deadline passing (one read for the final counts). A
+    closed poll already read is final until its message changes; opening a chat reads at most 3 cards at
+    once. Leaving, removal and bans drop that person's votes, and the next tick renumbers the group's open
+    cards ("X of Y voted" changed). Limits: 10 polls a day per person, 10 open polls per group, 60 vote
+    changes an hour; a vote has at most 10 picks. A poll in a group you are not in answers "That poll is
+    gone", like one that does not exist. On a database without the update, 📊 hides itself and poll messages
+    show as their text. Tests: `polls.test.mjs` and the polls block of `tests/chat-db/test.sql`.
+  - **Deleting a poll:** deleting the poll message deletes the poll and every vote, so your own poll can be
+    deleted only while you could start one there (R5/R4; the owner and leaders) — after losing the rank or
+    leaving, "Delete for everyone" is gone and the database says "Only R5/R4 can delete polls" (or "Only the
+    group's owner or leaders can delete polls"). A leader can still delete a lower rank's poll, as any of
+    their messages (with its group log line). Other messages are as before.
   - **Going live** (in this order): apply `20261215000000_chat_polls.sql` (one request); check, read-only, that
     members can call 74 functions and visitors 1; then deploy the browser code (wos132).
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*

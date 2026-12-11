@@ -22,6 +22,18 @@ const CLOSES = [['1h', 'In 1 hour', HOUR], ['1d', 'In 1 day', DAY], ['2d', 'In 2
 const MAX = 10;
 const DEFAULT_Q = 'Which time works best?';
 
+/** A question or an answer as the database keeps it (chat_poll_text): invisible, direction-changing,
+ *  formatting and control characters out — the same list, built from code points — a no-break space
+ *  made a space, white space collapsed. '' when nothing is left. */
+const STRIP = new RegExp('[' + [
+  [0x85, 0x85], [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180e],
+  [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x206f], [0x2800, 0x2800], [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff],
+  [0xffa0, 0xffa0], [0xfff9, 0xfffc], [0x1d173, 0x1d17a], [0xe0000, 0xe007f], [0xe0100, 0xe01ef],
+].map(([a, b]) => String.fromCodePoint(a) + (b > a ? '-' + String.fromCodePoint(b) : '')).join('') + ']', 'gu');
+const CONTROL = new RegExp('[' + String.fromCodePoint(1) + '-' + String.fromCodePoint(0x1f) + String.fromCodePoint(0x7f) + ']', 'g');
+export const pollText = (v) => String(v ?? '').replace(STRIP, '').replaceAll(String.fromCodePoint(0xa0), ' ')
+  .replace(/\s+/g, ' ').replace(CONTROL, '').trim();
+
 export function pollEditScreen(app, { id }) {
   const s = { kind: 'poll-edit', title: 'New poll' };
   const convo = () => app.convos.find((c) => c.id === id) || null;
@@ -143,10 +155,10 @@ export function pollEditScreen(app, { id }) {
   /* ---- checks (the database's, in its words) ---- */
   function choices() {
     if (st.mode === 'time') return st.times.map((t) => ({ utc_min: t.hour === null ? null : t.hour * 60 + t.minute, ...(t.dow === null ? {} : { dow: t.dow }) }));
-    return st.answers.map((a) => ({ label: a.replace(/\s+/g, ' ').trim() }));
+    return st.answers.map((a) => ({ label: pollText(a) }));
   }
   function problem() {
-    if (!st.question.trim()) return 'Write the question';
+    if (!pollText(st.question)) return 'Write the question';
     const list = choices();
     if (st.mode === 'time') {
       if (list.length < 2) return 'Add at least 2 times';
@@ -205,7 +217,7 @@ export function pollEditScreen(app, { id }) {
     const close = CLOSES.find(([v]) => v === st.closes);
     try {
       await app.api.createPoll(id, {
-        mode: st.mode, question: st.question.trim(), options: choices(), ...RULE_SHAPE[st.rule],
+        mode: st.mode, question: pollText(st.question), options: choices(), ...RULE_SHAPE[st.rule],
         closesAt: close[2] === null ? null : new Date(Date.now() + close[2]).toISOString(),
         eventId: st.mode === 'time' ? st.event : null,
       });
