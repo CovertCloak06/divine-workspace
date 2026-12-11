@@ -72,3 +72,6 @@ create function net.http_post(url text, body jsonb default '{}'::jsonb, params j
   insert into net.calls (url, body, params, headers, timeout_milliseconds) values (url, body, params, headers, timeout_milliseconds)
   returning id;
 $$;
+-- (Supabase lets anon / authenticated / service_role use the net schema; the reminders migration
+-- takes that away from anon and authenticated — the tests check it does)
+grant usage on schema net, cron to anon, authenticated, service_role;

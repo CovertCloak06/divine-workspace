@@ -2501,7 +2501,22 @@ begin
 exception when others then
   return sqlerrm || '|' || sqlstate;
 end $$;
-grant execute on function t.ep(text), t.sub(text, text, text, int), t.err(text) to anon, authenticated, service_role;
+-- one result for push_settle, with the row's current lease (its try count)
+create function t.r(p_id bigint, p_status int, p_retry int default null) returns jsonb language sql as $$
+  select jsonb_strip_nulls(jsonb_build_object('id', p_id, 'lease', (select q.tries from public.push_queue q where q.id = p_id),
+                                              'status', p_status, 'retry_after', p_retry));
+$$;
+-- one push to a phone, out for sending, and the push service's answer to it
+create function t.answer(p_tok text, p_dev bigint, p_status int) returns int language plpgsql as $$
+declare v bigint;
+begin
+  insert into public.push_queue (user_id, device_id, kind, due_at, status, tries, lease_until)
+  select d.user_id, d.id, 'test', now(), 'sending', 1, now() + interval '1 minute' from public.push_devices d where d.id = p_dev
+  returning id into v;
+  return public.push_settle(p_tok, jsonb_build_array(jsonb_build_object('id', v, 'lease', 1, 'status', p_status)));
+end $$;
+grant execute on function t.ep(text), t.sub(text, text, text, int), t.err(text), t.r(bigint, int, int), t.answer(text, bigint, int)
+  to anon, authenticated, service_role;
 
 select set_config('request.jwt.claim.sub', :'rm5', false);
 set role authenticated;
@@ -2648,8 +2663,16 @@ reset role;
 insert into public.push_queue (user_id, device_id, kind, due_at) select :'rmm', d.id, 'test', now() from public.push_devices d where d.endpoint = t.ep('m4');
 select set_config('request.jwt.claim.sub', :'rmo', false);
 set role authenticated;
+select t.ok(t.err(format('select public.push_subscribe(%L, %L, %L)', t.ep('m5'), repeat('C', 87), repeat('A', 22)))
+              = 'This phone gets reminders for another account — turn them off there first|42501',
+            'Mia''s phone address with OTHER keys: refused (it is not that browser)');
+select t.ok(t.err(format('select public.push_subscribe(%L, %L, %L)', t.ep('m5'), repeat('B', 87), repeat('D', 22))) like 'This phone gets reminders for another account%',
+            '(the auth key counts too)');
+reset role;
+select t.ok((select user_id = :'rmm'::uuid and p256dh = repeat('B', 87) and auth = repeat('A', 22) from public.push_devices where endpoint = t.ep('m5')), '… it stays Mia''s, keys unchanged');
+set role authenticated;
 -- the same browser, another account: it moves over
-select t.ok(t.sub(t.ep('m4'), 'android') = 0, 'a phone that was Mia''s is signed up by Ola (a shared phone)');
+select t.ok(t.sub(t.ep('m4'), 'android') = 0, 'a phone that was Mia''s is signed up by Ola (a shared phone, the same keys)');
 reset role;
 select t.ok((select user_id = :'rmo'::uuid from public.push_devices where endpoint = t.ep('m4')), 'the phone is Ola''s now');
 select t.ok(not exists (select 1 from public.push_queue q join public.push_devices d on d.id = q.device_id where d.endpoint = t.ep('m4')),
@@ -2806,6 +2829,10 @@ select t.ok(public.push_tick() = 0, 'a second tick queues nothing more');
 select t.ok((select count(*) = :mdev from public.push_queue where event_id = :tev), 'still once per phone');
 -- (still due, unleased: the tick keeps waking the sender until it claims them)
 select t.ok((select count(*) = :nk1 + 2 from net.calls), 'an unclaimed due row wakes the sender again');
+insert into public.push_devices (user_id, endpoint, p256dh, auth) values (:'rmm', t.ep('late'), repeat('B', 87), repeat('A', 22)) returning id as d_late \gset
+select t.ok(public.push_tick() = 1, 'a phone signed up after the reminder was queued gets it too');
+select t.ok((select count(*) = 1 from public.push_queue where device_id = :d_late and event_id = :tev and minutes = 10), '(once)');
+delete from public.push_devices where id = :d_late;
 update public.push_queue set status = 'sending', lease_until = now() + interval '90 seconds' where event_id = :tev;
 select count(*) as nk2 from net.calls \gset
 select public.push_tick();
@@ -2818,6 +2845,17 @@ update public.chat_events set first_at = now() + interval '3 hours' where id = :
 select count(*) as nk3 from net.calls \gset
 select t.ok(public.push_tick() = 0, 'nothing due: no row');
 select t.ok((select count(*) = :nk3 from net.calls), '… and no call at all');
+-- a phone signed up 20 minutes after a 60-minute reminder went out (the start still to come) gets it then
+insert into public.chat_events (conversation_id, title, first_at) values (:'rg', 'In 40 minutes', now() + interval '40 minutes') returning id as lev \gset
+insert into public.event_reminders (user_id, event_id, minutes) values (:'rmm', :lev, '{60}');
+insert into public.push_queue (user_id, device_id, kind, event_id, occurrence_at, minutes, due_at, status)
+select :'rmm', d.id, 'reminder', :lev, now() + interval '40 minutes', 60, now() - interval '20 minutes', 'sent' from public.push_devices d where d.user_id = :'rmm';
+insert into public.push_devices (user_id, endpoint, p256dh, auth) values (:'rmm', t.ep('late2'), repeat('B', 87), repeat('A', 22)) returning id as d_late \gset
+select t.ok(public.push_tick() = 1, 'a phone signed up after a reminder went out gets it too, until the start');
+select t.ok((select status = 'queued' and due_at < now() from public.push_queue where device_id = :d_late and event_id = :lev), '(due now)');
+delete from public.chat_events where id = :lev;
+delete from public.push_devices where id = :d_late;
+delete from public.push_queue;
 -- the window edges
 update public.chat_events set first_at = now() + interval '10 minutes' - interval '100 seconds' where id = :tev;
 select t.ok(public.push_tick() = :mdev, 'due 100 s ago (a late tick): still sent');
@@ -2857,6 +2895,13 @@ select public.push_tick();
 select t.ok((select count(*) = 0 from public.push_queue where user_id = :'rmx'), 'a reminder row of someone not in the group is never queued');
 select t.ok((select count(*) = 0 from public.push_queue where user_id = :'rmo'), 'nor one of a waiting account');
 select t.ok((select count(*) = :mdev from public.push_queue where user_id = :'rmm'), 'the member''s is');
+insert into public.push_queue (user_id, device_id, kind, event_id, occurrence_at, minutes, due_at, status)
+select :'rmx', d.id, 'reminder', :tev, (select first_at from public.chat_events where id = :tev), 0, now(), 'sent' from public.push_devices d where d.endpoint = t.ep('x1');
+insert into public.push_devices (user_id, endpoint, p256dh, auth) values (:'rmx', t.ep('x2'), repeat('B', 87), repeat('A', 22));
+select public.push_tick();
+select t.ok((select count(*) = 0 from public.push_queue where user_id = :'rmx' and status <> 'sent'), '(not even for a new phone of theirs, after one was sent)');
+delete from public.push_devices where endpoint = t.ep('x2');
+delete from public.push_queue where user_id = :'rmx';
 update public.profiles set pending = false where id = :'rmo';
 delete from public.event_reminders where user_id in (:'rmx', :'rmo');
 delete from public.push_queue;
@@ -2865,17 +2910,45 @@ update public.push_devices set key_version = 2 where endpoint = t.ep('m6');
 select t.ok(public.push_tick() = :mdev - 1, 'a phone signed up with another key version gets nothing (it signs up again by itself)');
 update public.push_devices set key_version = 1 where endpoint = t.ep('m6');
 delete from public.push_queue;
--- at most 12 reminder pushes an hour per person
+-- at most 40 reminder pushes an hour per person; the rest are kept as 'dropped' and counted
 insert into public.chat_events (conversation_id, title, first_at)
-select :'rg', 'Flood ' || g, now() + interval '10 seconds' from generate_series(1, 14) g;
+select :'rg', 'Flood ' || g, now() + interval '10 seconds' from generate_series(1, 42) g;
 insert into public.event_reminders (user_id, event_id, minutes)
 select :'rm4', e.id, '{0}' from public.chat_events e where e.title like 'Flood %';
 select count(*) as ldev from public.push_devices where user_id = :'rm4' \gset
-select public.push_tick();
-select t.ok((select count(distinct event_id) = 12 from public.push_queue where user_id = :'rm4'), '14 events at once: 12 reminders an hour, the rest are dropped');
-select t.ok((select count(*) = 12 * :ldev from public.push_queue where user_id = :'rm4'), '(each to every phone)');
-select public.push_tick();
-select t.ok((select count(distinct event_id) = 12 from public.push_queue where user_id = :'rm4'), 'the next tick adds none: the hour is used up');
+update public.chat_events set first_at = now() + interval '3 hours' where id = :tev;     -- (out of the way)
+select t.ok(public.push_tick() = 40 * :ldev, '42 events at once: 40 reminders an hour are queued (to every phone)');
+select t.ok((select count(distinct event_id) = 40 from public.push_queue where user_id = :'rm4' and status = 'queued'), '(40 different ones)');
+select t.ok((select count(distinct event_id) = 2 and count(*) = 2 * :ldev from public.push_queue where user_id = :'rm4' and status = 'dropped'),
+            'the other 2 are kept as dropped, never sent');
+select t.ok(public.push_tick() = 0, 'the next tick adds nothing');
+insert into public.chat_events (conversation_id, title, first_at) values (:'rg', 'Flood 43', now() + interval '10 seconds') returning id as f43 \gset
+insert into public.event_reminders (user_id, event_id, minutes) values (:'rm4', :f43, '{0}');
+select t.ok(public.push_tick() = 0, 'one more in the same hour: dropped too');
+select t.ok((select bool_and(status = 'dropped') from public.push_queue where event_id = :f43), '(kept as dropped)');
+select set_config('request.jwt.claim.sub', :'rma', false);
+set role authenticated;
+select t.ok((select push_dropped_7d = 3 from public.admin_capacity()), 'Admin → Room counts the dropped ones (once per reminder, not per phone)');
+reset role;
+insert into public.push_devices (user_id, endpoint, p256dh, auth) values (:'rm4', t.ep('l3'), repeat('B', 87), repeat('A', 22)) returning id as d_l3 \gset
+select t.ok(public.push_tick() = 40, 'a phone signed up now gets the 40 queued ones…');
+select t.ok(not exists (select 1 from public.push_queue q join public.chat_events e on e.id = q.event_id
+                         where q.device_id = :d_l3 and e.title in ('Flood 41', 'Flood 42', 'Flood 43')), '… never the dropped ones');
+delete from public.push_devices where id = :d_l3;
+-- picks taken away free the hour's budget: their waiting pushes go, dropped ones do not count
+select array_agg(id) as f123 from public.chat_events where title in ('Flood 1', 'Flood 2', 'Flood 3') \gset
+select set_config('request.jwt.claim.sub', :'rm4', false);
+set role authenticated;
+select public.set_event_reminder(x, '{}') from unnest(:'f123'::bigint[]) x;
+reset role;
+insert into public.chat_events (conversation_id, title, first_at)
+select :'rg', 'Flood b' || g, now() + interval '10 seconds' from generate_series(1, 3) g;
+insert into public.event_reminders (user_id, event_id, minutes)
+select :'rm4', e.id, '{0}' from public.chat_events e where e.title like 'Flood b%';
+select t.ok(public.push_tick() = 3 * :ldev, 'three picks taken away: three new ones fit in the hour again (the dropped ones never counted)');
+set role service_role;
+select t.ok((select count(*) = 40 * :ldev from public.push_claim(:'ptok', 100)), 'dropped ones are never handed out');
+reset role;
 delete from public.chat_events where title like 'Flood %';
 delete from public.push_queue;
 
@@ -2895,11 +2968,19 @@ select t.raises(format('select * from public.push_claim(%L)', :'ptok'), 'permiss
 reset role;
 delete from public.chat_meta where key = 'push_bad_token';
 set role service_role;
-select t.ok((select count(*) = 0 from public.push_claim(repeat('0', 64), 40)), 'a wrong token claims nothing');
-select t.ok((select count(*) = 0 from public.push_claim(null, 40)), 'nor does none');
-select t.ok(public.push_settle(repeat('0', 64), '[]') = 0, 'nor settles anything');
+select t.raises(format('select * from public.push_claim(%L, 40)', repeat('0', 64)), 'Not allowed', 'a wrong token is refused');
+select t.raises('select * from public.push_claim(null, 40)', 'Not allowed', 'and so is none');
+select t.raises(format('select public.push_settle(%L, ''[]'')', repeat('0', 64)), 'Not allowed', 'settling with a wrong token too');
 reset role;
-select t.ok((select value = '3' from public.chat_meta where key = 'push_bad_token'), 'each wrong token is counted');
+select t.ok(not exists (select 1 from public.chat_meta where key = 'push_bad_token'), 'a refusal writes nothing (no write a caller could set off)');
+set role service_role;
+select public.push_bad_token(2);
+select public.push_bad_token(1);
+reset role;
+select t.ok((select value = '3' from public.chat_meta where key = 'push_bad_token'), 'chat-push''s batched reports of wrong tokens are added up');
+set role authenticated;
+select t.raises('select public.push_bad_token(5)', 'permission denied', 'members cannot touch that count');
+reset role;
 select set_config('request.jwt.claim.sub', :'rma', false);
 set role authenticated;
 select t.ok((select push_bad_token_24h = 3 from public.admin_capacity()), 'and Admin → Room shows the count');
@@ -2913,6 +2994,7 @@ select t.ok((select count(*) = :mdev from public.push_queue where status = 'send
                and lease_until between now() + interval '80 seconds' and now() + interval '100 seconds'), 'leased for 90 s, one try each');
 select t.ok((select bool_and(c.endpoint = d.endpoint and c.p256dh = d.p256dh and c.auth = d.auth)
                from claimed c join public.push_queue q on q.id = c.queue_id join public.push_devices d on d.id = q.device_id), 'with each phone''s address and keys');
+select t.ok((select bool_and(lease = 1) from claimed), 'and its lease (this claim is try 1)');
 select t.ok((select bool_and((select array_agg(k order by k) from jsonb_object_keys(payload) k) = '{c,e,min,start,t,title,u}') from claimed),
             'the payload holds exactly the checked fields (no text beyond them)');
 select t.ok((select bool_and(payload ->> 't' = 'r' and (payload ->> 'e')::bigint = :tev and payload ->> 'c' = :'rg'
@@ -3020,7 +3102,10 @@ select device_id as d_gone from public.push_queue where id = :s_gone \gset
 select device_id as d_ok from public.push_queue where id = :s_ok \gset
 update public.push_devices set fail_count = 3 where id = :d_ok;
 set role service_role;
-select t.ok(public.push_settle(:'ptok', format('[{"id": %s, "status": 201}, {"id": %s, "status": 410}, {"id": %s, "status": 429, "retry_after": 120}]', :s_ok, :s_gone, :s_busy)::jsonb) = 3,
+select t.ok(public.push_settle(:'ptok', jsonb_build_array(jsonb_build_object('id', :s_ok, 'status', 201))) = 0
+            and public.push_settle(:'ptok', jsonb_build_array(jsonb_build_object('id', :s_ok, 'lease', 7, 'status', 201))) = 0,
+            'a result without the current lease (or from an earlier claim) is ignored');
+select t.ok(public.push_settle(:'ptok', jsonb_build_array(t.r(:s_ok, 201), t.r(:s_gone, 410), t.r(:s_busy, 429, 120))) = 3,
             'three results settled');
 reset role;
 select t.ok((select status = 'sent' and last_status = 201 and lease_until is null from public.push_queue where id = :s_ok), '201: sent');
@@ -3031,7 +3116,7 @@ select t.ok((select status = 'queued' and lease_until is null and last_status = 
                from public.push_queue where id = :s_busy), '429 with Retry-After: tried again after that');
 select t.ok((select fail_count = 1 from public.push_devices d join public.push_queue q on q.device_id = d.id where q.id = :s_busy), '… and the phone''s failures counted');
 set role service_role;
-select t.ok(public.push_settle(:'ptok', format('[{"id": %s, "status": 201}]', :s_busy)::jsonb) = 0, 'a row that is not out for sending is left alone');
+select t.ok(public.push_settle(:'ptok', jsonb_build_array(t.r(:s_busy, 201))) = 0, 'a row that is not out for sending is left alone');
 reset role;
 -- more answers
 delete from public.push_queue;
@@ -3052,8 +3137,11 @@ select (string_to_array(trim(both '{}' from :'ids'), ','))[1]::bigint as a1, (st
        (string_to_array(trim(both '{}' from :'ids'), ','))[3]::bigint as a3, (string_to_array(trim(both '{}' from :'ids'), ','))[4]::bigint as a4 \gset
 select max(id) as a5 from public.push_queue where id in (select queue_id from claimed4) \gset
 set role service_role;
-select public.push_settle(:'ptok', format('[{"id": %s, "status": 503}, {"id": %s, "status": 0}, {"id": %s, "status": 404}, {"id": %s, "status": 413}, {"id": %s, "status": 500}, {"id": "junk", "status": "x"}, 7, null]',
-                                          :a1, :a2, :a3, :a4, :a5)::jsonb);
+-- a late report from an earlier run (run A's lease) lands after run B claimed the row again: ignored
+select t.ok(public.push_settle(:'ptok', jsonb_build_array(jsonb_build_object('id', :a1, 'lease', (select tries - 1 from public.push_queue where id = :a1), 'status', 201))) = 0
+            and (select status = 'sending' from public.push_queue where id = :a1), 'a late report under an old lease does not settle the re-claimed row');
+select public.push_settle(:'ptok', jsonb_build_array(t.r(:a1, 503), t.r(:a2, 0), t.r(:a3, 404), t.r(:a4, 413), t.r(:a5, 500))
+                                   || '[{"id": "junk", "status": "x"}, 7, null]'::jsonb);
 select t.ok(public.push_settle(:'ptok', '{"not": "a list"}') = 0 and public.push_settle(:'ptok', null) = 0, 'junk input settles nothing and breaks nothing');
 reset role;
 select t.ok((select status = 'queued' and last_status = 503 and due_at between now() + interval '110 seconds' and now() + interval '130 seconds' from public.push_queue where id = :a1),
@@ -3065,14 +3153,46 @@ select t.ok((select status = 'failed' and last_status = 413 from public.push_que
 select t.ok((select status = 'failed' and last_status = 500 from public.push_queue where id = :a5), 'a server error on the 4th try: failed for good');
 update public.push_queue set status = 'sending', lease_until = now() + interval '1 minute' where id = :a1;
 set role service_role;
-select public.push_settle(:'ptok', format('[{"id": %s, "status": 403}]', :a1)::jsonb);
+select public.push_settle(:'ptok', jsonb_build_array(t.r(:a1, 403)));
 reset role;
 select t.ok((select status = 'failed' and last_status = 403 from public.push_queue where id = :a1), '403 (a set-up problem): failed, not tried again');
 update public.push_queue set status = 'sending', lease_until = now() + interval '1 minute', tries = 1 where id = :a2;
 set role service_role;
-select public.push_settle(:'ptok', format('[{"id": %s, "status": 429, "retry_after": 99999}]', :a2)::jsonb);
+select public.push_settle(:'ptok', jsonb_build_array(t.r(:a2, 429, 99999)));
 reset role;
 select t.ok((select due_at between now() + interval '890 seconds' and now() + interval '910 seconds' from public.push_queue where id = :a2), 'a huge Retry-After is cut to 15 minutes');
+-- refused three times in a row (400/401/403) and never reached: the phone goes; one that once worked stays
+insert into public.push_devices (user_id, endpoint, p256dh, auth) values (:'rmm', t.ep('r1'), repeat('B', 87), repeat('A', 22)) returning id as d_r1 \gset
+insert into public.push_devices (user_id, endpoint, p256dh, auth, last_ok_at) values (:'rmm', t.ep('r2'), repeat('B', 87), repeat('A', 22), now() - interval '1 day') returning id as d_r2 \gset
+set role service_role;
+select t.answer(:'ptok', :d_r1, 403); select t.answer(:'ptok', :d_r1, 401);
+reset role;
+select t.ok((select rejects = 2 from public.push_devices where id = :d_r1), 'two refusals: still there');
+set role service_role;
+select t.answer(:'ptok', :d_r1, 503);
+reset role;
+select t.ok((select rejects = 0 from public.push_devices where id = :d_r1), 'another answer in between starts the count again');
+set role service_role;
+select t.answer(:'ptok', :d_r1, 400); select t.answer(:'ptok', :d_r1, 403); select t.answer(:'ptok', :d_r1, 413); select t.answer(:'ptok', :d_r1, 403);
+reset role;
+select t.ok((select rejects = 1 from public.push_devices where id = :d_r1), 'a 413 (our message, not the phone) in between starts the count again too');
+set role service_role;
+select t.answer(:'ptok', :d_r1, 403);
+reset role;
+select t.ok(exists (select 1 from public.push_devices where id = :d_r1), '(two in a row again)');
+set role service_role;
+select t.answer(:'ptok', :d_r1, 403);
+reset role;
+select t.ok(not exists (select 1 from public.push_devices where id = :d_r1), 'the third in a row: a phone that never got a reminder is removed');
+set role service_role;
+select t.answer(:'ptok', :d_r2, 403); select t.answer(:'ptok', :d_r2, 403); select t.answer(:'ptok', :d_r2, 403); select t.answer(:'ptok', :d_r2, 403);
+reset role;
+select t.ok((select rejects = 4 from public.push_devices where id = :d_r2), 'one that worked before is kept (a set-up problem on our side must not wipe phones)');
+set role service_role;
+select t.answer(:'ptok', :d_r2, 201);
+reset role;
+select t.ok((select rejects = 0 and fail_count = 0 from public.push_devices where id = :d_r2), 'a good answer clears the count');
+delete from public.push_devices where id = :d_r2;
 select (select count(*) from public.push_devices) as n_dev, (select count(*) from public.push_queue where status = 'sent') as n_sent,
        (select count(*) from public.push_queue where status = 'failed') as n_failed \gset
 select set_config('request.jwt.claim.sub', :'rma', false);
@@ -3080,15 +3200,15 @@ set role authenticated;
 select t.ok((select push_devices = :n_dev and push_sent_7d = :n_sent and push_failed_7d = :n_failed and push_failed_7d >= 2 from public.admin_capacity()),
             'Admin → Room counts phones, pushes sent and failed in the last 7 days');
 reset role;
-select t.ok(pg_get_function_result('public.admin_capacity()'::regprocedure) like '%last_ping timestamp with time zone, push_devices integer, push_sent_7d integer, push_failed_7d integer, push_bad_token_24h integer)',
-            'admin_capacity gains its four columns at the end');
+select t.ok(pg_get_function_result('public.admin_capacity()'::regprocedure) like '%last_ping timestamp with time zone, push_devices integer, push_sent_7d integer, push_failed_7d integer, push_bad_token_24h integer, push_dropped_7d integer)',
+            'admin_capacity gains its five columns at the end');
 update public.chat_meta set updated_at = now() - interval '25 hours' where key = 'push_bad_token';
 select set_config('request.jwt.claim.sub', :'rma', false);
 set role authenticated;
 select t.ok((select push_bad_token_24h = 0 from public.admin_capacity()), 'wrong tokens older than a day are not shown');
 reset role;
 set role service_role;
-select public.push_settle('bad', '[]');
+select public.push_bad_token(1);
 reset role;
 select t.ok((select value = '1' from public.chat_meta where key = 'push_bad_token'), '… and the count starts again');
 
@@ -3142,7 +3262,15 @@ values (:'rmm', t.ep('p1'), repeat('B', 87), repeat('A', 22), 10, now() - interv
        (:'rmm', t.ep('p2'), repeat('B', 87), repeat('A', 22), 10, now() - interval '29 days');
 insert into public.action_log (user_id, action, created_at) values (:'rmm', 'prune-old', now() - interval '3 days'), (:'rmm', 'prune-new', now() - interval '1 hour');
 insert into cron.job_run_details (jobid, status, end_time) values (1, 'succeeded', now() - interval '4 days'), (1, 'succeeded', now() - interval '1 day');
+insert into public.chat_events (conversation_id, title, first_at, duration_s) values (:'rg2', 'Over (one-off)', now() - interval '2 hours', 1800) returning id as pe1 \gset
+insert into public.chat_events (conversation_id, title, first_at, every_s, until_at) values (:'rg2', 'Over (series)', now() - interval '10 days', 86400, now() - interval '3 days') returning id as pe2 \gset
+insert into public.chat_events (conversation_id, title, first_at, duration_s) values (:'rg2', 'Running', now() - interval '10 minutes', 1800) returning id as pe3 \gset
+insert into public.chat_events (conversation_id, title, first_at, every_s) values (:'rg2', 'Every day', now() - interval '10 days', 86400) returning id as pe4 \gset
+insert into public.event_reminders (user_id, event_id, minutes) values (:'rmm', :pe1, '{10}'), (:'rmm', :pe2, '{10}'), (:'rmm', :pe3, '{10}'), (:'rmm', :pe4, '{10}');
 select public.push_prune();
+select t.ok((select array_agg(event_id order by event_id) = array[:pe3, :pe4]::bigint[] from public.event_reminders where event_id in (:pe1, :pe2, :pe3, :pe4)),
+            'picks on events that are over go (a one-off that ended, a series past its end); running and coming ones stay');
+delete from public.chat_events where id in (:pe1, :pe2, :pe3, :pe4);
 select t.ok((select count(*) = 1 from public.push_queue), 'queue rows older than 7 days go, newer ones stay');
 select t.ok(not exists (select 1 from public.push_devices where endpoint = t.ep('p1')) and exists (select 1 from public.push_devices where endpoint = t.ep('p2')),
             'a phone that kept failing and has not worked for 30 days goes; one that worked 29 days ago stays');
@@ -3156,14 +3284,16 @@ select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_fu
                     'public.set_event_reminder(bigint,integer[])', 'public.push_test()']) f;
 select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute')
             and not has_function_privilege('public', f, 'execute'), 'members and visitors cannot call ' || f)
-  from unnest(array['public.push_tick()', 'public.push_kick()', 'public.push_claim(text,integer)', 'public.push_settle(text,jsonb)', 'public.push_prune()',
+  from unnest(array['public.push_tick()', 'public.push_kick()', 'public.push_claim(text,integer)', 'public.push_settle(text,jsonb)', 'public.push_prune()', 'public.push_bad_token(integer)',
                     'public.chat_push_token_ok(text)', 'public.chat_vapid_version()', 'public.chat_push_endpoint_ok(text)']) f;
 select t.ok(has_function_privilege('service_role', f, 'execute'), 'the server key can call ' || f)
-  from unnest(array['public.push_claim(text,integer)', 'public.push_settle(text,jsonb)', 'public.push_kick()']) f;
+  from unnest(array['public.push_claim(text,integer)', 'public.push_settle(text,jsonb)', 'public.push_kick()', 'public.push_bad_token(integer)']) f;
+select t.ok(not has_schema_privilege(r, sc, 'usage') and not has_schema_privilege(r, sc, 'create'), r || ' cannot use the ' || sc || ' schema')
+  from unnest(array['anon', 'authenticated']) r, unnest(array['net', 'cron']) sc;
 select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
   from pg_proc where pronamespace = 'public'::regnamespace
    and proname in ('chat_push_endpoint_ok', 'chat_vapid_version', 'chat_push_token_ok', 'push_subscribe', 'push_unsubscribe', 'my_push_devices',
-                   'set_event_reminder', 'push_test', 'push_kick', 'push_tick', 'push_claim', 'push_settle', 'push_prune', 'chat_after_member_removed');
+                   'set_event_reminder', 'push_test', 'push_kick', 'push_tick', 'push_claim', 'push_settle', 'push_prune', 'push_bad_token', 'chat_after_member_removed');
 select t.ok((select relrowsecurity from pg_class where oid = ('public.' || tb)::regclass), 'row level security is on for ' || tb)
   from unnest(array['push_devices', 'event_reminders', 'push_queue']) tb;
 select t.ok(not has_table_privilege(r, 'public.' || tb, p), r || ' cannot ' || p || ' ' || tb)

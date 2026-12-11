@@ -336,10 +336,14 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     owner has not confirmed that one yet: it is the single `0` in `REMIND_MINUTES` in `tools/wos-time.js`, and the
     database accepts it either way). Nothing is ticked for you. "📅 Add to calendar" starts with your own picks.
   - **How it is sent:** pg_cron runs `push_tick()` every minute → it queues what is due (once per phone, only for
-    current members, at most 12 reminder pushes an hour per person) → only then pg_net wakes `chat-push` → which
-    claims a batch (`push_claim`, leased 90 s), sends Web Push (web-push 3.6.7 encrypts; one signed VAPID token per
-    push service, reused 6 h), and reports back (`push_settle`: 404/410 removes the phone, 429/5xx try again after
-    Retry-After or 1/2/4/8 min). The phone writes the words itself from checked fields ("Bear Trap 1 · 19:00 UTC ·
+    current members, at most 40 reminder pushes an hour per person — the rest are kept as "dropped" and shown as
+    skipped in Admin → Room; a phone signed up after a reminder was queued still gets it before the start) → only
+    then pg_net wakes `chat-push` → which claims a batch (`push_claim`, leased 90 s, each row with a lease number),
+    sends Web Push (web-push 3.6.7 encrypts; one signed VAPID token per push service, reused 6 h), and reports back
+    (`push_settle`, tried 3 times; only under the same lease: 404/410 removes the phone, 429/5xx/no answer — and a
+    signing or encrypting hiccup — try again after Retry-After or 1/2/4/8 min; a phone refused 3 times in a row that
+    never got a reminder is removed). A wrong wake-up token is refused without any database write; `chat-push`
+    remembers the right one (its hash) for 5 minutes and counts wrong ones in batches (Admin → Room). The phone writes the words itself from checked fields ("Bear Trap 1 · 19:00 UTC ·
     20:00 your time" / "in 28 min"); a tap opens that group's Events (`#chat-events=…`, also read on page load).
     Leaving, removal and bans drop that person's reminders for the group. Push addresses must be on one allow-list
     (`chat_push_endpoint_ok`: Google FCM, Mozilla, Apple, Windows; Samsung Internet's host is still to be checked on
@@ -347,14 +351,29 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     days and old cron history. Admin → Room shows "Phone reminders" numbers.
   - **The version self-heal** in `index.html` no longer unregisters a service worker that holds a reminder
     subscription (it is only updated), and every signed-in open quietly re-checks this phone (re-subscribes when the
-    browser dropped or renewed it); signing out (every path goes through `ChatApi.signOut`) removes this phone.
+    browser dropped or renewed it, or the keys changed — it asks `chat-push` for the key fresh each time); signing out
+    (every path goes through `ChatApi.signOut`) removes this phone, and so does a login that Supabase ends by itself
+    (only on the phone), or finding nobody signed in where reminders were on. If the old build is still running after
+    the self-heal's gentle reload, a second try drops every service worker anyway (reminders sign up again by
+    themselves), then it stops.
   - **Setting it up live** (in this order): pg_cron and pg_net (Database → Extensions, or let the migration create
-    them); apply the migration (it schedules `frostline-push-tick` and `frostline-prune` and makes the database's own
-    wake-up token in `chat_meta`); create the Edge Function secrets `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (a fresh
-    pair, never in the repo) and `VAPID_SUBJECT` = `https://frostline-art.netlify.app`; deploy `chat-push` with
-    **verify_jwt = false**; then the browser code. Phones read the public key from `chat-push` (GET). **New keys:**
-    set new secrets plus `VAPID_VERSION=2`, and `update chat_meta set value = '2' where key = 'vapid_version'`; every
-    phone signs up again by itself the next time Frostline opens. Tests: `reminders.test.mjs`,
+    them); apply the migration (it schedules `frostline-push-tick` and `frostline-prune`, makes the database's own
+    wake-up token in `chat_meta`, and takes the net and cron schemas away from anon/authenticated where it can);
+    check, read-only, that `has_schema_privilege('authenticated', 'net', 'usage')`,
+    `has_table_privilege('authenticated', 'net._http_response', 'select')` and
+    `has_table_privilege('authenticated', 'net.http_request_queue', 'select')` (and the same for `anon`) are all
+    false — pg_net keeps request headers, the token among them, in those tables for a while; create the Edge Function
+    secrets `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (a fresh pair, never in the repo) and `VAPID_SUBJECT` =
+    `https://frostline-art.netlify.app`; deploy `chat-push` with **verify_jwt = false**; then the browser code. Phones
+    read the public key from `chat-push` (GET; cached an hour, asked for fresh on every open).
+  - **Applying the migration again** makes a new wake-up token: a run that is in flight is then refused when it
+    reports back (counted as a wrong token), and a warm `chat-push` keeps trusting the old token for up to 5
+    minutes. Apply it while the queue is idle (`select count(*) from public.push_queue where status in ('queued',
+    'sending')` is 0).
+  - **New keys:** set the new secrets **and** `VAPID_VERSION=2`, **and** `update chat_meta set value = '2' where key =
+    'vapid_version'` — the two must always change together (phones sign up with the version `chat-push` serves; the
+    tick only sends to phones on the database's version). Every phone signs up again by itself the next time
+    Frostline opens. Tests: `reminders.test.mjs`,
     `tests/chat-functions/push.test.mjs`, and the reminders block of `tests/chat-db/test.sql`.
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.

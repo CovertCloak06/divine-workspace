@@ -7,6 +7,8 @@
  *     answer: 'granted' | 'denied' | 'default',        // how the person answers the question
  *     host: 'fcm.googleapis.com',                      // the push service the browser uses
  *     subscribed: true,                                // the browser already has a subscription
+ *     subscribedKey: 'B…',                             // … made with this key (subscribing with another one
+ *                                                      //   fails until it is unsubscribed, as in real browsers)
  *     noRegistration: true,                            // the service worker is not ready yet
  *     noPush: true,                                    // a browser without PushManager
  *     ios: true }                                      // an iPhone in a Safari tab
@@ -24,6 +26,7 @@
     host: seed.host || 'fcm.googleapis.com',
     calls: [],
     sub: null,
+    subKey: seed.subscribedKey || null,
     registration: !seed.noRegistration,
     listeners: [],
   };
@@ -34,7 +37,7 @@
     fp.calls.push(c);
     try { const l = JSON.parse(sessionStorage.getItem('__fakePushLog') || '[]'); l.push(c); sessionStorage.setItem('__fakePushLog', JSON.stringify(l)); } catch { /* blocked */ }
   };
-  const save = () => { try { sessionStorage.setItem(KEEP, JSON.stringify({ permission: fp.permission, sub: fp.sub ? fp.sub.toJSON() : null })); } catch { /* blocked */ } };
+  const save = () => { try { sessionStorage.setItem(KEEP, JSON.stringify({ permission: fp.permission, sub: fp.sub ? fp.sub.toJSON() : null, subKey: fp.subKey })); } catch { /* blocked */ } };
   function makeSub(json) {
     const j = json || {
       endpoint: `https://${fp.host}/fcm/send/${rand(11)}:APA91bH-${rand(40)}`,
@@ -44,12 +47,13 @@
     const s = {
       endpoint: j.endpoint,
       toJSON: () => JSON.parse(JSON.stringify(j)),
-      unsubscribe: async () => { fp.calls.push('unsubscribe'); if (fp.sub === s) { fp.sub = null; save(); } return true; },
+      unsubscribe: async () => { fp.calls.push('unsubscribe'); if (fp.sub === s) { fp.sub = null; fp.subKey = null; save(); } return true; },
     };
     return s;
   }
-  if (kept && kept.sub) fp.sub = makeSub(kept.sub);
+  if (kept && kept.sub) { fp.sub = makeSub(kept.sub); fp.subKey = kept.subKey || null; }
   else if (seed.subscribed) fp.sub = makeSub();
+  logKept('load');                                     // (one mark per page load in the kept log)
   fp.makeSub = makeSub;
   fp.save = save;
 
@@ -57,9 +61,11 @@
     getSubscription: async () => fp.sub,
     subscribe: async (opts) => {
       const key = opts && opts.applicationServerKey;
-      fp.calls.push({ subscribe: key ? btoa(String.fromCharCode(...new Uint8Array(key.buffer || key))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : null, userVisibleOnly: !!(opts && opts.userVisibleOnly) });
+      const k = key ? btoa(String.fromCharCode(...new Uint8Array(key.buffer || key))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : null;
+      fp.calls.push({ subscribe: k, userVisibleOnly: !!(opts && opts.userVisibleOnly) });
       if (fp.permission !== 'granted') throw new DOMException('Registration failed - permission denied', 'NotAllowedError');
-      if (!fp.sub) fp.sub = makeSub();
+      if (fp.sub && fp.subKey && fp.subKey !== k) throw new DOMException('A subscription with a different application server key already exists.', 'InvalidStateError');
+      if (!fp.sub) { fp.sub = makeSub(); fp.subKey = k; }
       save();
       return fp.sub;
     },

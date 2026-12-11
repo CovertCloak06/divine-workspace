@@ -33,11 +33,11 @@ const tagOf = (uid) => crypto.createHash('sha256').update(uid).digest('hex').sli
 const IOS_TEXT = 'On iPhone, reminders come to the Frostline app: tap Share → Add to Home Screen, then open Frostline from its icon.';
 
 /** The app with the fake Supabase and fake push, a saved chat login for `as`, the date fixed. */
-async function remApp(env, { as = 'alice', seed = {}, push = {}, signedIn = true, ...opts } = {}) {
+async function remApp(env, { as = 'alice', seed = {}, push = {}, signedIn = true, storage = {}, ...opts } = {}) {
   const s = { users: USERS, invites: [], friends: [['alice', 'bob'], ['alice', 'carol']], persist: true, ...seed };
   const a = await env.app({
     unlocked: false, width: 390, height: 844, timezoneId: 'Europe/Berlin', locale: 'en-GB', clipboard: true, ...opts,
-    storage: signedIn ? { [STORE]: { access_token: 'tok-seed', refresh_token: 'ref-seed', user: { id: ID[as], email: `${as}@frostline.invalid` } } } : null,
+    storage: { ...(signedIn ? { [STORE]: { access_token: 'tok-seed', refresh_token: 'ref-seed', user: { id: ID[as], email: `${as}@frostline.invalid` } } } : {}), ...storage },
     init: [{ fn: (x) => { window.__FAKE_CHAT_SEED__ = x; }, arg: s }, { path: FAKE }, { fn: (x) => { window.__FAKE_PUSH_SEED__ = x; }, arg: push }, { path: PUSH }],
   });
   await a.page.clock.setFixedTime(NOW);
@@ -203,6 +203,8 @@ siteSuite('reminders', (env) => {
       await page.click('.rm-section .rm-on');
       await toastIs(page, 'Reminders don\'t work in this browser yet — try Chrome');
       assert.deepEqual(await devices(page), [], 'an unknown push service is never saved');
+      assert.equal(await page.evaluate(() => window.__fakePush.sub), null, '… and the browser lets go of the subscription too');
+      assert.ok((await pushCalls(page)).includes('unsubscribe'));
       assert.deepEqual(errors, []);
     }
     {
@@ -327,6 +329,11 @@ siteSuite('reminders', (env) => {
     for (let i = 1; i <= 5; i++) assert.equal((await out('bob', 'push_subscribe', { ...good, p_endpoint: `https://fcm.googleapis.com/fcm/send/p${i}:x` })).ok, 0);
     assert.equal((await out('bob', 'push_subscribe', { ...good, p_endpoint: 'https://fcm.googleapis.com/fcm/send/p6:x' })).ok, 1);
     assert.equal((await devices(page)).some((d) => d.endpoint.includes('/p1:')), false);
+    // a phone address of another account with other keys: refused (the same browser shows the same keys)
+    await backend(page, () => window.__fakeChat.addUser({ username: 'yan', password: 'yanpass123' }));
+    assert.deepEqual(Object.values(await out('yan', 'push_subscribe', { ...good, p_endpoint: 'https://fcm.googleapis.com/fcm/send/p6:x', p_p256dh: 'C'.repeat(87) })),
+      ['This phone gets reminders for another account — turn them off there first', '42501']);
+    assert.equal((await out('yan', 'push_subscribe', { ...good, p_endpoint: 'https://fcm.googleapis.com/fcm/send/p6:x' })).ok, 0, 'the same keys: it moves over (a shared phone)');
     // 100 events with reminders at most
     await backend(page, ({ g }) => { const f = window.__fakeChat; for (let i = 0; i < 100; i++) f.reminders.push({ user_id: f.idOf('bob'), event_id: 1000 + i, minutes: [10] }); f.addEvent(g, { title: 'One more' }); }, { g: gid });
     const more = await backend(page, () => window.__fakeChat.chatEvents.at(-1).id);
@@ -340,7 +347,8 @@ siteSuite('reminders', (env) => {
       const f = window.__fakeChat;
       for (let i = 1; i <= 5; i++) f.pushDevices.push({ id: f.nextDeviceId++, user_id: f.idOf('alice'), endpoint: `https://fcm.googleapis.com/fcm/send/old${i}:x`, p256dh: 'B'.repeat(87), auth: 'A'.repeat(22), key_version: 1, platform: 'android', created_at: `2026-11-0${i}T10:00:00.000Z`, last_ok_at: null, fail_count: 0 });
       const keep = f.pushDevices.at(-1).id;      // (rows of a phone that stays)
-      f.pushQueue.push({ id: 1, device_id: keep, status: 'sent' }, { id: 2, device_id: keep, status: 'sent' }, { id: 3, device_id: keep, status: 'failed' });
+      f.pushQueue.push({ id: 1, device_id: keep, status: 'sent' }, { id: 2, device_id: keep, status: 'sent' }, { id: 3, device_id: keep, status: 'failed' },
+        { id: 4, device_id: keep, status: 'dropped', user_id: 'u', event_id: 1, occurrence_at: 'x', minutes: 10 });
       f.pushBadToken = 2;
     });
     await openSettings(page);
@@ -358,6 +366,7 @@ siteSuite('reminders', (env) => {
     assert.match(room, /5 phones have reminders on\./);
     assert.match(room, /Last 7 days: 2 sent, 1 could not be delivered\./);
     assert.match(room, /2 calls to the reminder sender with a wrong key in the last day/);
+    assert.match(room, /1 reminders were skipped in the last 7 days: one person had more than 40 in the same hour\./);
     assert.deepEqual(errors, []);
   });
 
@@ -392,6 +401,77 @@ siteSuite('reminders', (env) => {
     assert.equal(await page.evaluate(() => window.__fakePush.sub), null, 'but the phone let go');
     assert.equal((await devices(page)).length, 1, '(the database row goes when the push service answers 410)');
     assert.deepEqual(errors.filter((e) => !/401|403/.test(e)), []);
+  });
+
+  test('Supabase ends the login by itself (SIGNED_OUT, not asked for): this phone stops getting reminders, on the phone only', async () => {
+    const { page, errors } = await remApp(env);
+    await openSettings(page);
+    await page.click('.rm-section .rm-on');
+    await toastIs(page, 'Reminders are on for this phone');
+    await backend(page, () => window.__fakeChat.fireAuth('SIGNED_OUT'));
+    await page.waitForFunction(() => window.__fakePush.sub === null);
+    assert.ok((await pushCalls(page)).includes('unsubscribe'), 'the browser lets go of the subscription');
+    assert.equal((await rpcCalls(page, 'push_unsubscribe')).length, 0, '(no call with a login that is gone)');
+    assert.equal(await page.evaluate(() => localStorage.getItem('frostline:push')), null);
+    await page.waitForFunction(() => new Promise((resolve) => {
+      const r = indexedDB.open('frostline-push', 1);
+      r.onsuccess = () => { const q = r.result.transaction('kv').objectStore('kv').get('state'); q.onsuccess = () => { r.result.close(); resolve(q.result?.u === ''); }; };
+    }));
+    await page.waitForSelector('.chat-panel[data-screen=auth]');
+    assert.match(await page.textContent('.chat-panel'), /You were signed out\. Sign in again to keep chatting\./);
+    assert.deepEqual(errors, []);
+  });
+
+  test('reminders were on here but nobody is signed in when Frostline opens: the phone lets go (without loading chat, and also when chat finds the login gone)', async () => {
+    const opt = { 'frostline:push': { uid: ID.alice, hash: 'x', key: `B${'A'.repeat(86)}`, version: 1 } };
+    {
+      const { page, errors } = await remApp(env, { signedIn: false, storage: opt, push: { subscribed: true, permission: 'granted' } });
+      await page.waitForFunction(() => window.__fakePush.sub === null);
+      assert.equal(await page.evaluate(() => localStorage.getItem('frostline:push')), null);
+      assert.deepEqual(errors, []);
+    }
+    {
+      // a saved login for an account that is gone: chat starts, finds no session, and lets go too
+      const ghost = { 'sb-rqfmlniwobkvlenrqfjr-auth-token': { access_token: 't', refresh_token: 'r', user: { id: '00000000-0000-4000-8000-0000000000ff', email: 'ghost@frostline.invalid' } } };
+      const { page, errors } = await remApp(env, { signedIn: false, storage: { ...opt, ...ghost }, push: { subscribed: true, permission: 'granted' } });
+      await page.waitForFunction(() => window.__fakePush.sub === null, null, { timeout: 15000 });
+      assert.equal(await page.evaluate(() => localStorage.getItem('frostline:push')), null);
+      assert.deepEqual(errors, []);
+    }
+  });
+
+  test('new keys on the server (VAPID_VERSION 2): the next open signs this phone up again with them, and forgets the old address in the same call', async () => {
+    const { page, errors } = await remApp(env);
+    await openSettings(page);
+    await page.click('.rm-section .rm-on');
+    await toastIs(page, 'Reminders are on for this phone');
+    const ep1 = await page.evaluate(() => window.__fakePush.sub.endpoint);
+    await page.evaluate(() => sessionStorage.setItem('__fakePushKey', JSON.stringify({ publicKey: `C${'D'.repeat(86)}`, version: 2 })));
+    await page.reload();
+    await page.waitForFunction(() => document.documentElement.dataset.chat === 'member', null, { timeout: 15000 });
+    await page.waitForFunction(() => window.__fakeChat.calls.some((c) => c.name === 'push_subscribe'), null, { timeout: 15000 });
+    const keyCalls = await page.evaluate(() => window.__fakeChat.calls.filter((c) => c.name === 'fn.push-key'));
+    assert.equal(keyCalls[0].cache, 'no-store', 'the key is asked for fresh on every open (not from an hour-old copy)');
+    const ep2 = await page.evaluate(() => window.__fakePush.sub.endpoint);
+    assert.notEqual(ep2, ep1);
+    assert.deepEqual((await rpcCalls(page, 'push_subscribe')).map((a) => [a.p_endpoint, a.p_key_version, a.p_old_endpoint]), [[ep2, 2, ep1]]);
+    assert.deepEqual((await devices(page)).map((d) => [d.endpoint, d.key_version]), [[ep2, 2]], 'no orphaned row left for the old one');
+    assert.equal((await pushCalls(page)).includes('requestPermission'), false, 'never asks');
+    assert.deepEqual(errors, []);
+  });
+
+  test('turning on where the browser still holds a subscription made with other keys: that one goes, and Frostline forgets its address in the same call', async () => {
+    const { page, errors } = await remApp(env, { push: { subscribed: true, subscribedKey: `Z${'Z'.repeat(86)}`, permission: 'granted' } });
+    const oldEp = await page.evaluate(() => window.__fakePush.sub.endpoint);
+    await backend(page, (e) => { const f = window.__fakeChat; f.pushDevices.push({ id: f.nextDeviceId++, user_id: f.idOf('alice'), endpoint: e, p256dh: 'B'.repeat(87), auth: 'A'.repeat(22), key_version: 1, platform: 'android', created_at: new Date().toISOString(), last_ok_at: null, fail_count: 0 }); }, oldEp);
+    await openSettings(page);
+    await page.click('.rm-section .rm-on');
+    await toastIs(page, 'Reminders are on for this phone');
+    const ep = await page.evaluate(() => window.__fakePush.sub.endpoint);
+    assert.notEqual(ep, oldEp);
+    assert.deepEqual((await rpcCalls(page, 'push_subscribe')).map((a) => a.p_old_endpoint), [oldEp]);
+    assert.deepEqual((await devices(page)).map((d) => d.endpoint), [ep], 'the old row is gone (it would never fail, so never be cleaned up)');
+    assert.deepEqual(errors, []);
   });
 
   test('every open checks this phone quietly: a lost subscription, a phone the database forgot, a renewed address (old → new); never a question', async () => {
@@ -455,30 +535,47 @@ siteSuite('reminders', (env) => {
     assert.deepEqual(errors, []);
   });
 
-  test('the self-heal on a new version keeps a service worker that holds reminders (it is updated, not dropped); one without them is dropped as before', async () => {
-    for (const subscribed of [true, false]) {
-      const ctx = await env.browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
-      await ctx.addInitScript((x) => { window.__FAKE_PUSH_SEED__ = x; }, { subscribed, permission: 'granted' });
-      await ctx.addInitScript({ path: PUSH });
-      await ctx.addInitScript(() => { try { localStorage.setItem('frostline:age18', '1'); } catch { /* blocked */ } });
-      await ctx.route((url) => url.hostname !== '127.0.0.1', (route) => route.abort());
-      await ctx.route('**/art.js*', (route) => route.fulfill({ status: 200, contentType: 'text/javascript', body: 'window.ART = [];' }));
-      await ctx.route('**/version.json*', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"version":"wos999"}' }));
-      const page = await ctx.newPage();
-      let loads = 0;
-      page.on('load', () => { loads += 1; });
-      await page.goto(`${env.server.url}/index.html`, { waitUntil: 'load' });
-      await page.waitForFunction(() => sessionStorage.getItem('fl:heal') === 'wos999');
-      await page.waitForFunction(() => document.readyState === 'complete');
-      await page.waitForTimeout(800);
-      assert.equal(await page.evaluate(() => performance.getEntriesByType('navigation')[0].type), 'reload', 'the page reloaded once with the fresh build');
-      assert.ok(loads >= 1);
-      const log = await page.evaluate(() => JSON.parse(sessionStorage.getItem('__fakePushLog') || '[]'));
-      if (subscribed) assert.equal(log.includes('unregister'), false, 'a service worker that holds reminders is never dropped');
-      else assert.ok(log.includes('unregister'), 'one without reminders is dropped, as before');
-      assert.ok(log.includes('update'), 'and is told to update');
-      await ctx.close();
-    }
+  /** index.html with a fake push registration; version.json answers `versions` in turn (the last one again after that). */
+  async function healPage({ subscribed, versions }) {
+    const ctx = await env.browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+    await ctx.addInitScript((x) => { window.__FAKE_PUSH_SEED__ = x; }, { subscribed, permission: 'granted' });
+    await ctx.addInitScript({ path: PUSH });
+    await ctx.addInitScript(() => { try { localStorage.setItem('frostline:age18', '1'); } catch { /* blocked */ } });
+    await ctx.route((url) => url.hostname !== '127.0.0.1', (route) => route.abort());
+    await ctx.route('**/art.js*', (route) => route.fulfill({ status: 200, contentType: 'text/javascript', body: 'window.ART = [];' }));
+    let asked = 0;
+    await ctx.route('**/version.json*', (route) => {
+      const v = versions[Math.min(asked, versions.length - 1)];
+      asked += 1;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ version: v }) });
+    });
+    const page = await ctx.newPage();
+    await page.goto(`${env.server.url}/index.html`, { waitUntil: 'load' });
+    await page.waitForTimeout(2500);                        // (time for every reload it wants to do)
+    await page.waitForFunction(() => document.readyState === 'complete');
+    // the kept log, cut into page loads: [[calls of load 1], [calls of load 2], …]
+    const log = await page.evaluate(() => JSON.parse(sessionStorage.getItem('__fakePushLog') || '[]'));
+    const loads = [];
+    for (const c of log) { if (c === 'load') loads.push([]); else loads.at(-1)?.push(c); }
+    await ctx.close();
+    return loads;
+  }
+  test('the self-heal on a new version keeps a service worker that holds reminders (updated, not dropped); one without them is dropped as before', async () => {
+    const kept = await healPage({ subscribed: true, versions: ['wos999', 'wos131'] });
+    assert.equal(kept.length, 2, 'one reload, and the new build is running');
+    assert.equal(kept.flat().includes('unregister'), false, 'a service worker that holds reminders is never dropped');
+    assert.ok(kept[0].includes('update'), 'it is told to update');
+    const plain = await healPage({ subscribed: false, versions: ['wos999', 'wos131'] });
+    assert.equal(plain.length, 2);
+    assert.ok(plain[0].includes('unregister'), 'one without reminders is dropped, as before');
+  });
+
+  test('the self-heal\'s safety valve: still the old build after the gentle reload → every service worker is dropped once (reminders sign up again by themselves), then it stops', async () => {
+    const loads = await healPage({ subscribed: true, versions: ['wos999'] });
+    assert.equal(loads.length, 3, 'two reloads, then it stops (no loop)');
+    assert.equal(loads[0].includes('unregister'), false, 'the first try keeps the reminders');
+    assert.ok(loads[1].includes('unregister'), 'the second drops the stuck worker anyway');
+    assert.equal(loads[2].includes('unregister'), false, 'and then it leaves things alone');
   });
 
   test('a database without the reminders update: no reminder controls anywhere, nothing shown as broken', async () => {

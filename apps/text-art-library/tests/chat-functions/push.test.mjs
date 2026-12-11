@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-  handle, run, BATCH, PARALLEL, ENDPOINT_PATTERN, endpointOk, safePayload, cleanTitle, retryAfter, resetVapidCache,
+  handle, run, BATCH, PARALLEL, ENDPOINT_PATTERN, endpointOk, safePayload, cleanTitle, retryAfter, resetMemory, TRUST_MS,
 } from '../../supabase/functions/chat-push/handler.ts';
 
 const BASE = 'https://proj.supabase.co';
@@ -38,11 +38,11 @@ function signVapid(audience, exp) {
 const UUID = '11111111-2222-4333-8444-555555555555';
 const ep = (n, host = 'fcm.googleapis.com') => `https://${host}/fcm/send/dev${n}:APA91bH-x${n}`;
 const payload = (extra = {}) => ({ t: 'r', e: 7, c: UUID, title: 'Bear Trap 1', start: '2026-12-11T19:00:00Z', min: 10, u: '0123abcd', ...extra });
-const row = (n, extra = {}) => ({ queue_id: n, endpoint: ep(n), p256dh: 'B'.repeat(87), auth: 'A'.repeat(22), payload: payload(), ttl: 600, topic: `topic${n}`, ...extra });
+const row = (n, extra = {}) => ({ queue_id: n, endpoint: ep(n), p256dh: 'B'.repeat(87), auth: 'A'.repeat(22), payload: payload(), ttl: 600, topic: `topic${n}`, lease: 1, ...extra });
 
 /** The database (RPCs) and the push services, faked. answers: endpoint → status | 'throw' | { status, headers }. */
-function world({ rows = [], answers = {}, claimFails = false, now = Date.parse('2026-12-11T18:50:00Z') } = {}) {
-  const w = { rpc: [], sends: [], built: [], logs: [], signed: [], pending: [], inflight: 0, maxInflight: 0, now };
+function world({ rows = [], answers = {}, claimFails = false, settleFails = 0, settleRefuses = false, claimDelay = 0, good = TOKEN, now = Date.parse('2026-12-11T18:50:00Z') } = {}) {
+  const w = { rpc: [], sends: [], built: [], logs: [], signed: [], pending: [], slept: [], inflight: 0, maxInflight: 0, now, settleFails };
   const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   w.fetch = async (url, init = {}) => {
     const u = new URL(url);
@@ -53,8 +53,16 @@ function world({ rows = [], answers = {}, claimFails = false, now = Date.parse('
       assert.equal(headers.get('Authorization'), null, 'a new-style key never goes on Authorization');
       const args = JSON.parse(init.body);
       w.rpc.push({ name, args });
+      if (name === 'push_claim' && claimDelay) await new Promise((r) => setTimeout(r, claimDelay));
+      // (the database refuses a wrong token: PostgREST answers 403 for the server key)
+      if ((name === 'push_claim' || name === 'push_settle') && args.p_token !== good) return reply(403, { message: 'Not allowed' });
       if (name === 'push_claim') return claimFails ? reply(500, { message: 'down' }) : reply(200, rows);
-      if (name === 'push_settle') return reply(200, args.p_results.length);
+      if (name === 'push_settle') {
+        if (settleRefuses) return reply(403, { message: 'Not allowed' });      // (the token changed meanwhile)
+        if (w.settleFails > 0) { w.settleFails -= 1; return reply(503, { message: 'busy' }); }
+        return reply(200, args.p_results.length);
+      }
+      if (name === 'push_bad_token') return reply(200, null);
       if (name === 'push_kick') return reply(200, 1);
       return reply(404, {});
     }
@@ -82,6 +90,7 @@ function world({ rows = [], answers = {}, claimFails = false, now = Date.parse('
     now: () => w.now,
     waitUntil: (p) => w.pending.push(p),
     log: (m) => w.logs.push(m),
+    sleep: async (ms) => { w.slept.push(ms); },
   };
   w.settle = () => Promise.all(w.pending.splice(0));
   w.results = () => w.rpc.find((c) => c.name === 'push_settle')?.args.p_results;
@@ -89,7 +98,7 @@ function world({ rows = [], answers = {}, claimFails = false, now = Date.parse('
 }
 const post = (headers = { 'x-push-token': TOKEN }) => new Request('https://fn.local/chat-push', { method: 'POST', headers, body: '{}' });
 
-beforeEach(() => resetVapidCache());
+beforeEach(() => resetMemory());
 
 test('no token, or a malformed one: 401 at once, before any database call', async () => {
   for (const t of [null, '', 'ab'.repeat(31), 'AB'.repeat(32), `${'ab'.repeat(32)}0`, 'zz'.repeat(32), `${'ab'.repeat(31)} a`]) {
@@ -141,7 +150,7 @@ test('a run: 202 at once, then claim → send each → settle, with the token, t
   assert.deepEqual(w.rpc.map((c) => c.name), ['push_claim', 'push_settle'], 'no push_kick: the batch was not full');
   assert.deepEqual(w.rpc[0].args, { p_token: TOKEN, p_limit: BATCH });
   assert.equal(w.rpc[1].args.p_token, TOKEN);
-  assert.deepEqual(w.results(), [{ id: 1, status: 201 }, { id: 2, status: 201 }, { id: 3, status: 201 }]);
+  assert.deepEqual(w.results(), [{ id: 1, lease: 1, status: 201 }, { id: 2, lease: 1, status: 201 }, { id: 3, lease: 1, status: 201 }], 'each result with its lease');
   assert.deepEqual(w.sends.map((s) => s.url).sort(), [ep(1), ep(2), ep(3, 'web.push.apple.com')].sort());
   for (const s of w.sends) {
     const h = new Headers(s.init.headers);
@@ -182,7 +191,7 @@ test('what the push services answer is reported as it is: sent, gone (404/410), 
   assert.deepEqual(w.results(), [
     { id: 1, status: 201 }, { id: 2, status: 404 }, { id: 3, status: 410 }, { id: 4, status: 429, retry_after: 120 },
     { id: 5, status: 503, retry_after: 300 }, { id: 6, status: 0 }, { id: 7, status: 413 }, { id: 8, status: 302 },
-  ]);
+  ].map((r) => ({ id: r.id, lease: 1, status: r.status, ...(r.retry_after ? { retry_after: r.retry_after } : {}) })));
   assert.equal(w.sends.filter((s) => s.url.includes('evil')).length, 0, 'a redirect is not followed');
   assert.deepEqual(w.logs, ['chat-push: 8 claimed, 1 sent, 7 not sent']);
 });
@@ -289,4 +298,105 @@ test('Retry-After: seconds or a date, kept between 1 second and 1 day', () => {
   assert.equal(retryAfter(new Date(now + 90000).toUTCString(), now), 90);
   assert.equal(retryAfter(new Date(now - 90000).toUTCString(), now), 1);
   assert.equal(retryAfter('soon', now), null);
+});
+
+test('each result goes back with the lease it was claimed under (a later claim of the same row has another)', async () => {
+  const w = world({ rows: [row(1, { lease: 3 }), row(2, { lease: 1 })] });
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  assert.deepEqual(w.results().map((r) => [r.id, r.lease]), [[1, 3], [2, 1]]);
+});
+
+test('the report is tried 3 times (after 1 s and 3 s): otherwise the whole batch would go out again', async () => {
+  const twice = world({ rows: [row(1), row(2)], settleFails: 2 });
+  await handle(post(), ENV, twice.deps);
+  await twice.settle();
+  assert.equal(twice.rpc.filter((c) => c.name === 'push_settle').length, 3);
+  assert.deepEqual(twice.slept, [1000, 3000]);
+  assert.deepEqual(twice.logs, ['chat-push: 2 claimed, 2 sent, 0 not sent']);
+  const never = world({ rows: [row(1)], settleFails: 9 });
+  await handle(post(), ENV, never.deps);
+  await never.settle();
+  assert.equal(never.rpc.filter((c) => c.name === 'push_settle').length, 3, 'three tries, no more');
+  assert.equal(never.logs[0], 'chat-push: could not settle (push_settle answered 503)');
+  const refused = world({ rows: [row(1)], settleRefuses: true });
+  await handle(post(), ENV, refused.deps);
+  await refused.settle();
+  assert.equal(refused.rpc.filter((c) => c.name === 'push_settle').length, 1, 'a refusal (the token changed) is not tried again');
+  assert.deepEqual(refused.slept, []);
+});
+
+test('signing or encrypting failing this time is "try again later" (0), not "failed for good" (400)', async () => {
+  const w = world({ rows: [row(1), row(2, { endpoint: ep(2, 'web.push.apple.com') })] });
+  w.deps.signVapid = (aud) => { if (aud.includes('apple')) throw new Error('key trouble'); return signVapid(aud, 1); };
+  const build = w.deps.buildRequest;
+  w.deps.buildRequest = (sub, text, opts) => { if (sub.endpoint === ep(1)) throw new Error('ecdh trouble'); return build(sub, text, opts); };
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  assert.deepEqual(w.results().map((r) => r.status), [0, 0]);
+  assert.equal(w.sends.length, 0);
+  // the failed signature is not kept: the next run signs again
+  w.deps.signVapid = (aud, exp) => signVapid(aud, exp);
+  w.deps.buildRequest = build;
+  w.rpc.length = 0;
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  assert.deepEqual(w.results().map((r) => r.status), [201, 201]);
+});
+
+test('a wrong token: the database refuses it once; after that this copy refuses it (and any other token while it trusts the right one) with no database call; refusals are reported at most once a minute', async () => {
+  const bad = 'cd'.repeat(32);
+  const w = world({ rows: [row(1)] });
+  // the right token, accepted: trusted from now on
+  assert.equal((await handle(post(), ENV, w.deps)).status, 202);
+  await w.settle();
+  const before = w.rpc.length;
+  // another token while the right one is trusted: refused at once, nothing asked of the database but one batched report
+  const r1 = await handle(post({ 'x-push-token': bad }), ENV, w.deps);
+  assert.equal(r1.status, 401);
+  await w.settle();
+  assert.deepEqual(w.rpc.slice(before).map((c) => [c.name, c.args]), [['push_bad_token', { p_count: 1 }]]);
+  for (let i = 0; i < 5; i++) assert.equal((await handle(post({ 'x-push-token': bad }), ENV, w.deps)).status, 401);
+  await w.settle();
+  assert.equal(w.rpc.length, before + 1, 'no database call at all for the next five (not even a report: once a minute)');
+  w.now += 61000;
+  await handle(post({ 'x-push-token': bad }), ENV, w.deps);
+  await w.settle();
+  assert.deepEqual(w.rpc.at(-1), { name: 'push_bad_token', args: { p_count: 6 } }, 'a minute later: one report for all six');
+  // the right token still works
+  assert.equal((await handle(post(), ENV, w.deps)).status, 202);
+  await w.settle();
+  // after 5 minutes without an accepted call, a new token is asked about again (so a new token after
+  // the migration is applied again is not locked out for long)
+  assert.equal(TRUST_MS, 5 * 60 * 1000);
+  w.now += 5 * 60 * 1000 + 1000;
+  const fresh = 'ef'.repeat(32);
+  assert.equal((await handle(post({ 'x-push-token': fresh }), ENV, w.deps)).status, 202);
+  await w.settle();
+  assert.deepEqual(w.rpc.filter((c) => c.name === 'push_claim').at(-1).args.p_token, fresh, 'asked the database');
+  assert.ok(w.logs.includes('chat-push: a wrong token was refused'));
+  // the database refused it: the next try with it is refused here, with no call
+  const calls = w.rpc.length;
+  assert.equal((await handle(post({ 'x-push-token': fresh }), ENV, w.deps)).status, 401);
+  await w.settle();
+  assert.ok(w.rpc.slice(calls).every((c) => c.name === 'push_bad_token'), 'no claim, at most a report');
+});
+
+test('a cold copy with a wrong token asks the database once, which refuses it; nothing is sent', async () => {
+  const w = world({ rows: [row(1)], good: 'ab'.repeat(32) });
+  const res = await handle(post({ 'x-push-token': '12'.repeat(32) }), ENV, w.deps);
+  assert.equal(res.status, 202, '(the database decides; the reply cannot tell)');
+  await w.settle();
+  assert.deepEqual(w.rpc.map((c) => c.name), ['push_claim', 'push_bad_token']);
+  assert.equal(w.sends.length, 0);
+  for (const l of w.logs) assert.ok(!l.includes('12'.repeat(32)), 'the token is never logged');
+});
+
+test('a wrong token is not trusted while the database is still deciding: the right one, arriving meanwhile, still goes through', async () => {
+  const w = world({ rows: [row(1)], claimDelay: 30 });
+  assert.equal((await handle(post({ 'x-push-token': '34'.repeat(32) }), ENV, w.deps)).status, 202);
+  await new Promise((r) => setTimeout(r, 10));              // (the database is still deciding about it)
+  assert.equal((await handle(post(), ENV, w.deps)).status, 202, 'the right token is not turned away');
+  await w.settle();
+  assert.equal(w.sends.length, 1);
 });

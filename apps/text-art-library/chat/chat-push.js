@@ -5,10 +5,11 @@
 // the clean-up when someone signs out, and what the service worker (sw.js) needs to know —
 // whose phone this is, quiet hours, the public key — kept in IndexedDB.
 // The browser's own question is only ever asked from a tap, never when a page loads.
-import { PUSH_FN } from './chat-api.js';
+import { PUSH_FN, PUSH_OPT_KEY } from './chat-api.js';
 
-const OPT_KEY = 'frostline:push';         // this browser opted in: { uid, hash, key, version }
+const OPT_KEY = PUSH_OPT_KEY;             // this browser opted in: { uid, hash, key, version }
 const KEY_CACHE = 'frostline:push-key';   // the public key: { publicKey, version, at }
+const KEY_TTL = 3600000;                  // kept an hour (chat-push serves it with max-age=3600)
 const QUIET_KEY = 'frostline:quiet';      // quiet hours: { from, to } (the phone's own hours)
 const DB_NAME = 'frostline-push';         // shared with sw.js
 const PUBLIC_KEY = /^[A-Za-z0-9_-]{87}$/;
@@ -98,14 +99,15 @@ export async function setQuiet(q) {
 
 /* ---------------- the public key (served by chat-push) ---------------- */
 let keyPromise = null;
-/** { publicKey, version }: from this phone's copy (a day old at most) or the server. */
+/** { publicKey, version }: this phone's copy (an hour old at most), or — force — straight from the
+ *  server (every open does that, so new keys reach every phone the next time Frostline opens). */
 export function pushKey({ force = false } = {}) {
   const c = readJson(KEY_CACHE);
-  if (!force && c && PUBLIC_KEY.test(c.publicKey || '') && Number.isInteger(c.version) && Date.now() - Number(c.at) < 86400000) {
+  if (!force && c && PUBLIC_KEY.test(c.publicKey || '') && Number.isInteger(c.version) && Date.now() - Number(c.at) < KEY_TTL) {
     return Promise.resolve({ publicKey: c.publicKey, version: c.version });
   }
   if (!keyPromise) {
-    keyPromise = fetch(PUSH_FN, { method: 'GET' }).then(async (res) => {
+    keyPromise = fetch(PUSH_FN, { method: 'GET', cache: force ? 'no-store' : 'default' }).then(async (res) => {
       let b = null;
       try { b = await res.json(); } catch { /* not JSON */ }
       if (!res.ok || !b || !PUBLIC_KEY.test(b.publicKey || '')) throw new Error('Reminders are not ready yet — try again later');
@@ -127,16 +129,21 @@ async function currentSub() {
   const reg = await registration();
   try { return reg ? await reg.pushManager.getSubscription() : null; } catch { return null; }
 }
+/** { sub, old }: old is the address of a subscription that had to go (another key), so Frostline
+ *  can forget it in the same call — otherwise its row would linger and count towards the 5. */
 async function subscribe(reg, key) {
   const opts = { userVisibleOnly: true, applicationServerKey: keyBytes(key.publicKey) };
-  try { return await reg.pushManager.subscribe(opts); } catch (e) {
+  try { return { sub: await reg.pushManager.subscribe(opts), old: null }; } catch (e) {
     // signed up with another key before: let that one go and sign up again
-    const old = await reg.pushManager.getSubscription().catch(() => null);
-    if (!old) throw e;
-    await old.unsubscribe().catch(() => {});
-    return reg.pushManager.subscribe(opts);
+    const prev = await reg.pushManager.getSubscription().catch(() => null);
+    if (!prev) throw e;
+    const old = prev.endpoint;
+    await prev.unsubscribe().catch(() => {});
+    return { sub: await reg.pushManager.subscribe(opts), old };
   }
 }
+/** The database said no (not just "could not reach it"). */
+const refusedByDb = (e) => ['22023', '42501', '54000'].includes(e?.code);
 function subParts(sub) {
   const j = sub.toJSON ? sub.toJSON() : sub;
   return { endpoint: j.endpoint, p256dh: toB64url(j.keys?.p256dh), auth: toB64url(j.keys?.auth) };
@@ -167,8 +174,12 @@ export async function turnOn(app) {
   const key = await pushKey();                       // (usually already on the phone: the screen asked early)
   const perm = await Notification.requestPermission();
   if (perm !== 'granted') throw new Error(perm === 'denied' ? BLOCKED_TEXT : 'Reminders are still off — tap again when you’re ready');
-  const sub = await subscribe(reg, key);
-  const dropped = await saveDevice(app.api, sub, key);
+  const { sub, old } = await subscribe(reg, key);
+  let dropped;
+  try { dropped = await saveDevice(app.api, sub, key, old); } catch (e) {
+    await sub.unsubscribe().catch(() => {});        // (not saved: the browser must not keep it either)
+    throw e;
+  }
   writeJson(OPT_KEY, { uid: app.me.id, hash: await sha256hex(sub.endpoint), key: key.publicKey, version: key.version });
   const q = getQuiet();
   await writeSwState({ u: await userTag(app.me.id), key: key.publicKey, qs: q ? q.from : null, qe: q ? q.to : null, changed: null });
@@ -197,18 +208,30 @@ export async function reconcile(app) {
   const reg = await registration();
   if (!reg) return 'skipped';
   let key;
-  try { key = await pushKey(); } catch { return 'skipped'; }
+  try { key = await pushKey({ force: true }); } catch { return 'skipped'; }   // (fresh: keys may have changed)
   const st = await readSwState();
-  const old = typeof st.changed?.old === 'string' ? st.changed.old : null;
+  let old = typeof st.changed?.old === 'string' ? st.changed.old : null;
   let sub = await reg.pushManager.getSubscription().catch(() => null);
-  if (sub && opt.key && opt.key !== key.publicKey) { await sub.unsubscribe().catch(() => {}); sub = null; }
+  if (sub && opt.key && opt.key !== key.publicKey) {         // new keys: sign up again, and forget the old one
+    old = old || sub.endpoint;
+    await sub.unsubscribe().catch(() => {});
+    sub = null;
+  }
   let renewed = false;
-  if (!sub) { sub = await subscribe(reg, key); renewed = true; }
+  if (!sub) { const got = await subscribe(reg, key); sub = got.sub; old = old || got.old; renewed = true; }
   const hash = await sha256hex(sub.endpoint);
   let devices;
   try { devices = await app.api.myPushDevices(); } catch { return 'skipped'; }   // (offline, or an older database)
   const known = devices.some((d) => d.endpoint_hash === hash && Number(d.key_version) === key.version);
-  if (!known || old) await saveDevice(app.api, sub, key, old && old !== sub.endpoint ? old : null);
+  if (!known || old) {
+    try { await saveDevice(app.api, sub, key, old && old !== sub.endpoint ? old : null); } catch (e) {
+      if (refusedByDb(e)) {                                   // (refused: let go here too; offline: try next time)
+        await sub.unsubscribe().catch(() => {});
+        writeJson(OPT_KEY, null);
+      }
+      return 'skipped';
+    }
+  }
   writeJson(OPT_KEY, { uid: me.id, hash, key: key.publicKey, version: key.version });
   await writeSwState({ key: key.publicKey, changed: null });
   return renewed || !known || old ? 'saved' : 'ok';

@@ -2,7 +2,7 @@
 // (☰) — the card, and the chat rows under it — and "Send to a friend" in the picture view.
 // The chat itself and the Supabase library load only when someone opens chat — or quietly
 // in the background for a member already signed in on this device, so the counts can show.
-import { hasSavedSession } from './chat-api.js';
+import { hasSavedSession, hasPushOptIn } from './chat-api.js';
 
 const btn = document.getElementById('btn-chat');
 let uiPromise = null;
@@ -226,6 +226,12 @@ if (navigator.serviceWorker?.addEventListener) {
     }
   });
   try { navigator.serviceWorker.startMessages?.(); } catch { /* not needed there */ }
+}
+
+// Reminders were turned on in this browser, but nobody is signed in any more (the login ran out
+// while Frostline was closed): this phone stops getting them, without loading chat.
+if (!hasSavedSession() && hasPushOptIn()) {
+  import('./chat-push.js').then((m) => m.forgetThisPhone(null, { forced: true })).catch(() => {});
 }
 
 if (hasSavedSession()) {
