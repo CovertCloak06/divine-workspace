@@ -3,10 +3,13 @@
 //   POST  with the header x-push-token (64 hex characters): the database's cron tick (pg_net)
 //         wakes it when reminders are due. It answers 202 at once and then, in the background:
 //         claims a batch (push_claim), sends each one as a Web Push message, reports what the
-//         push services answered (push_settle), and wakes itself again (push_kick) when the batch
-//         was full. The token is checked by the database (push_claim / push_settle compare it,
-//         and only the server key may call them); here a missing or malformed one is refused
-//         before anything else happens.
+//         push services answered (push_settle, tried 3 times, each result with its lease), and
+//         wakes itself again (push_kick) when the batch was full. The token is checked by the
+//         database (push_claim / push_settle refuse a wrong one, and only the server key may call
+//         them); here a missing or malformed one is refused before anything else happens, and a
+//         running copy remembers the last token the database accepted (its hash) for 5 minutes:
+//         another one is refused with no database call at all. Refusals are counted and reported
+//         (push_bad_token) at most once a minute.
 //   GET   the public VAPID key the phones subscribe with: { publicKey, version } (public by design).
 //
 // Safety: every push address is checked against the same allow-list as the database
@@ -33,6 +36,7 @@ export type Deps = {
   /** Keeps the background work alive after the reply (EdgeRuntime.waitUntil). */
   waitUntil: (p: Promise<unknown>) => void;
   log?: (msg: string) => void;
+  sleep?: (ms: number) => Promise<void>;
 };
 
 export const BATCH = 40;          // rows per run; raise only after measuring CPU on the real runtime
@@ -40,6 +44,8 @@ export const PARALLEL = 10;       // sends at the same time
 export const SEND_TIMEOUT_MS = 10000;
 export const VAPID_REUSE_MS = 6 * 3600 * 1000;   // a signed token is reused for 6 h (Apple asks for reuse)
 export const VAPID_LIFETIME_S = 12 * 3600;       // and is valid for 12 h (the limit is 24 h)
+export const TRUST_MS = 5 * 60 * 1000;           // a running copy trusts the last accepted token this long
+export const SETTLE_WAITS = [1000, 3000];        // push_settle is tried again after these waits
 
 /** The push services we send to — the same pattern, character for character, as the database's
  *  chat_push_endpoint_ok (a test compares the two). */
@@ -138,8 +144,35 @@ export function retryAfter(v: string | null, nowMs: number): number | null {
 /* ---- the signed VAPID token, one per push service, reused for 6 hours ---- */
 // (the promise is kept, so ten sends to the same service at once still sign only once)
 const vapidCache = new Map<string, { value: Promise<string>; at: number }>();
-/** Tests: forget the cached tokens. */
-export function resetVapidCache(): void { vapidCache.clear(); }
+
+/* ---- what a running copy remembers about tokens (hashes only) ---- */
+let trusted: { hash: string; at: number } | null = null;   // the last token push_claim accepted
+const refused = new Map<string, number>();                  // tokens the database refused → when
+let badPending = 0;                                         // refusals not reported yet
+let badReportedAt = -Infinity;
+/** Tests: forget everything this copy remembers. */
+export function resetMemory(): void { vapidCache.clear(); trusted = null; refused.clear(); badPending = 0; badReportedAt = -Infinity; }
+export const resetVapidCache = resetMemory;
+
+async function sha256(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+/** One more wrong token: reported to the database at most once a minute (in a batch). */
+function countBad(base: string, key: string, deps: Deps): void {
+  badPending += 1;
+  const now = deps.now();
+  if (now - badReportedAt < 60000) return;
+  badReportedAt = now;
+  const n = badPending;
+  badPending = 0;
+  deps.waitUntil(rpc(base, key, deps.fetch, 'push_bad_token', { p_count: n }).catch(() => { badPending += n; }));
+}
+function rememberRefused(hash: string, now: number): void {
+  refused.set(hash, now);
+  if (refused.size > 100) refused.delete(refused.keys().next().value as string);
+  if (trusted?.hash === hash) trusted = null;
+}
 function vapidAuth(audience: string, deps: Deps): Promise<string> {
   const now = deps.now();
   const hit = vapidCache.get(audience);
@@ -156,31 +189,35 @@ async function rpc(base: string, key: string, fetchFn: FetchFn, name: string, ar
     headers: { ...keyHeaders(key), 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(args),
   });
-  if (!res.ok) throw new Error(`${name} answered ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(`${name} answered ${res.status}`), { status: res.status });
   try { return await res.json(); } catch { return null; }
 }
+const isRefusal = (e: unknown) => [401, 403].includes(Number((e as any)?.status));
 
-type Result = { id: number; status: number; retry_after?: number };
+type Result = { id: number; lease: number; status: number; retry_after?: number };
 
-/** One push. status 400 = not sent (failed a check here); 0 = no answer from the push service. */
+/** One push. status 400 = never sendable (failed a check here); 0 = try again later (no answer
+ *  from the push service, or signing / encrypting it failed this time). */
 async function sendOne(row: any, deps: Deps): Promise<Result> {
   const id = Number(row?.queue_id);
+  const lease = Number(row?.lease);
+  const r = (status: number, extra: Partial<Result> = {}): Result => ({ id, lease, status, ...extra });
   const endpoint = row?.endpoint;
-  if (!endpointOk(endpoint)) return { id, status: 400 };
+  if (!endpointOk(endpoint)) return r(400);
   const payload = safePayload(row.payload);
-  if (!payload) return { id, status: 400 };
+  if (!payload) return r(400);
   const ttl = Math.min(Math.max(Math.round(Number(row.ttl) || 0), 0), 2419200);
   let details: RequestDetails;
   try {
     details = deps.buildRequest({ endpoint, keys: { p256dh: String(row.p256dh), auth: String(row.auth) } }, payload,
       { TTL: ttl, urgency: 'high', ...(TOPIC.test(String(row.topic ?? '')) ? { topic: String(row.topic) } : {}) });
   } catch {
-    return { id, status: 400 };
+    return r(0);                                      // (encrypting failed: try again later)
   }
-  if (!details || details.endpoint !== endpoint) return { id, status: 400 };
+  if (!details || details.endpoint !== endpoint) return r(400);
   const u = new URL(endpoint);
   let authorization: string;
-  try { authorization = await vapidAuth(`${u.protocol}//${u.host}`, deps); } catch { return { id, status: 400 }; }
+  try { authorization = await vapidAuth(`${u.protocol}//${u.host}`, deps); } catch { return r(0); }   // (signing failed)
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(details.headers || {})) {
     const lk = k.toLowerCase();
@@ -194,9 +231,9 @@ async function sendOne(row: any, deps: Deps): Promise<Result> {
     });
     const ra = retryAfter(res.headers.get('retry-after'), deps.now());
     try { await res.body?.cancel(); } catch { /* nothing to read */ }
-    return ra === null ? { id, status: res.status } : { id, status: res.status, retry_after: ra };
+    return ra === null ? r(res.status) : r(res.status, { retry_after: ra });
   } catch {
-    return { id, status: 0 };
+    return r(0);
   }
 }
 
@@ -217,21 +254,36 @@ async function pool<T, R>(items: T[], limit: number, f: (x: T) => Promise<R>): P
 /** One background run: claim, send, settle, and wake again when there may be more. */
 export async function run(token: string, base: string, key: string, deps: Deps): Promise<{ claimed: number; sent: number; failed: number }> {
   const log = deps.log ?? ((m: string) => console.log(m));
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
+  const hash = await sha256(token);
   let rows: any[];
   try {
     const got = await rpc(base, key, deps.fetch, 'push_claim', { p_token: token, p_limit: BATCH });
     rows = Array.isArray(got) ? got : [];
   } catch (e) {
-    log(`chat-push: could not claim (${e instanceof Error ? e.message : 'error'})`);
+    if (isRefusal(e)) {
+      rememberRefused(hash, deps.now());
+      countBad(base, key, deps);
+      log('chat-push: a wrong token was refused');
+    } else log(`chat-push: could not claim (${e instanceof Error ? e.message : 'error'})`);
     return { claimed: 0, sent: 0, failed: 0 };
   }
+  trusted = { hash, at: deps.now() };
   if (!rows.length) return { claimed: 0, sent: 0, failed: 0 };
   const results = await pool(rows, PARALLEL, (r) => sendOne(r, deps));
   const sent = results.filter((r) => r.status >= 200 && r.status < 300).length;
-  try {
-    await rpc(base, key, deps.fetch, 'push_settle', { p_token: token, p_results: results });
-  } catch (e) {
-    log(`chat-push: could not settle (${e instanceof Error ? e.message : 'error'})`);
+  // (if the report never arrives, the whole batch goes out again once the leases run out: try hard)
+  for (let i = 0; ; i++) {
+    try {
+      await rpc(base, key, deps.fetch, 'push_settle', { p_token: token, p_results: results });
+      break;
+    } catch (e) {
+      if (i >= SETTLE_WAITS.length || isRefusal(e)) {
+        log(`chat-push: could not settle (${e instanceof Error ? e.message : 'error'})`);
+        break;
+      }
+      await sleep(SETTLE_WAITS[i]);
+    }
   }
   if (rows.length >= BATCH) {
     try { await rpc(base, key, deps.fetch, 'push_kick', {}); } catch { /* the next tick wakes it anyway */ }
@@ -259,6 +311,14 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
   try { key = serverKey(env); } catch { return json(500, { error: 'Not set up yet' }); }
   if (!base || !PUBLIC_KEY.test(String(env.VAPID_PUBLIC_KEY ?? '')) || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT) {
     return json(500, { error: 'Not set up yet' });
+  }
+  // a running copy that knows the right token (or this wrong one) answers without the database
+  const hash = await sha256(token);
+  const now = deps.now();
+  const wasRefused = refused.has(hash) && now - (refused.get(hash) as number) < TRUST_MS;
+  if (wasRefused || (trusted && trusted.hash !== hash && now - trusted.at < TRUST_MS)) {
+    countBad(base, key, deps);
+    return json(401, { error: 'Not allowed' });
   }
   const log = deps.log ?? ((m: string) => console.log(m));
   deps.waitUntil(run(token, base, key, deps).catch((e) => log(`chat-push: run failed (${e instanceof Error ? e.message : 'error'})`)));

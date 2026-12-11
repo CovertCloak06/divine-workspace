@@ -377,6 +377,9 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
         h('h3', { class: 'chat-section-title', text: 'Phone reminders' }),
         h('p', { text: `${Number(c.push_devices)} ${Number(c.push_devices) === 1 ? 'phone has' : 'phones have'} reminders on.` }),
         h('p', { class: 'chat-dim', text: `Last 7 days: ${Number(c.push_sent_7d).toLocaleString()} sent, ${Number(c.push_failed_7d).toLocaleString()} could not be delivered.` }),
+        Number(c.push_dropped_7d) > 0
+          ? h('p', { class: 'chat-dim', text: `${Number(c.push_dropped_7d).toLocaleString()} reminders were skipped in the last 7 days: one person had more than 40 in the same hour.` })
+          : null,
         Number(c.push_bad_token_24h) > 0
           ? h('p', { class: 'chat-error', text: `${Number(c.push_bad_token_24h)} calls to the reminder sender with a wrong key in the last day. If this keeps growing, ask Claude to check it.` })
           : null));

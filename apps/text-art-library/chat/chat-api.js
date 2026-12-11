@@ -11,6 +11,12 @@ export const SUPABASE_KEY = 'sb_publishable_Ncfyn2GkHxm8nnQZrA6hhA_Zgq2-ktn';
 export const ACCOUNT_FN = `${SUPABASE_URL}/functions/v1/chat-account`;
 /** The phone-reminder sender (Wave 4 step 2); phones only ever GET its public key. */
 export const PUSH_FN = `${SUPABASE_URL}/functions/v1/chat-push`;
+/** localStorage: this browser turned phone reminders on ({ uid, hash, key, version }). */
+export const PUSH_OPT_KEY = 'frostline:push';
+/** True when reminders were turned on in this browser (checked without loading anything). */
+export function hasPushOptIn() {
+  try { return !!localStorage.getItem(PUSH_OPT_KEY); } catch { return false; }
+}
 export const EMAIL_DOMAIN = 'frostline.invalid';
 export const STORAGE_KEY = 'sb-rqfmlniwobkvlenrqfjr-auth-token';
 const LIB_URL = new URL('../vendor/supabase-js-2.119.2.min.js', import.meta.url).href;
@@ -91,6 +97,9 @@ export class ChatApi extends EventTarget {
         this.user = null;
         this.profile = null;
         this.stopLive();
+        // signed out without us asking (the login ran out, or was ended elsewhere): this phone's
+        // reminders go too — only on the phone, the login can no longer reach the database
+        if (!this.signingOut && (was || hasPushOptIn())) this.forgetPhone();
         if (was && !this.signingOut) this.emit('signed-out');
       } else if (session.user && (!this.user || this.user.id !== session.user.id)) {
         this.user = { id: session.user.id };
@@ -103,7 +112,10 @@ export class ChatApi extends EventTarget {
   /** Restore a saved login (if any). Resolves to the profile, or null when signed out. */
   async init() {
     const { data } = await this.sb.auth.getSession();
-    if (!data || !data.session) return null;
+    if (!data || !data.session) {
+      if (hasPushOptIn()) await this.forgetPhone();     // (reminders were on, but nobody is signed in any more)
+      return null;
+    }
     this.user = { id: data.session.user.id };
     try {
       return await this.loadProfile();
@@ -179,6 +191,11 @@ export class ChatApi extends EventTarget {
       err.accountCreated = true;
       throw err;
     }
+  }
+
+  /** This phone's reminders go, on the phone only (no login to tell the database with). */
+  forgetPhone() {
+    return import('./chat-push.js').then((m) => m.forgetThisPhone(this, { forced: true })).catch(() => {});
   }
 
   /** Sign out on THIS device only (other phones/computers stay signed in). Every way of signing

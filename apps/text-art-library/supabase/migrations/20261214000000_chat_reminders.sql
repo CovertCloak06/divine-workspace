@@ -15,11 +15,17 @@
 --     before each send, and a test compares its copy with this one). Samsung Internet's push host is
 --     not on it yet: it must be checked on a real Galaxy phone first.
 --   * Limits: 5 phones per person; reminders on up to 100 events per person; 60 reminder changes and
---     20 phone sign-ups an hour per person; "Send me a test" 5 times an hour; at most 12 reminder pushes
---     an hour per person (the rest are dropped, so a leader cannot flood phones).
---   * Upkeep: a daily job (push_prune) clears week-old queue rows, phones that keep failing, rate-limit
---     rows older than 2 days (the longest limit window in use is 1 day) and old cron run history.
---   * Admin → Room gets "Phone reminders" numbers (admin_capacity gains 4 trailing columns);
+--     20 phone sign-ups an hour per person; "Send me a test" 5 times an hour; at most 40 reminder pushes
+--     an hour per person (the rest are dropped and counted, so a leader cannot flood phones).
+--   * A phone signed up by another account moves over only when it shows the same keys (the same
+--     browser always does). A phone that is refused 3 times in a row (400/401/403) and never got a
+--     reminder is removed.
+--   * Each claim gets a lease number (the try count); a report about a row only counts while that
+--     lease is the current one, so a late report from an earlier run cannot settle a re-claimed row.
+--   * Upkeep: a daily job (push_prune) clears week-old queue rows, phones that keep failing, picks on
+--     events that are over, rate-limit rows older than 2 days (the longest limit window in use is
+--     1 day) and old cron run history.
+--   * Admin → Room gets "Phone reminders" numbers (admin_capacity gains 5 trailing columns);
 --     group_events and my_events gain a trailing my_minutes (my own picks, or null).
 --
 -- How pg_cron, pg_net and the secret are set up (read before applying):
@@ -28,21 +34,24 @@
 --     when cron.schedule exists. So the same file applies cleanly to the live project and to the plain
 --     Postgres the tests use (tests/chat-db/prelude.sql gives that one stand-ins for cron.schedule,
 --     cron.unschedule and net.http_post that record every call). Enabling both extensions in the
---     dashboard first is fine too: the block then only schedules the jobs.
+--     dashboard first is fine too: the block then only schedules the jobs. The block also takes
+--     every right on the net and cron schemas away from anon and authenticated (where it can).
 --   * The jobs are named, so applying again updates them in place: 'frostline-push-tick' every minute
 --     and 'frostline-prune' at 03:17 UTC.
 --   * The token that lets push_tick wake chat-push is made here, inside the database (64 hex
 --     characters from two random UUIDs), and is rotated by every reminders migration (or by a one-line
 --     update of chat_meta 'push_token'). It never appears in the repo, in a test or in the Edge
 --     Function's settings: chat-push only passes on what pg_net sent, and push_claim / push_settle
---     compare it. It lives in chat_meta, which has row level security on, every right revoked from
+--     compare it and refuse a wrong one without writing anything (chat-push counts refusals and
+--     reports them at most once a minute through push_bad_token). Applying this file again makes a
+--     new token, so a run in flight is refused when it reports back: apply it while the queue is idle. It lives in chat_meta, which has row level security on, every right revoked from
 --     anon and authenticated, and no function that returns it. (Not Supabase Vault: Vault is not in
 --     the test database, and the token on its own only makes chat-push look at the queue sooner —
 --     claiming and settling also need the server key, which only Edge Functions have.)
 --   * The VAPID keys are Edge Function secrets (VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT, and
 --     optionally VAPID_VERSION), never stored here. chat_meta 'vapid_version' says which key version
 --     phones must have been signed up with to be sent to (phones re-sign up by themselves when it
---     changes).
+--     changes). It must always change together with the VAPID_VERSION secret.
 --
 -- Apply as ONE request (one transaction). No BEGIN/COMMIT. The grant list is restated at the end.
 
@@ -75,7 +84,8 @@ create table public.push_devices (
   platform text check (platform in ('android', 'ios', 'desktop', 'other')),
   created_at timestamptz not null default now(),
   last_ok_at timestamptz,
-  fail_count smallint not null default 0
+  fail_count smallint not null default 0,
+  rejects smallint not null default 0          -- 400/401/403 answers in a row
 );
 create index push_devices_user_idx on public.push_devices (user_id);
 
@@ -98,7 +108,7 @@ create table public.push_queue (
   occurrence_at timestamptz,
   minutes smallint,
   due_at timestamptz not null,
-  status text not null default 'queued' check (status in ('queued', 'sending', 'sent', 'failed', 'gone')),
+  status text not null default 'queued' check (status in ('queued', 'sending', 'sent', 'failed', 'gone', 'dropped')),
   lease_until timestamptz,
   tries smallint not null default 0,
   last_status int,
@@ -136,24 +146,11 @@ returns smallint language sql stable security definer set search_path = '' as $$
                      from public.chat_meta m where m.key = 'vapid_version'), 1::smallint);
 $$;
 
--- True when p_token is the database's own push token. A wrong one is counted (Admin → Room shows
--- the count for the last day) — so this never raises: raising would undo the count.
+-- True when p_token is the database's own push token. Only reads: a wrong token writes nothing here
+-- (chat-push counts them and reports them through push_bad_token at most once a minute).
 create function public.chat_push_token_ok(p_token text)
-returns boolean language plpgsql security definer set search_path = '' as $$
-declare v text;
-begin
-  select m.value into v from public.chat_meta m where m.key = 'push_token';
-  if v is not null and p_token is not null and p_token = v then
-    return true;
-  end if;
-  insert into public.chat_meta (key, value, updated_at) values ('push_bad_token', '1', now())
-  on conflict (key) do update
-    set value = case when public.chat_meta.updated_at < now() - interval '24 hours'
-                       or public.chat_meta.value !~ '^[0-9]{1,9}$' then '1'
-                     else (public.chat_meta.value::int + 1)::text end,
-        updated_at = now();
-  return false;
-end;
+returns boolean language sql stable security definer set search_path = '' as $$
+  select coalesce((select p_token is not null and p_token = m.value from public.chat_meta m where m.key = 'push_token'), false);
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -195,11 +192,15 @@ begin
   select * into v_dev from public.push_devices d where d.endpoint = p_endpoint for update;
   if found then
     if v_dev.user_id <> me then
+      -- the same browser always shows the same keys; anything else is not this phone
+      if v_dev.p256dh <> p_p256dh or v_dev.auth <> p_auth then
+        raise exception 'This phone gets reminders for another account — turn them off there first' using errcode = '42501';
+      end if;
       delete from public.push_queue q where q.device_id = v_dev.id;
     end if;
     update public.push_devices d
        set user_id = me, p256dh = p_p256dh, auth = p_auth, key_version = p_key_version, platform = v_platform,
-           fail_count = 0, created_at = case when v_dev.user_id <> me then now() else d.created_at end
+           fail_count = 0, rejects = 0, created_at = case when v_dev.user_id <> me then now() else d.created_at end
      where d.id = v_dev.id;
   else
     insert into public.push_devices (user_id, endpoint, p256dh, auth, key_version, platform)
@@ -345,9 +346,11 @@ $$;
 
 -- Every minute (pg_cron). Queues each due reminder once per phone: for each pick m, the first start
 -- s at or after (now − 2 min + m) is due when s − m is in (now − 2 min, now + 30 s]. Runs twice
--- safely (the unique key), only for current members, only to phones with today's key version, and
--- at most 12 reminder pushes an hour per person. Wakes chat-push only when a row is due and not
--- leased (or its lease ran out). Returns how many rows it queued.
+-- safely (one row per phone, start and pick), only for current members, only to phones with today's
+-- key version. At most 40 reminder pushes an hour per person: the rest are kept as 'dropped' rows
+-- (counted in Admin → Room, never sent). A phone signed up after a reminder was queued for the
+-- person's other phones gets it too, until the start. Wakes chat-push only when a row is due and not
+-- leased (or its lease ran out). Returns how many rows it queued to be sent.
 create function public.push_tick()
 returns int language plpgsql security definer set search_path = '' as $$
 declare
@@ -368,22 +371,41 @@ begin
      where n.s is not null
        and n.s - make_interval(mins => m.m) > v_now - interval '2 minutes'
        and n.s - make_interval(mins => m.m) <= v_now + interval '30 seconds'
-       and not exists (select 1 from public.push_queue q
-                        where q.user_id = r.user_id and q.event_id = e.id and q.occurrence_at = n.s and q.minutes = m.m)
+  ), fresh as (                                   -- not decided yet for this person (on any phone)
+    select c.* from cand c
+     where not exists (select 1 from public.push_queue q
+                        where q.user_id = c.user_id and q.event_id = c.event_id
+                          and q.occurrence_at = c.occurrence_at and q.minutes = c.minutes)
   ), capped as (
-    select c.*,
-           row_number() over (partition by c.user_id order by c.due_at, c.event_id, c.minutes) as rn,
+    select f.*,
+           row_number() over (partition by f.user_id order by f.due_at, f.event_id, f.minutes) as rn,
            (select count(distinct (q.event_id, q.occurrence_at, q.minutes)) from public.push_queue q
-             where q.user_id = c.user_id and q.kind = 'reminder' and q.created_at > v_now - interval '1 hour') as used
-      from cand c
+             where q.user_id = f.user_id and q.kind = 'reminder' and q.status <> 'dropped'
+               and q.created_at > v_now - interval '1 hour') as used
+      from fresh f
+  ), todo as (
+    select c.user_id, c.event_id, c.occurrence_at, c.minutes, c.due_at,
+           case when c.used + c.rn <= 40 then 'queued' else 'dropped' end as status
+      from capped c
+    union all
+    -- already queued for this person's other phones: a phone signed up since gets it too
+    select q.user_id, q.event_id, q.occurrence_at, q.minutes, min(q.due_at), 'queued'
+      from public.push_queue q
+      join public.chat_events e on e.id = q.event_id
+      join public.conversation_members cm on cm.conversation_id = e.conversation_id and cm.user_id = q.user_id
+      join public.profiles p on p.id = q.user_id and not p.pending
+      join public.event_reminders r on r.user_id = q.user_id and r.event_id = q.event_id and q.minutes = any (r.minutes)
+     where q.kind = 'reminder' and q.status in ('queued', 'sending', 'sent') and q.occurrence_at > v_now
+     group by q.user_id, q.event_id, q.occurrence_at, q.minutes
+  ), ins as (
+    insert into public.push_queue (user_id, device_id, kind, event_id, occurrence_at, minutes, due_at, status)
+    select t.user_id, d.id, 'reminder', t.event_id, t.occurrence_at, t.minutes, t.due_at, t.status
+      from todo t
+      join public.push_devices d on d.user_id = t.user_id and d.key_version = v_ver
+    on conflict on constraint push_queue_once do nothing
+    returning status
   )
-  insert into public.push_queue (user_id, device_id, kind, event_id, occurrence_at, minutes, due_at)
-  select c.user_id, d.id, 'reminder', c.event_id, c.occurrence_at, c.minutes, c.due_at
-    from capped c
-    join public.push_devices d on d.user_id = c.user_id and d.key_version = v_ver
-   where c.used + c.rn <= 12
-  on conflict on constraint push_queue_once do nothing;
-  get diagnostics v_n = row_count;
+  select count(*) filter (where ins.status = 'queued')::int into v_n from ins;
 
   if exists (select 1 from public.push_queue q
               where q.status in ('queued', 'sending') and q.due_at <= v_now + interval '30 seconds'
@@ -399,16 +421,17 @@ $$;
 -- 2 minutes: the tick that queues it runs just after the start), too many tries or an old test
 -- ('failed'); the person left the group, dropped that pick, or the leaders moved the event so this
 -- start no longer happens ('gone'). The payload holds only checked fields; the phone builds the
--- words itself. A wrong token gets nothing (and is counted).
+-- words itself. lease: this claim's number for the row (its try count), to be sent back with the
+-- result. A wrong token is refused ('Not allowed') and nothing is written.
 create function public.push_claim(p_token text, p_limit int default 40)
-returns table (queue_id bigint, endpoint text, p256dh text, auth text, payload jsonb, ttl int, topic text)
+returns table (queue_id bigint, endpoint text, p256dh text, auth text, payload jsonb, ttl int, topic text, lease int)
 language plpgsql security definer set search_path = '' as $$
 declare
   v_now timestamptz := now();
   v_limit int := least(greatest(coalesce(p_limit, 40), 1), 100);
 begin
   if not public.chat_push_token_ok(p_token) then
-    return;
+    raise exception 'Not allowed' using errcode = '42501';
   end if;
   update public.push_queue q set status = 'failed', lease_until = null
    where q.status in ('queued', 'sending') and (q.lease_until is null or q.lease_until < v_now)
@@ -439,7 +462,7 @@ begin
        set status = 'sending', lease_until = v_now + interval '90 seconds', tries = q.tries + 1
       from picked
      where q.id = picked.id
-    returning q.id, q.user_id, q.device_id, q.kind, q.event_id, q.occurrence_at, q.minutes, q.due_at
+    returning q.id, q.user_id, q.device_id, q.kind, q.event_id, q.occurrence_at, q.minutes, q.due_at, q.tries
   )
   select l.id, d.endpoint, d.p256dh, d.auth,
          case when l.kind = 'test' then
@@ -458,7 +481,8 @@ begin
               else greatest(60, ceil(extract(epoch from l.occurrence_at - v_now))::int) end,
          left(translate(encode(sha256(convert_to(
            coalesce(l.event_id::text || ':' || extract(epoch from l.occurrence_at)::bigint::text, 'test:' || l.id::text)
-           || ':' || l.device_id::text, 'UTF8')), 'base64'), '+/=', '-_'), 32)
+           || ':' || l.device_id::text, 'UTF8')), 'base64'), '+/=', '-_'), 32),
+         l.tries::int
     from leased l
     join public.push_devices d on d.id = l.device_id
     left join public.chat_events e on e.id = l.event_id
@@ -466,10 +490,12 @@ begin
 end;
 $$;
 
--- chat-push reports what happened to each claimed row: [{ id, status, retry_after }]. status is the
--- push service's HTTP answer (0 = no answer). 2xx sent; 404/410 the phone's address is dead (the
--- phone and its rows go); 429, 5xx and no answer try again later (Retry-After, else 1, 2, 4, 8 min);
--- anything else (400, 403, 413 …) failed. Only rows still leased are touched. Returns how many.
+-- chat-push reports what happened to each claimed row: [{ id, lease, status, retry_after }]. status
+-- is the push service's HTTP answer (0 = no answer). 2xx sent; 404/410 the phone's address is dead
+-- (the phone and its rows go); 429, 5xx and no answer try again later (Retry-After, else 1, 2, 4,
+-- 8 min); anything else (400, 403, 413 …) failed — and a phone refused with 400/401/403 three times
+-- in a row that never got a reminder is removed. Only rows still out under THAT lease are touched
+-- (a late report from an earlier run is ignored). A wrong token is refused. Returns how many.
 create function public.push_settle(p_token text, p_results jsonb)
 returns int language plpgsql security definer set search_path = '' as $$
 declare
@@ -478,7 +504,7 @@ declare
   q public.push_queue%rowtype;
 begin
   if not public.chat_push_token_ok(p_token) then
-    return 0;
+    raise exception 'Not allowed' using errcode = '42501';
   end if;
   if p_results is null or jsonb_typeof(p_results) <> 'array' then
     return 0;
@@ -486,18 +512,19 @@ begin
   for r in
     select case when x ->> 'id' ~ '^[0-9]{1,18}$' then (x ->> 'id')::bigint end as id,
            case when x ->> 'status' ~ '^[0-9]{1,3}$' then (x ->> 'status')::int else 0 end as st,
-           case when x ->> 'retry_after' ~ '^[0-9]{1,6}$' then (x ->> 'retry_after')::int end as ra
+           case when x ->> 'retry_after' ~ '^[0-9]{1,6}$' then (x ->> 'retry_after')::int end as ra,
+           case when x ->> 'lease' ~ '^[0-9]{1,4}$' then (x ->> 'lease')::int end as lease
       from jsonb_array_elements(p_results) x
      where jsonb_typeof(x) = 'object'
      limit 200
   loop
-    select * into q from public.push_queue pq where pq.id = r.id and pq.status = 'sending' for update;
+    select * into q from public.push_queue pq where pq.id = r.id and pq.status = 'sending' and pq.tries = r.lease for update;
     if not found then
       continue;
     end if;
     if r.st between 200 and 299 then
       update public.push_queue set status = 'sent', lease_until = null, last_status = r.st where id = q.id;
-      update public.push_devices set last_ok_at = now(), fail_count = 0 where id = q.device_id;
+      update public.push_devices set last_ok_at = now(), fail_count = 0, rejects = 0 where id = q.device_id;
     elsif r.st in (404, 410) then
       delete from public.push_devices where id = q.device_id;
     elsif r.st = 429 or r.st >= 500 or r.st = 0 then
@@ -510,10 +537,15 @@ begin
                                                            else least(greatest(r.ra, 1), 900) end)::double precision)
          where id = q.id;
       end if;
-      update public.push_devices set fail_count = least(fail_count + 1, 30000) where id = q.device_id;
+      update public.push_devices set fail_count = least(fail_count + 1, 30000), rejects = 0 where id = q.device_id;
     else
       update public.push_queue set status = 'failed', lease_until = null, last_status = r.st where id = q.id;
-      update public.push_devices set fail_count = least(fail_count + 1, 30000) where id = q.device_id;
+      update public.push_devices
+         set fail_count = least(fail_count + 1, 30000),
+             rejects = case when r.st in (400, 401, 403) then least(rejects + 1, 30000) else 0 end
+       where id = q.device_id;
+      -- refused three times in a row and never reached: not a working phone
+      delete from public.push_devices d where d.id = q.device_id and d.rejects >= 3 and d.last_ok_at is null;
     end if;
     v_n := v_n + 1;
   end loop;
@@ -521,8 +553,24 @@ begin
 end;
 $$;
 
+-- chat-push reports how many calls it refused for a wrong token (it batches them: at most one call a
+-- minute per running copy). Counted for the last day; Admin → Room shows it.
+create function public.push_bad_token(p_count int default 1)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_add int := least(greatest(coalesce(p_count, 1), 1), 1000000);
+begin
+  insert into public.chat_meta (key, value, updated_at) values ('push_bad_token', v_add::text, now())
+  on conflict (key) do update
+    set value = least(case when public.chat_meta.updated_at < now() - interval '24 hours'
+                             or public.chat_meta.value !~ '^[0-9]{1,9}$' then 0
+                           else public.chat_meta.value::int end + v_add, 999999999)::text,
+        updated_at = now();
+end;
+$$;
+
 -- Daily (pg_cron, 03:17 UTC): week-old queue rows; phones that failed 10 times in a row and have
--- not worked for 30 days; rate-limit rows older than 2 days (the longest limit window in use is
+-- not worked for 30 days; picks on events that are over (they can no longer be cleared on screen,
+-- and they count towards the 100); rate-limit rows older than 2 days (the longest limit window in use is
 -- 1 day — re-check this if a longer one is ever added); cron's own run history older than 3 days.
 create function public.push_prune()
 returns void language plpgsql security definer set search_path = '' as $$
@@ -530,6 +578,9 @@ begin
   delete from public.push_queue q where q.created_at < now() - interval '7 days';
   delete from public.push_devices d
    where d.fail_count >= 10 and coalesce(d.last_ok_at, d.created_at) < now() - interval '30 days';
+  delete from public.event_reminders r using public.chat_events e
+   where e.id = r.event_id
+     and public.chat_event_next(e.first_at, e.every_s, e.extra_s, e.duration_s, e.until_at, now()) is null;
   delete from public.action_log a where a.created_at < now() - interval '2 days';
   if to_regclass('cron.job_run_details') is not null then
     execute 'delete from cron.job_run_details where end_time < now() - interval ''3 days''';
@@ -638,7 +689,7 @@ create function public.admin_capacity()
 returns table (db_bytes bigint, db_limit_bytes bigint, members int, groups int, chats int,
                messages_30d bigint, deliveries_30d bigint, deliveries_limit bigint,
                largest_group int, last_ping timestamptz,
-               push_devices int, push_sent_7d int, push_failed_7d int, push_bad_token_24h int)
+               push_devices int, push_sent_7d int, push_failed_7d int, push_bad_token_24h int, push_dropped_7d int)
 language plpgsql stable security definer set search_path = '' as $$
 begin
   perform public.require_admin();
@@ -666,7 +717,11 @@ begin
            (select count(*)::int from public.push_queue q where q.status = 'failed' and q.created_at > now() - interval '7 days'),
            coalesce((select case when m.updated_at > now() - interval '24 hours' and m.value ~ '^[0-9]{1,9}$'
                                  then m.value::int else 0 end
-                       from public.chat_meta m where m.key = 'push_bad_token'), 0);
+                       from public.chat_meta m where m.key = 'push_bad_token'), 0),
+           -- reminders over the 40-an-hour limit (one per person, start and pick)
+           (select count(*)::int from (select distinct q.user_id, q.event_id, q.occurrence_at, q.minutes
+                                         from public.push_queue q
+                                        where q.status = 'dropped' and q.created_at > now() - interval '7 days') x);
 end;
 $$;
 
@@ -689,6 +744,14 @@ begin
     else
       create extension pg_net;
     end if;
+  end if;
+  -- defence in depth: members and visitors get nothing in these schemas (pg_net keeps its
+  -- request headers — our token among them — in net tables for a while)
+  if to_regnamespace('net') is not null then
+    revoke all on schema net from anon, authenticated;
+  end if;
+  if to_regnamespace('cron') is not null then
+    revoke all on schema cron from anon, authenticated;
   end if;
   if to_regprocedure('cron.schedule(text,text,text)') is not null then
     perform cron.schedule('frostline-push-tick', '* * * * *', 'select public.push_tick()');
@@ -740,4 +803,4 @@ grant execute on function
 grant execute on function public.keepalive() to anon, authenticated;
 -- the Edge Function (server key) and the cron owner only
 grant execute on function public.push_claim(text, int), public.push_settle(text, jsonb), public.push_kick(),
-  public.push_tick(), public.push_prune() to service_role;
+  public.push_bad_token(int), public.push_tick(), public.push_prune() to service_role;

@@ -33,8 +33,11 @@
        (sessionStorage-guarded so it can never loop). After this ships, every
        future update applies itself with no manual cache-clearing.
        wos131: a service worker that holds this phone's REMINDER subscription is
-       never unregistered (that would silently end reminders on every release):
-       it is only told to update; the caches are still cleared and the page reloads. */
+       not unregistered at first (that would silently end reminders on every release):
+       it is only told to update; the caches are still cleared and the page reloads.
+       If the old build is STILL running after that reload, it is a stuck worker:
+       the second try drops every service worker anyway (reminders sign up again by
+       themselves on the next open — better than being stuck), and then it stops. */
     (function () {
       try {
         var link = document.querySelector('link[rel="stylesheet"][href*="style.css"]');
@@ -45,14 +48,17 @@
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (v) {
             if (!v || !v.version || v.version === running) return;
-            if (sessionStorage.getItem('fl:heal') === v.version) return; // already tried this build
-            sessionStorage.setItem('fl:heal', v.version);
+            var tried = sessionStorage.getItem('fl:heal') === v.version;
+            if (tried && sessionStorage.getItem('fl:heal2') === v.version) return; // tried both ways: stop
+            var hard = tried; // the gentle try did not help: drop every service worker this time
+            sessionStorage.setItem(hard ? 'fl:heal2' : 'fl:heal', v.version);
             var reload = function () { location.reload(); };
             var p = Promise.resolve();
             if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
               p = p.then(function () {
                 return navigator.serviceWorker.getRegistrations().then(function (rs) {
                   return Promise.all(rs.map(function (x) {
+                    if (hard) return x.unregister();
                     var pm = x.pushManager;
                     var sub = pm && pm.getSubscription ? pm.getSubscription().catch(function () { return null; }) : Promise.resolve(null);
                     return sub.then(function (s) {

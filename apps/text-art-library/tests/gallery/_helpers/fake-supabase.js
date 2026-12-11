@@ -18,7 +18,11 @@
  *     noReminders: true,         // the database before the reminders update: push_subscribe, push_unsubscribe,
  *                                //   my_push_devices, set_event_reminder and push_test do not exist (PGRST202),
  *                                //   events have no my_minutes, admin_capacity has no push_* numbers
- *     pushKey: { publicKey, version } | null,  // what chat-push answers to GET (null: 503, not set up)
+ *     pushKey: { publicKey, version } | null,  // what chat-push answers to GET (null: 503, not set up);
+ *                                //   sessionStorage '__fakePushKey' (JSON) overrides it, so a test can change the
+ *                                //   keys across a reload
+ * db.fireAuth(event, session) makes Supabase announce an auth event itself (e.g. 'SIGNED_OUT' when a
+ * login runs out).
  *     oldConvoShape: true }      // my_conversations as the live database had it before the
  *                                //   alliance update (no is_alliance / alliance_tag / … fields);
  *                                //   implies noAnnounceShape (that database is older still)
@@ -801,6 +805,7 @@
           push_sent_7d: db.pushQueue.filter((q) => q.status === 'sent').length,
           push_failed_7d: db.pushQueue.filter((q) => q.status === 'failed').length,
           push_bad_token_24h: db.pushBadToken || 0,
+          push_dropped_7d: new Set(db.pushQueue.filter((q) => q.status === 'dropped').map((q) => `${q.user_id}|${q.event_id}|${q.occurrence_at}|${q.minutes}`)).size,
         }),
       }];
     },
@@ -1004,7 +1009,12 @@
       if (p_old_endpoint && p_old_endpoint !== p_endpoint) db.pushDevices = db.pushDevices.filter((d) => !(d.endpoint === p_old_endpoint && d.user_id === me));
       const d = db.pushDevices.find((x) => x.endpoint === p_endpoint);
       if (d) {
-        if (d.user_id !== me) { db.pushQueue = db.pushQueue.filter((q) => q.device_id !== d.id); d.created_at = iso(); }
+        if (d.user_id !== me) {
+        // the same browser always shows the same keys; anything else is not this phone
+        if (d.p256dh !== p_p256dh || d.auth !== p_auth) throw fail('This phone gets reminders for another account — turn them off there first', '42501');
+        db.pushQueue = db.pushQueue.filter((q) => q.device_id !== d.id);
+        d.created_at = iso();
+      }
         Object.assign(d, { user_id: me, p256dh: p_p256dh, auth: p_auth, key_version: p_key_version, platform, fail_count: 0 });
       } else {
         db.pushDevices.push({ id: db.nextDeviceId++, user_id: me, endpoint: p_endpoint, p256dh: p_p256dh, auth: p_auth, key_version: p_key_version, platform, created_at: iso(), last_ok_at: null, fail_count: 0 });
@@ -1084,6 +1094,7 @@
   db.befriend = (u1, u2) => { const a = db.as(u1); const b = db.as(u2); a.rpc('send_friend_request', { p_username: u2 }); b.rpc('respond_friend_request', { p_user: a.id, p_accept: true }); };
   db.setLive = (on) => { db.live = !!on; for (const ch of db.channels) ch._status(); };
   db.idOf = (username) => profileByName(username)?.id ?? null;
+  db.fireAuth = (event, session = null) => { for (const f of db.authFires || []) f(event, session); };
 
   /* ---------- the client (the parts of supabase-js the chat uses) ---------- */
   function createClient(_url, _key, opts = {}) {
@@ -1091,6 +1102,10 @@
     const listeners = new Set();
     const readSession = () => { try { return JSON.parse(localStorage.getItem(storageKey) || 'null'); } catch { return null; } };
     const fire = (event, session) => { for (const cb of listeners) { try { cb(event, session); } catch (e) { console.error(e); } } };
+    (db.authFires = db.authFires || new Set()).add((event, session) => {
+      if (event === 'SIGNED_OUT') localStorage.removeItem(storageKey);   // (as supabase-js does when a login runs out)
+      fire(event, session);
+    });
     const currentUid = () => {
       const s = readSession();
       if (!s || db.revoked.has(s.access_token) || !db.users.has(s.user.id)) return null;
@@ -1195,8 +1210,10 @@
     const url = typeof input === 'string' ? input : input.url;
     if (/\/functions\/v1\/chat-push$/.test(url)) {
       // the phone-reminder sender: phones only GET its public key
-      db.calls.push({ name: 'fn.push-key', method: init.method || 'GET' });
-      const key = 'pushKey' in seed ? seed.pushKey : { publicKey: `B${'A'.repeat(86)}`, version: 1 };
+      db.calls.push({ name: 'fn.push-key', method: init.method || 'GET', cache: init.cache || 'default' });
+      let override = null;
+      try { override = JSON.parse(sessionStorage.getItem('__fakePushKey') || 'null'); } catch { override = null; }
+      const key = override || ('pushKey' in seed ? seed.pushKey : { publicKey: `B${'A'.repeat(86)}`, version: 1 });
       if (!key) return new Response(JSON.stringify({ error: 'Reminders are not set up yet' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
       return new Response(JSON.stringify(key), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
