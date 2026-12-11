@@ -1887,8 +1887,8 @@ select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_fu
 select t.ok(not has_function_privilege('authenticated', 'public.chat_decorate(bigint[])', 'execute'), 'members cannot call chat_decorate');
 select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete(bigint)', 'execute'), 'members cannot call chat_soft_delete');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
-              and has_function_privilege('authenticated', p.oid, 'execute')) = 78,
-            'members can call exactly 78 functions (60 before the events step + 4 for events + 5 for reminders + 5 for polls + 4 for gift codes): no stale grant list');
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 79,
+            'members can call exactly 79 functions (60 before the events step + 4 for events + 5 for reminders + 5 for polls + 4 for gift codes + 1 for the activity chart): no stale grant list');
 
 -- sending is not reading: a new announcement stays new until you open the chat, and
 -- "Seen by" does not count you (art shared from the gallery, an outbox message sent later)
@@ -4652,7 +4652,7 @@ select t.ok(not has_sequence_privilege('authenticated', pg_get_serial_sequence('
 select t.ok((select count(*) = 0 from pg_policy where polrelid in ('public.gift_codes'::regclass, 'public.gift_marks'::regclass)),
             'no row policies: everything goes through the functions');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
-              and has_function_privilege('authenticated', p.oid, 'execute')) = 78, 'members can call exactly 78 functions');
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 79, 'members can call exactly 79 functions (78 + alliance_activity)');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
               and has_function_privilege('anon', p.oid, 'execute')) = 1, 'visitors still only keep-alive');
 select t.raises($$insert into public.gift_codes (conversation_id, code) select c.id, 'AB CD' from public.conversations c limit 1$$,
@@ -4663,5 +4663,442 @@ select t.raises(format('insert into public.gift_marks (code_id, user_id, status,
                 'gift_marks_reason_check', 'a reason only with failed');
 select t.raises(format('insert into public.gift_marks (code_id, user_id, status) values (%s, %L, ''ended'')', :ga1, :'gf4'),
                 'gift_marks_status_check', 'and only the three states');
+
+-- Activity (Wave 4 step 6) ---------------------------------------------------------------------------
+-- supabase/migrations/20261217000000_chat_activity.sql: activity_hours, mark_read's hour bit,
+-- alliance_activity, the leave trigger, push_prune's extra line, and the grants (79 / 1).
+\echo '# wave 4, step 6: when members open Frostline'
+\set ac5  '00000000-0000-4000-8000-0000000007a1'
+\set ac4  '00000000-0000-4000-8000-0000000007a2'
+\set acm  '00000000-0000-4000-8000-0000000007a3'
+\set acx  '00000000-0000-4000-8000-0000000007a4'
+\set acw  '00000000-0000-4000-8000-0000000007a5'
+\set ac01 '00000000-0000-4000-8000-0000000007b1'
+\set ac02 '00000000-0000-4000-8000-0000000007b2'
+\set ac03 '00000000-0000-4000-8000-0000000007b3'
+\set ac04 '00000000-0000-4000-8000-0000000007b4'
+\set ac05 '00000000-0000-4000-8000-0000000007b5'
+\set ac06 '00000000-0000-4000-8000-0000000007b6'
+\set ac07 '00000000-0000-4000-8000-0000000007b7'
+\set ac08 '00000000-0000-4000-8000-0000000007b8'
+\set ac09 '00000000-0000-4000-8000-0000000007b9'
+insert into public.invites (code) select 'ACTIV' || lpad(n::text, 3, '0') from generate_series(1, 14) n;
+set role supabase_auth_admin;
+select t.signup(:'ac5', 'a_owner', 'ACTIV001', 'Ava');
+select t.signup(:'ac4', 'a_lead', 'ACTIV002', 'Lou');
+select t.signup(:'acm', 'a_mem', 'ACTIV003', 'Max');
+select t.signup(:'acx', 'a_out', 'ACTIV004', 'Oz');
+select t.signup(:'acw', 'a_wait', 'ACTIV005', 'Wes');
+select t.signup(u, 'a_m' || n, 'ACTIV' || lpad((n + 5)::text, 3, '0'))
+  from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid,
+                    :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) with ordinality x(u, n);
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'ac5'::uuid, f), greatest(:'ac5'::uuid, f), :'ac5', 'accepted'
+  from unnest(array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid,
+                    :'ac06'::uuid, :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) f;
+
+-- helpers: the bit of a UTC hour; "what the chart says for this cell" from a saved answer; a weekday worked
+-- out without extract() (13 Dec 2026 is a Sunday): 0 = Sunday … 6 = Saturday
+create function t.dow(p_day date) returns int language sql immutable as $$
+  select (((p_day - date '2026-12-13') % 7) + 7) % 7;
+$$;
+-- looks at the chart p_n times (each one a real call: the rate limit counts them)
+create function t.looks(p_conv uuid, p_n int) returns void language plpgsql as $$
+begin
+  for i in 1 .. p_n loop
+    perform count(*) from public.alliance_activity(p_conv);
+  end loop;
+end $$;
+grant execute on function t.dow(date), t.looks(uuid, int) to authenticated;
+
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+-- the alliance: R5, an R4, a member and 9 more = 12 people
+select public.create_group('Activity alliance', array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid,
+                           :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid, :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) as aa \gset
+select public.set_group_role(:'aa', :'ac4', 'leader');
+-- a small alliance: 9 people
+select public.create_group('Activity small', array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid,
+                           :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid]) as ab \gset
+-- an ordinary group of 12
+select public.create_group('Activity plain', array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid,
+                           :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid, :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) as ap \gset
+select public.start_dm(:'acm') as adm \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'ACT' where id = :'aa';
+update public.conversations set is_alliance = true, alliance_tag = 'ACS' where id = :'ab';
+update public.profiles set pending = true where id = :'acw';
+select (now() at time zone 'UTC')::date as atoday \gset
+
+-- shapes ----------------------------------------------------------------------------------------------
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.activity_hours'::regclass and attnum > 0 and not attisdropped)
+              = 'conversation_id uuid, user_id uuid, day date, mask integer',
+            'activity_hours has the planned columns, in order');
+select t.ok((select pg_get_constraintdef(oid) = 'PRIMARY KEY (conversation_id, user_id, day)' from pg_constraint
+              where conrelid = 'public.activity_hours'::regclass and contype = 'p'),
+            'one row per alliance, member and UTC day');
+select t.ok((select count(*) = 2 from pg_constraint where conrelid = 'public.activity_hours'::regclass and contype = 'f'
+               and pg_get_constraintdef(oid) like '%ON DELETE CASCADE%'),
+            'its rows go with the group and with the account');
+select t.ok((select count(*) = 2 from pg_indexes where schemaname = 'public' and indexname in ('activity_hours_day_idx', 'activity_hours_user_idx')),
+            'the clean-up and account-delete indexes exist');
+select t.raises(format('insert into public.activity_hours (conversation_id, user_id, day, mask) values (%L, %L, %L, %s)', :'aa', :'ac5', :'atoday', 1 << 24),
+                'activity_hours_mask_check', 'the mask only has the 24 hour bits');
+select t.ok(pg_get_function_result('public.alliance_activity(uuid)'::regprocedure)
+              = 'TABLE(dow smallint, hour smallint, people integer, hidden boolean)',
+            'alliance_activity: dow, hour, people, hidden');
+select t.ok(pg_get_function_result('public.mark_read(uuid)'::regprocedure) = 'void'
+            and pg_get_function_identity_arguments('public.mark_read(uuid)'::regprocedure) = 'p_conversation uuid',
+            'mark_read keeps its signature and return type');
+
+-- mark_read: this UTC hour's bit, written only when new ----------------------------------------------------
+-- (each check runs in one transaction, so now() — and with it the hour — cannot move between the calls)
+begin;
+select set_config('request.jwt.claim.sub', :'acm', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select mask = 1 << extract(hour from now() at time zone 'UTC')::int and day = (now() at time zone 'UTC')::date
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'),
+            'opening an alliance chat of 12 sets the bit of this UTC hour, on this UTC day');
+select t.ok((select last_read_at = now() from public.conversation_members where conversation_id = :'aa' and user_id = :'acm'),
+            '… and still marks the chat read (its old work)');
+select ctid as act_ctid, xmin as act_xmin from public.activity_hours where conversation_id = :'aa' and user_id = :'acm' \gset
+select pg_stat_get_xact_tuples_inserted('public.activity_hours'::regclass) + pg_stat_get_xact_tuples_updated('public.activity_hours'::regclass)
+       + pg_stat_get_xact_tuples_deleted('public.activity_hours'::regclass) as act_writes \gset
+set local role authenticated;
+select public.mark_read(:'aa');
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select ctid = :'act_ctid'::tid from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'),
+            'opening it again in the same hour writes nothing (the row was not rewritten) …');
+select t.ok(pg_stat_get_xact_tuples_inserted('public.activity_hours'::regclass) + pg_stat_get_xact_tuples_updated('public.activity_hours'::regclass)
+            + pg_stat_get_xact_tuples_deleted('public.activity_hours'::regclass) = :act_writes,
+            '… not one insert or update');
+commit;
+select t.ok((select count(*) = 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'), 'still one row');
+
+-- a new bit joins the day's earlier ones
+begin;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+values (:'aa', :'ac4', (now() at time zone 'UTC')::date, 1 << ((extract(hour from now() at time zone 'UTC')::int + 5) % 24));
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select mask = (1 << ((extract(hour from now() at time zone 'UTC')::int + 5) % 24)) | (1 << extract(hour from now() at time zone 'UTC')::int)
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'ac4' and day = (now() at time zone 'UTC')::date),
+            'a new hour''s bit is added to the day''s earlier bits (mask | bit)');
+commit;
+
+-- the session's time zone changes nothing: day and hour are UTC (+14 and -11 between them are on another
+-- calendar day than UTC at every hour, and always on another hour)
+begin;
+set local timezone = 'Pacific/Kiritimati';
+select set_config('request.jwt.claim.sub', :'ac01', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select day = (now() at time zone 'UTC')::date and mask = 1 << extract(hour from now() at time zone 'UTC')::int
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'ac01'),
+            'with the session at UTC+14 the bit and the day are still UTC''s');
+commit;
+begin;
+set local timezone = 'Pacific/Pago_Pago';
+select set_config('request.jwt.claim.sub', :'ac02', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select day = (now() at time zone 'UTC')::date and mask = 1 << extract(hour from now() at time zone 'UTC')::int
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'ac02'),
+            'and at UTC-11 too');
+commit;
+
+-- only alliances of 10 or more
+select set_config('request.jwt.claim.sub', :'acm', false);
+set role authenticated;
+select public.mark_read(:'ap');
+select public.mark_read(:'ab');
+select public.mark_read(:'adm');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'ap'), 'an ordinary group of 12 keeps nothing …');
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'ab'), '… nor an alliance of 9 …');
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'adm'), '… nor a one-to-one chat');
+select t.ok((select bool_and(last_read_at > now() - interval '1 minute') from public.conversation_members
+              where user_id = :'acm' and conversation_id in (:'ap', :'ab', :'adm')),
+            'all three are still marked read (the old behaviour)');
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select public.add_group_members(:'ab', array[:'ac07'::uuid]);     -- the small alliance reaches 10
+reset role;
+select set_config('request.jwt.claim.sub', :'acm', false);
+set role authenticated;
+select public.mark_read(:'ab');
+reset role;
+select t.ok(exists (select 1 from public.activity_hours where conversation_id = :'ab' and user_id = :'acm'), 'at exactly 10 members it counts');
+select set_config('request.jwt.claim.sub', :'acx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_read(%L)', :'aa')) = 'no error', 'someone outside the alliance: no error (as before) …');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where user_id = :'acx'), '… and nothing kept');
+select set_config('request.jwt.claim.sub', :'acw', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_read(%L)', :'aa')) like 'Waiting for an R5/R4%', 'a waiting account is refused as before');
+reset role;
+
+-- alliance_activity: who may look -------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'acx', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) = 'You are not in this chat|42501', 'not in the alliance: refused');
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', gen_random_uuid())) = 'You are not in this chat|42501', 'a chat that does not exist: the same words');
+reset role;
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'ap')) = 'This chart is only for alliances|22023', 'the owner of an ordinary group: only for alliances');
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'adm')) = 'This chart is only for alliances|22023', 'a one-to-one chat: the same');
+reset role;
+select set_config('request.jwt.claim.sub', :'acm', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) = 'Only R5/R4 can see when members open Frostline|42501', 'a member of the alliance: R5/R4 only');
+reset role;
+select t.ok(not exists (select 1 from public.action_log where user_id in (:'acm', :'acx', :'ac5') and action = 'activity'), 'a refused look costs nothing');
+select set_config('request.jwt.claim.sub', :'acw', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) like 'Waiting for an R5/R4%', 'a waiting account: refused');
+reset role;
+set role anon;
+select t.raises(format('select * from public.alliance_activity(%L)', :'aa'), 'permission denied', 'a visitor cannot call it at all');
+reset role;
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select public.remove_group_member(:'ab', :'ac07');                 -- the small alliance back to 9
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'ab')) = 'The chart is for alliances of 10 or more members|22023', 'the R5 of an alliance of 9: too small');
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'aa')) = 'no error', 'the R5 of an alliance of 12 may look');
+reset role;
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set role authenticated;
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'aa')) = 'no error', 'and its R4');
+reset role;
+
+-- the cells: 168, distinct people, hide under 5, round to 5, current members only, the fixed window, UTC ----------
+delete from public.activity_hours where conversation_id = :'aa';
+-- day d0: 4 weeks back counted from today is the window's first day (today - 27); today - 28 is outside
+\set d0 'current_setting(''act.today'')::date'
+select set_config('act.today', :'atoday', false);
+-- cell A (day today-3, 19:00): 7 people → about 5; cell B (day today-4, 19:00 and 20:00 in one mask): 8 people → about 10
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 3, 1 << 19 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 4, (1 << 19) | (1 << 20) from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+-- cell C (day today-5, 07:00): 4 people → hidden; cell D (day today-6, 08:00): exactly 5 → 5; cell E (day today-1, 12:00): all 12 → about 10
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 5, 1 << 7 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 6, 1 << 8 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', m.user_id, :d0 - 1, 1 << 12 from public.conversation_members m where m.conversation_id = :'aa';
+-- cell F (the weekday of today-2, 09:00): 4 people, one of them also a week earlier (5 person-days, 4 people) → hidden
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 2, 1 << 9 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask) values (:'aa', :'ac5', :d0 - 9, 1 << 9);
+-- cell G (day today-10, 10:00): 4 members and someone who is not in the alliance → hidden
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 10, 1 << 10 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'acx'::uuid]) u;
+-- the window: 5 people on its first day (today-27, 03:00) count; 5 on the day before it (today-28, 04:00 — the
+-- same weekday as today) do not; 5 today (05:00) count; 5 tomorrow (06:00) do not
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 27, 1 << 3 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 28, 1 << 4 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0, 1 << 5 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 + 1, 1 << 6 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+-- (the small alliance's rows never count here)
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'ab', u, :d0 - 3, 1 << 7 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid]) u;
+delete from public.action_log where action = 'activity';
+
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+create temp table act_utc as select * from public.alliance_activity(:'aa');
+set timezone = 'Pacific/Kiritimati';
+create temp table act_east as select * from public.alliance_activity(:'aa');
+set timezone = 'Pacific/Pago_Pago';
+create temp table act_west as select * from public.alliance_activity(:'aa');
+reset timezone;
+reset role;
+create function t.cell(p_dow int, p_hour int) returns text language sql as $$
+  select case when hidden then 'hidden' else people::text end from act_utc where dow = p_dow and hour = p_hour;
+$$;
+
+select t.ok((select count(*) = 168 and count(distinct (dow, hour)) = 168 and min(dow) = 0 and max(dow) = 6 and min(hour) = 0 and max(hour) = 23
+               from act_utc), 'all 168 cells, every weekday (0 = Sunday … 6) and every hour once');
+select t.ok((select array_agg(dow * 24 + hour order by ord) = array(select generate_series(0, 167))::int[]
+               from (select dow, hour, row_number() over () ord from act_utc) x), 'in order: Sunday 00:00 first, Saturday 23:00 last');
+select t.ok(t.cell(t.dow(:d0 - 3), 19) = '5', '7 people → "about 5" (rounded to the nearest 5)');
+select t.ok(t.cell(t.dow(:d0 - 4), 19) = '10' and t.cell(t.dow(:d0 - 4), 20) = '10', '8 people → "about 10"; every bit of a mask counts in its own hour');
+select t.ok(t.cell(t.dow(:d0 - 5), 7) = 'hidden', '4 people → hidden');
+select t.ok((select people is null and hidden from act_utc where dow = t.dow(:d0 - 5) and hour = 7), '(a hidden cell carries no number at all)');
+select t.ok(t.cell(t.dow(:d0 - 6), 8) = '5', 'exactly 5 people → 5, shown');
+select t.ok(t.cell(t.dow(:d0 - 1), 12) = '10', 'all 12 → "about 10"');
+select t.ok(t.cell(t.dow(:d0 - 2), 9) = 'hidden', 'people, not visits: 4 people on 5 days of the same weekday stay hidden');
+select t.ok(t.cell(t.dow(:d0 - 10), 10) = 'hidden', 'only current members count: 4 members and an outsider stay hidden');
+select t.ok(t.cell(t.dow(:d0 - 27), 3) = '5', 'the window''s first day (today - 27) counts');
+select t.ok(t.cell(t.dow(:d0 - 28), 4) = 'hidden', 'the day before it (today - 28) does not: a fixed 28-day window');
+select t.ok(t.cell(t.dow(:d0), 5) = '5', 'today counts');
+select t.ok(t.cell(t.dow(:d0 + 1), 6) = 'hidden', 'a day after today never does');
+select t.ok(t.cell(t.dow(:d0 - 3), 7) = 'hidden', 'another group''s rows never count');
+select t.ok((select count(*) = 7 from act_utc where not hidden), 'and nothing else is shown (7 cells)');
+select t.ok((select count(*) = 0 from act_utc where not hidden and (people % 5 <> 0 or people < 5)), 'every shown number is a multiple of 5, at least 5');
+select t.ok((select count(*) = 0 from (select * from act_utc except select * from act_east) x)
+            and (select count(*) = 0 from (select * from act_east except select * from act_utc) x),
+            'a session at UTC+14 gets exactly the same cells (weekdays, hours and the window are UTC) …');
+select t.ok((select count(*) = 0 from (select * from act_utc except select * from act_west) x)
+            and (select count(*) = 0 from (select * from act_west except select * from act_utc) x),
+            '… and one at UTC-11 too');
+drop table act_utc, act_east, act_west;
+drop function t.cell(int, int);
+
+-- mark_read feeds the chart: 4 members open the alliance this hour → hidden; a 5th → "about 5" (one
+-- transaction: the hour cannot move between the opens and the looks)
+delete from public.activity_hours where conversation_id = :'aa';
+delete from public.action_log where action = 'activity';
+begin;
+set local role authenticated;
+select set_config('request.jwt.claim.sub', :'ac01', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac02', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac03', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac04', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac5', false);
+select t.ok((select hidden and people is null from public.alliance_activity(:'aa')
+              where dow = t.dow((now() at time zone 'UTC')::date) and hour = extract(hour from now() at time zone 'UTC')),
+            '4 people opened it this hour: hidden');
+select set_config('request.jwt.claim.sub', :'ac05', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac5', false);
+select t.ok((select people = 5 and not hidden from public.alliance_activity(:'aa')
+              where dow = t.dow((now() at time zone 'UTC')::date) and hour = extract(hour from now() at time zone 'UTC')),
+            'a 5th: "about 5" in this UTC weekday and hour');
+select t.ok((select count(*) = 167 from public.alliance_activity(:'aa') where hidden), '(every other cell hidden)');
+reset role;
+commit;
+
+-- the limit: 30 looks an hour per person ------------------------------------------------------------------------
+delete from public.action_log where action = 'activity';
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set role authenticated;
+select t.looks(:'aa', 30);
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) = 'Up to 30 looks an hour — try again later|54000', 'the 31st look in an hour is refused');
+reset role;
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'aa')) = 'no error', '(each person has their own 30)');
+reset role;
+
+-- leaving, removal and bans delete that person's rows for that alliance -------------------------------------------
+delete from public.activity_hours where conversation_id = :'aa';
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - d, 1 << 19 from unnest(array[:'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid, :'acm'::uuid]) u, generate_series(0, 3) d;
+insert into public.activity_hours (conversation_id, user_id, day, mask) values (:'ab', :'acm', :d0 - 1, 1);
+select set_config('request.jwt.claim.sub', :'ac09', false);
+set role authenticated;
+select public.leave_conversation(:'aa');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac09'), 'leaving deletes my rows for that alliance');
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set role authenticated;
+select public.remove_group_member(:'aa', :'ac08');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac08'), 'so does being removed by an R4');
+select p.id as aadm from public.profiles p where p.is_admin order by p.created_at limit 1 \gset
+select set_config('request.jwt.claim.sub', :'aadm', false);
+set role authenticated;
+select public.admin_remove_from_group(:'aa', :'acm');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'), 'and an admin''s removal');
+select t.ok(exists (select 1 from public.activity_hours where conversation_id = :'ab' and user_id = :'acm'), '… but not their rows for another alliance');
+select t.ok((select count(*) = 4 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac07'), 'and nobody else''s');
+select t.ok(position('activity' in pg_get_functiondef('public.chat_after_member_removed()'::regprocedure)) = 0,
+            'chat_after_member_removed was not made again by this step (a trigger of its own does it) …');
+select t.ok(position('activity' in pg_get_functiondef('public.chat_soft_delete(bigint)'::regprocedure)) = 0, '… nor chat_soft_delete');
+select t.ok((select count(*) = 1 from pg_trigger where tgrelid = 'public.conversation_members'::regclass and tgname = 'chat_activity_member_removed'
+               and tgfoid = 'public.chat_activity_member_removed()'::regprocedure),
+            'the leave trigger is on conversation_members');
+select t.ok((select relrowsecurity from pg_class where oid = 'public.activity_hours'::regclass), 'row level security is on for activity_hours');
+
+-- the daily clean-up: rows from before the window's first day go --------------------------------------------------
+insert into public.activity_hours (conversation_id, user_id, day, mask) values
+  (:'aa', :'ac01', :d0 - 27, 1), (:'aa', :'ac01', :d0 - 28, 1), (:'aa', :'ac01', :d0 - 40, 1);
+set role service_role;
+select public.push_prune();
+reset role;
+select t.ok(exists (select 1 from public.activity_hours where user_id = :'ac01' and day = :d0 - 27), 'push_prune keeps the window''s first day (today - 27) …');
+select t.ok(not exists (select 1 from public.activity_hours where user_id = :'ac01' and day < :d0 - 27), '… and deletes everything older');
+select t.ok((select count(*) = 4 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac07'), '(this month''s rows stay)');
+-- push_prune is the gift step's version, byte for byte, plus exactly one line
+select t.ok(position($prev$
+begin
+  delete from public.push_queue q where q.created_at < now() - interval '7 days';
+  delete from public.push_devices d
+   where d.fail_count >= 10 and coalesce(d.last_ok_at, d.created_at) < now() - interval '30 days';
+  delete from public.event_reminders r using public.chat_events e
+   where e.id = r.event_id
+     and public.chat_event_next(e.first_at, e.every_s, e.extra_s, e.duration_s, e.until_at, now()) is null;
+  delete from public.action_log a where a.created_at < now() - interval '2 days';
+  if to_regclass('cron.job_run_details') is not null then
+    execute 'delete from cron.job_run_details where end_time < now() - interval ''3 days''';
+  end if;
+  delete from public.gift_codes g where g.posted_at < now() - interval '60 days';
+$prev$ in prosrc) = 1, 'push_prune still holds the gift step''s whole body, unchanged')
+  from pg_proc where oid = 'public.push_prune()'::regprocedure;
+select t.ok(replace(prosrc, E'  delete from public.activity_hours a where a.day < (now() at time zone ''UTC'')::date - 27;\n', '') = $prev$
+begin
+  delete from public.push_queue q where q.created_at < now() - interval '7 days';
+  delete from public.push_devices d
+   where d.fail_count >= 10 and coalesce(d.last_ok_at, d.created_at) < now() - interval '30 days';
+  delete from public.event_reminders r using public.chat_events e
+   where e.id = r.event_id
+     and public.chat_event_next(e.first_at, e.every_s, e.extra_s, e.duration_s, e.until_at, now()) is null;
+  delete from public.action_log a where a.created_at < now() - interval '2 days';
+  if to_regclass('cron.job_run_details') is not null then
+    execute 'delete from cron.job_run_details where end_time < now() - interval ''3 days''';
+  end if;
+  delete from public.gift_codes g where g.posted_at < now() - interval '60 days';
+end;
+$prev$, '… and only one line was added (the activity clean-up)')
+  from pg_proc where oid = 'public.push_prune()'::regprocedure;
+
+-- structure and privileges ------------------------------------------------------------------------------------------
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.alliance_activity(uuid)', 'public.mark_read(uuid)']) f;
+select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute')
+            and not has_function_privilege('public', f, 'execute'), 'members and visitors cannot call ' || f)
+  from unnest(array['public.chat_activity_member_removed()', 'public.push_prune()', 'public.push_tick()']) f;
+select t.ok(has_function_privilege('service_role', f, 'execute'), 'the server key can still call ' || f)
+  from unnest(array['public.push_prune()', 'public.push_tick()', 'public.push_claim(text,integer)', 'public.push_settle(text,jsonb)',
+                    'public.push_kick()', 'public.push_bad_token(integer)', 'public.push_vapid_get()', 'public.push_vapid_init(smallint,text,text)']) f;
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('mark_read', 'alliance_activity', 'chat_activity_member_removed', 'push_prune');
+select t.ok(prosecdef, 'security definer: ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('mark_read', 'alliance_activity', 'chat_activity_member_removed', 'push_prune');
+select t.ok((select count(*) = 1 from pg_proc where pronamespace = 'public'::regnamespace and proname = f), 'one ' || f || ' (no stray overloads)')
+  from unnest(array['mark_read', 'alliance_activity', 'chat_activity_member_removed', 'push_prune']) f;
+select t.ok(not has_table_privilege(r, 'public.activity_hours', p), r || ' cannot ' || p || ' activity_hours')
+  from unnest(array['anon', 'authenticated']) r, unnest(array['select', 'insert', 'update', 'delete']) p;
+select t.ok((select count(*) = 0 from pg_policy where polrelid = 'public.activity_hours'::regclass), 'no row policies: everything goes through the functions');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 79, 'members can call exactly 79 functions (78 + alliance_activity)');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('anon', p.oid, 'execute')) = 1, 'visitors still only keep-alive');
+select t.ok(not exists (select 1 from pg_publication_tables where tablename = 'activity_hours'), 'no live updates for activity (not in the Realtime publication)');
 
 \echo 'ALL CHAT DATABASE TESTS PASSED'

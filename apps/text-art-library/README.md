@@ -155,7 +155,7 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123 → wos133)
+## Chat (wos123 → wos134)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
@@ -230,7 +230,8 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   `20261213000000_chat_events.sql` (Wave 4 step 1: events), `20261214000000_chat_reminders.sql`
   (Wave 4 step 2: phone reminders), `20261214100000_chat_push_keys.sql` (the reminder keys kept in the
   database) — then deploy the `chat-push` Edge Function, below — `20261215000000_chat_polls.sql` (Wave 4
-  step 4: polls and time votes) and `20261216000000_chat_gift_codes.sql` (Wave 4 step 5: gift codes). Apply
+  step 4: polls and time votes), `20261216000000_chat_gift_codes.sql` (Wave 4 step 5: gift codes) and
+  `20261217000000_chat_activity.sql` (Wave 4 step 6: the leaders' "When members open Frostline" chart). Apply
   them in order
   (Supabase dashboard → SQL, or the CLI), each file as ONE request (the dashboard runs it as one
   transaction), **always before** deploying the browser code that needs them (the old browser code
@@ -471,6 +472,53 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     `20261216000000_chat_gift_codes.sql` (one request); check, read-only, that members can call 78 functions
     and visitors 1 and that `gift_codes` / `gift_marks` have row level security on; smoke-test with
     `zz_smoke_*` accounts only; then deploy the browser code (wos133).
+- **Wave 4, step 6 — When members open Frostline** (wos134, `20261217000000_chat_activity.sql`; the button and
+  the chart sheet in `chat/chat-activity.js`):
+  - **The owner still has to confirm this feature before it goes live.** It shows when members **open
+    Frostline** — not when they play the game; only **R5/R4** see it; only in **alliances with 10 or more
+    members**; hours with **fewer than 5 people are hidden**. (This is the plan's recommended answer.)
+  - **What is kept:** opening an alliance chat (`mark_read`, which already runs whenever a chat is opened) sets
+    one bit for the current UTC hour in a row per alliance, member and UTC day (`activity_hours`: a 24-bit mask
+    — no times, no counts, no messages). It reads first and writes only when that hour's bit is new: at most one
+    small write per member, alliance and hour. Ordinary groups, one-to-one chats and alliances under 10 members
+    keep nothing. No live signal. Everything `mark_read` did before is unchanged.
+  - **Who sees it:** on the alliance's info page (ⓘ), right under Events, R5/R4 of an alliance with 10+ members
+    get **📈 When members open Frostline** ("Only R5/R4 see this."). Nobody else ever sees the button, and the
+    database refuses them anyway: "You are not in this chat", "This chart is only for alliances", "Only R5/R4
+    can see when members open Frostline", "The chart is for alliances of 10 or more members".
+  - **The chart:** a heat-map of a fixed window — the 28 UTC days that end today (today and the 27 before it, so
+    each weekday counts 4 days). There is no way to pick another window, so two answers cannot be compared to
+    single out one person. Each square is a UTC weekday and hour: the number of different *current* members who
+    opened Frostline then on any of those days. The database hides every square under 5 people and rounds the
+    rest to the nearest 5; the app shades them on one blue ramp (dark = few, light = many) and draws a hidden
+    square as an empty dashed box ("fewer than 5") — never as a shade, so it never reads as "nobody".
+    **Layout:** one row per UTC hour with your own time next to it ("19:00 · 20:00", or "19:00 · 2:00 PM" on a
+    12-hour phone), one column per UTC day, Mon … Sun; the day names stay on top while it scrolls down. (The
+    chat panel is at most 460px wide, so 24 hour columns would leave no room for your own time; hours down and
+    days across fits a 320px phone with no sideways scrolling and reads best at 360px.)
+  - **Peak line:** "Most online: 19:00–21:00 UTC (20:00–22:00 your time)". Rule: each UTC hour's total over the
+    week (hidden squares count 0); hours with at least 80% of the busiest hour's total are top hours; top hours
+    next to each other merge into one span, also across midnight; the span with the most people is shown (a
+    tie: the longer, then the earlier). Every hour within 80%: "Most online: about the same all day".
+  - **Always on the chart:** "Based on when members open Frostline, not on the game". Tapping a square (or the
+    arrow keys and Enter — one tab stop, each square has its own label for screen readers) shows its weekday and
+    hour in UTC and your time and "about N people" or "fewer than 5". With every square hidden or no data yet:
+    "Not enough data yet. Check again in a few days."
+  - **Cost and limits:** the button reads the chart once (that is how it knows the database has it); the answer
+    is kept 10 minutes per group and also fills the sheet; signing out forgets it. 30 looks an hour per person.
+    Leaving, removal and bans delete that person's rows for that alliance (a trigger of its own —
+    `chat_after_member_removed` is not changed); the daily clean-up (`push_prune`, its earlier work unchanged)
+    deletes rows from before the window's first day. Your own time uses today's clock offset, so right after a
+    clock change the older weeks are shown one hour off in your time (UTC is always right). On a database without
+    the update, the button never shows. Tests: `activity.test.mjs` and the "Activity (Wave 4 step 6)" block of
+    `tests/chat-db/test.sql`.
+  - **Going live** (in this order): get the owner's OK on the four points above; apply
+    `20261217000000_chat_activity.sql` (one request); check, read-only, that members can call 79 functions and
+    visitors 1, that `activity_hours` has row level security on and no rights for `anon` / `authenticated`, that
+    the trigger `chat_activity_member_removed` is on `conversation_members`, and that `push_prune` holds the
+    `activity_hours` line; smoke-test with `zz_smoke_*` accounts only (a member opening a smoke alliance chat
+    still works; `alliance_activity` refuses a smoke member, and refuses a smoke R5 of an alliance under 10 with
+    "The chart is for alliances of 10 or more members"); then deploy the browser code (wos134).
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".
