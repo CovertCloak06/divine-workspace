@@ -32,6 +32,8 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
   let current = null;
   let wasGone = false;
   const el = h('button', { class: 'cm-pinbar cm-topbar', type: 'button', hidden: true, onclick: () => click() });
+  // wos135: a covered 18+ art card is "🎨 Art" here, never its title
+  const hiddenArt = (m) => app.artHidden(m);
 
   const unseen = (row) => readAtOpen != null && timeOf(row.announced_at) > seenUpTo
     && row.sender_id !== me && row.announced_by !== me && !(row.sender_id && app.blockedIds.has(row.sender_id));
@@ -72,7 +74,7 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
     if (fresh.length) {
       mode = 'announce';
       current = fresh[0];
-      const text = previewOf(current);
+      const text = previewOf(current, hiddenArt);
       el.classList.add('is-announce');
       clear(el).append(...parts('📣', text, fresh.length === 1 ? 'New' : `${fresh.length} new`));
       el.setAttribute('aria-label', `New announcement: ${text} — show it`);
@@ -84,7 +86,7 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
       mode = 'pins';
       const hidden = (m) => m.sender_id && m.sender_id !== me && app.blockedIds.has(m.sender_id);
       const latest = msgs().filter((m) => m.pinned_at && !m.deleted_at && !hidden(m)).sort((a, b) => Date.parse(b.pinned_at) - Date.parse(a.pinned_at))[0];
-      clear(el).append(...parts('📌', latest ? previewOf(latest) : (c.is_group ? 'Pinned messages and art' : 'Pinned messages'), n === 1 ? '1 pinned' : `${n} pinned`));
+      clear(el).append(...parts('📌', latest ? previewOf(latest, hiddenArt) : (c.is_group ? 'Pinned messages and art' : 'Pinned messages'), n === 1 ? '1 pinned' : `${n} pinned`));
       el.setAttribute('aria-label', `${n} pinned — show them`);
       el.hidden = false;
       return;

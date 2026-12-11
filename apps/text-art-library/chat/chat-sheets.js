@@ -5,6 +5,7 @@
 import { REACTIONS, friendlyError } from './chat-api.js';
 import { h, clear, nameOf } from './chat-dom.js';
 import { recentArt } from './chat-store.js';
+import { artLabel } from './chat-message.js';
 
 /** A sheet's title row with its × button. */
 export function sheetHead(title, done) {
@@ -49,7 +50,8 @@ export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModD
       !mine && canModDelete ? item('🗑', 'Delete (as leader)', 'delete', 'danger') : null,
       !mine ? item('⚑', 'Report to the admins', 'report') : null,
     ];
-    const preview = m.body ? m.body : (m.art_title ? `🎨 ${m.art_title}` : '');
+    // wos135: covered 18+ art is "🎨 Art" here, never its title
+    const preview = m.body ? m.body : (m.art_title ? artLabel(m, app.artHidden(m)) : '');
     return {
       body: [
         preview ? h('p', { class: 'chat-sheet-preview', text: preview.length > 140 ? `${preview.slice(0, 140)}…` : preview }) : null,
@@ -162,7 +164,7 @@ export function artDrawer(app) {
       clear(grid);
       const list = pieces();
       if (!all.length) {
-        grid.append(h('p', { class: 'chat-dim', text: hiddenCount() ? 'Nothing here is marked all ages yet.' : 'The gallery is still loading — try again in a moment.' }));
+        grid.append(h('p', { class: 'chat-dim', text: hiddenCount() ? 'All the art here is 18+ for now. Tap Show 18+ art to see it.' : 'The gallery is still loading — try again in a moment.' }));
         return;
       }
       if (!list.length) {

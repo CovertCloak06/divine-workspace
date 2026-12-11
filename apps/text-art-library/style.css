@@ -5144,4 +5144,8 @@ html body .card .card-footer .flag-label { white-space: nowrap; }
 .sort-done { padding: 18px 0 6px; text-align: center; }
 .sort-done-text { margin: 0 0 12px; font-weight: 800; color: #eaf4ff; }
 .sort-hint { margin: 14px 0 0 !important; font-size: 12px; color: #9db8d4; }
+/* a decision was just made: taps are ignored for a moment (app.js SORT_TAP_GAP_MS) */
+#sort-modal.is-busy .sort-btn, #sort-modal.is-busy .sort-undo { opacity: 0.7; }
+.sort-undo-row { display: flex; justify-content: center; margin-top: 10px; }
+.sort-undo-row .sort-undo { min-height: 44px; padding: 8px 16px; }
 /* End wos135 */

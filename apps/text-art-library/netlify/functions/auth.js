@@ -4,12 +4,12 @@
 // Returns { ok: true } on success, 401 on failure.
 
 import { connectLambda } from '@netlify/blobs';
-import { verifyPassword } from './_auth.js';
+import { checkPassword, clientIp } from './_auth.js';
 
 export const handler = async (event) => {
-  // wos47: REQUIRED before verifyPassword() reads the blob. Without this,
-  // getStore() silently throws inside _auth.js, the try/catch falls through
-  // to the env var, and rotated passwords appear to do nothing on login.
+  // wos47: REQUIRED before the password check reads the blob. Without this,
+  // getStore() throws inside _auth.js — which (wos135) now REFUSES every
+  // password rather than falling back to the env var.
   connectLambda(event);
 
   if (event.httpMethod !== 'POST') {
@@ -20,7 +20,15 @@ export const handler = async (event) => {
   try { body = JSON.parse(event.body || '{}'); }
   catch { return { statusCode: 400, body: JSON.stringify({ error: 'Bad JSON' }) }; }
 
-  const ok = await verifyPassword(body.password);
+  const { ok, limited } = await checkPassword(body.password, { ip: clientIp(event) });
+  if (limited) {
+    // wos135: too many wrong passwords from this address lately (best-effort, see _auth.js)
+    return {
+      statusCode: 429,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ error: 'Too many wrong passwords — wait 15 minutes and try again' }),
+    };
+  }
   if (ok) {
     return {
       statusCode: 200,

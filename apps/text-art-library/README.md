@@ -173,30 +173,48 @@ Only 18+ art stays behind the same birth-year check.
 - **Who can change it, enforced on the server:** `save-art` (the curator's tools) needs the editor
   password, like every other curator edit. `submit-art` refuses `adult: false` from a submitter
   (403 "Only a curator can mark art All ages"), accepts `adult: true`, and refuses anything else
-  that is not true/false (400). When an owner edits their own piece, 18+ stays 18+; a curator's
-  All ages stays only if the art, title and search words are unchanged — otherwise it goes back to
-  not sorted (18+) until the curator looks again. The admin password can set either through
-  `submit-art` too. (The Cloudflare `functions/api/` copy has no `submit-art`; its `save-art` is
+  that is not true/false (400). An owner's update **never writes `adult: false`**: it stores 18+
+  when the request or the stored piece says 18+, and otherwise leaves the piece not sorted — so
+  **any** owner edit, even a re-save with nothing changed, takes a curator's All ages away until the
+  curator looks again. (Deciding from the stored copy was unsafe: Blobs reads are eventually
+  consistent, so a stale read of an older All-ages copy could have brought All ages back.) The
+  owner's own screen shows the same. The admin password can set either through `submit-art` too. (The Cloudflare `functions/api/` copy has no `submit-art`; its `save-art` is
   editor-only, so the same rule holds.)
 - **A device that has not confirmed its age** sees only All-ages art, plus one quiet row above the
   gallery: **"🔞 18+ art is hidden — Show 18+ art"**. 18+ pieces are left out of every tab, search,
-  Favorites (and its count), My art, Drafts, the 🆕 New / 🔥 Popular rails and the chat's 🎨 art
-  drawer (which has the same quiet row). The picture view — a remembered picture, the chat's
+  Favorites, Drafts, the flagged view, the 🆕 New / 🔥 Popular rails and the chat's 🎨 art drawer
+  (which has the same quiet row); every count (Favorites, Drafts, flagged, My art) is what its view
+  can show. When nothing is left: *"All the art here is 18+ for now. Tap Show 18+ art to see it."*
+  **The owner's own art always shows to them** — in My art, on their own (YOURS) cards and in the
+  picture view — since its text is already on their device; nobody else sees it before confirming. The picture view — a remembered picture, the chat's
   "Open in gallery", the admin "View art" — shows a cover instead: **"🔞 This piece is 18+ — Show
   18+ art"**, with no title, art, size, Copy or Send. Copy refuses (it opens the check). In chat, a
-  shared art card (messages, your own unsent ones, 📌 pins and 📣 announcements) whose piece is not
-  marked All ages — or that the gallery does not know — is drawn as **"🔞 18+ art — tap to confirm
-  your age"**: the art text, its title and its Copy button are not put on the page until confirmed,
-  and the message menu offers "Show 18+ art" instead of "Copy for WoS". Editor analytics hide the
-  preview too.
+  shared art card (messages, your own unsent ones, 📌 pins and 📣 announcements) is drawn as
+  **"🔞 18+ art — tap to confirm your age"** unless it is *exactly* an All-ages piece as the gallery
+  has it now: its id is marked All ages **and** its text (normalised like the app saves art: NFC,
+  spaces → NBSP, no trailing blank rows) and its title match that piece's current art and title
+  (`FrostlineHost.isAllAgesArt`). The chat server stores whatever text and title a member sent with
+  an id, and a message keeps the copy it was sent with — so a forged card (an All-ages id with other
+  text) or an old one (the piece has changed since) stays covered; the 🎨 art drawer sends the piece
+  as it is, so ordinary cards show. Art the gallery does not know counts as 18+; cards drawn before
+  the library arrived are drawn again when it does. While covered, the art text, its title and its
+  Copy button are not put on the page, and the message menu offers "Show 18+ art" instead of "Copy
+  for WoS". One-line previews never name covered art either: the top bar (📣/📌), the reply bar,
+  quotes, the message menu and the admin's Reports say **"🎨 Art"** (a quote of art that is not
+  loaded says "🎨 Art" until this device confirms). Editor analytics show **"🔞 18+ art"** with a
+  plain thumbnail in "Most-copied" and hide the drill-down preview too.
 - **The check** is the same card as before (`#content-gate`), rewritten: *"Some art here is for adults
   only. To see it, enter your birth year — you must be 18 or older…"*. A self-declared birth year:
   the **boundary year is refused** (someone born in this year − 18 may still be 17), and so is
-  anything that is not a 4-digit year up to this year. **"I'm under 18 — Close"** (or Esc) closes it
-  and keeps 18+ hidden — nobody is sent away from the site any more; after a refusal the check closes
-  by itself. Confirming is remembered **per device** under the same key as before,
-  **`localStorage['frostline:age18']`**, so anyone who confirmed under wos93 is not asked again (if
-  the browser blocks storage, it lasts until the page is closed). While it is open the rest of the
+  anything that is not a 4-digit year up to this year (the year box has `autocomplete="off"`).
+  **"Not now"** (or Esc) only closes it and keeps 18+ hidden — nobody is sent away from the site any
+  more; a refused year shows "You must be 18 or older to see 18+ art." (focus stays in the check) and
+  then it closes by itself. After confirming, focus goes back to what opened the check if it is
+  still there, else into the window it was in (chat, the picture view), else the gallery. Confirming
+  is remembered **per device** under the same key as before, **`localStorage['frostline:age18']`**,
+  so anyone who confirmed under wos93 is not asked again. Only if the browser refuses to store it
+  does the page remember it until it is closed; whenever the key is removed (☰ › Hide in another
+  tab, or site data cleared) every open tab covers 18+ art again. While it is open the rest of the
   page is out of reach (`inert`), even over chat.
 - **☰ › Art › "Hide 18+ art on this device"** removes the confirmation (18+ art goes at once, also in
   chat and in other open tabs). Before confirming, the same row reads **"Show 18+ art"**.
@@ -204,10 +222,16 @@ Only 18+ art stays behind the same birth-year check.
   - an **All ages / 18+** chip on every card, next to 🏷 tabs — one tap switches and saves at once
     (green = All ages, red = 18+, dashed = not sorted yet);
   - **"Who can see it"** in the save sheet: All ages / 18+ (new art starts not sorted). Visitors
-    get "🔞 Mark it 18+" instead, and a note that new art shows as 18+ until a curator marks it;
+    get "🔞 Mark it 18+" instead, and a plain note: *"Your art goes live at once. People who haven't
+    confirmed they're 18+ won't see it until the site owner has looked at it."* (the toast after
+    publishing says *"Your art is live. …"*);
   - **☰ › Editor tools › Sort art for all ages** (with a count of what is left): one piece at a
-    time, big **All ages / 🔞 18+ / Skip** buttons and **"123 left"**. Published art first, drafts
-    last; skipped pieces stay 18+ and come round again ("Go through the skipped ones").
+    time, big **All ages / 🔞 18+ / Skip** buttons and **"12 left · 3 skipped"**. Published art
+    first, drafts last; skipped pieces stay 18+ and come round again ("Go through the skipped ones").
+    Taps in the ~400 ms after a decision are ignored (a double tap never decides the next piece);
+    **↩ Undo last** puts the previous piece back as it was (saved the same way) and shows it again;
+    a refused save puts that piece back with a toast but never moves the screen; focus stays inside
+    the screen and goes back where it was when it closes.
   - **⬇ Download Art (.js)** keeps the markers.
 - **Honest limits.** This is a self-declared birth year, exactly like before — not age
   verification. 18+ pieces are still in the public data the site loads: `get-art` returns every
@@ -215,11 +239,48 @@ Only 18+ art stays behind the same birth-year check.
   app. `get-art` reads every piece record itself, so it *could* easily leave 18+ pieces out unless
   asked with a flag (e.g. `?adult=1` after the check) — not built in wos135: anyone can still add the
   flag and `art.js` stays public, so it would only make casual downloads smaller, at the cost of a
-  second fetch after confirming and an offline cache split in two.
+  second fetch after confirming and an offline cache split in two. Also:
+  - **Chat messages carry the art text in the API response.** `get_messages`, pins and
+    announcements return `art_text` and `art_title` to every member of the chat; only the screen
+    covers them. (Fixing that needs a database change, which wos135 does not make.)
+  - **`backups/` is published with the site and includes 18+ art.** `netlify.toml` publishes the
+    whole folder (`publish = "."`), so `backups/library-latest.json` and the monthly snapshots
+    (written by `.github/workflows/frostline-backup.yml`) can be downloaded by anyone who knows the
+    path — every piece, 18+ included. The site does not need them (they are for restoring Blobs), so
+    excluding them from the published site is recommended. **Not changed in wos135** (deploy config);
+    the proposed change for `netlify.toml` is:
+
+    ```toml
+    # Library snapshots are for the GitHub backup job only — never serve them.
+    [[redirects]]
+      from = "/backups/*"
+      to = "/404.html"
+      status = 404
+      force = true
+    ```
+
+    (`force = true` makes the rule win even though the files exist.) The snapshots are also in the
+    git repository, so they are only private if the repository is.
 - **Going live:** deploy the files (no database or Blobs change, nothing to migrate). Until the
   curator sorts the art, a visitor who has not confirmed sees **no art** — just the quiet row (and
-  "Nothing here is marked all ages yet. ❄"); everyone who confirmed before sees everything as
-  today. Then sort: ☰ › Editor tools › **Sort art for all ages**.
+  "All the art here is 18+ for now. Tap Show 18+ art to see it."); everyone who confirmed before
+  sees everything as today. **Sort before go-live:** `save-art`, `submit-art`, `get-art` and the
+  editor password all use `getStore('frostline')` — a **site-wide** Blobs store, not a deploy-scoped
+  one (`getDeployStore`) — so the deploy preview reads and writes the same art as the live site. The
+  owner can open the deploy preview, unlock the editor (same password: `auth/password` is in the
+  same store) and run ☰ › Editor tools › **Sort art for all ages** before publishing. That is
+  harmless for the live site: the live (old) app ignores `adult` (everything is behind its old
+  full-site gate). What the live (old) functions do with the marker meanwhile:
+  - **live `save-art` keeps it.** It stores the piece exactly as the app sends it, and every old
+    curator path (edit, 🏷 tabs, tab rename, ✓ verified, drafts) sends `{ ...piece, … }` — the
+    stored piece with the change — so the marker rides along. One caveat: a curator tab of the old
+    app that was opened *before* the sorting holds the older copy, and saving from it writes that
+    copy (without the marker) back; reload old tabs after sorting.
+  - **live `submit-art` drops it.** Its update stores a fixed shape (`id, title, tags, width, height,
+    art, wosVerified` + `tabs`), so an owner who edits their piece on the live site before go-live
+    loses its marker — the piece goes back to **not sorted** (18+). That only ever hides art, never
+    shows it, and the new `submit-art` does the same for All ages anyway. Pieces created on the live
+    site in that window start not sorted, as they would after go-live.
 - Tests: `tests/gallery/age.test.mjs`.
 
 ## Chat (wos123 → wos134)
@@ -674,7 +735,11 @@ node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.
 ```
 
 `tests/gallery/age.test.mjs` covers 18+ art (wos135: the gallery, the check, chat cards, the curator
-tools, and `submit-art` / `save-art` refusing what a visitor may not do). Every other browser test
+tools, and `submit-art` / `save-art` refusing what a visitor may not do);
+`tests/gallery/age-review.test.mjs` the second pass (forged and old chat cards, previews, two tabs,
+the sort screen's undo / double taps / refused saves / focus, owners, analytics, counts), and
+`tests/gallery/auth-functions.test.mjs` the editor password on the server (no fallback on a read
+error, the wrong-password limit, no password work for ordinary submissions). Every other browser test
 opens the app as a device that already confirmed the age check (`env.app({ age: true })`, the
 default); pass `age: false` for a visitor who never did.
 `tests/gallery/chat.test.mjs` (with `announce.test.mjs` for announcements and `menu.test.mjs` for the

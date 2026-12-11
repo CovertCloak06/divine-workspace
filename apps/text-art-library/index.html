@@ -1280,7 +1280,7 @@
        see 18+ art — the quiet "Show 18+ art" row, a covered picture or chat card, or ☰ › Show 18+
        art. It is a SELF-DECLARED birth year (the boundary year is refused), remembered per device
        under 'frostline:age18' — the same key as wos93, so people who already confirmed are not
-       asked again. "I'm under 18" just closes it; 18+ art stays hidden. -->
+       asked again. "Not now" just closes it; 18+ art stays hidden. -->
   <div id="content-gate" class="content-gate" role="dialog" aria-modal="true" aria-labelledby="cg-title" aria-describedby="cg-desc" hidden>
     <div class="content-gate-card">
       <div class="content-gate-emblem" aria-hidden="true">🔞</div>
@@ -1288,12 +1288,12 @@
       <p id="cg-desc">Some art here is for adults only. To see it, enter your birth year — you must be <strong>18 or older</strong>. The game tools, chat and all-ages art stay open either way.</p>
       <label class="age-year-row" for="cg-year">
         <span class="age-year-label">Enter your birth year</span>
-        <input type="number" id="cg-year" inputmode="numeric" pattern="[0-9]*" placeholder="YYYY" min="1900" max="2100" autocomplete="bday-year">
+        <input type="number" id="cg-year" inputmode="numeric" pattern="[0-9]*" placeholder="YYYY" min="1900" max="2100" autocomplete="off">
       </label>
       <p class="content-gate-error" id="cg-error" role="alert" hidden></p>
       <p class="content-gate-fine">This only changes what this device shows. Frostline is a fan-made tool and is <strong>not affiliated with, endorsed by, or connected to</strong> Whiteout Survival or its publisher. All trademarks belong to their respective owners.</p>
       <div class="content-gate-actions">
-        <button type="button" id="cg-leave" class="content-gate-btn ghost">I'm under 18 — Close</button>
+        <button type="button" id="cg-leave" class="content-gate-btn ghost">Not now</button>
         <button type="button" id="cg-enter" class="content-gate-btn primary">I am 18 or older — Show</button>
       </div>
     </div>
@@ -1860,6 +1860,9 @@
         <div class="sort-done" id="sort-done" hidden>
           <p class="sort-done-text" id="sort-done-text">All sorted ✓</p>
           <button type="button" class="btn-ghost" id="sort-again" hidden>Go through the skipped ones</button>
+        </div>
+        <div class="sort-undo-row">
+          <button type="button" class="btn-ghost sort-undo" id="sort-undo" hidden>↩ Undo last</button>
         </div>
         <p class="tags-hint sort-hint">Art that is not sorted shows as 18+. Only what you mark <b>All ages</b> is shown to visitors who have not confirmed their age.</p>
       </div>

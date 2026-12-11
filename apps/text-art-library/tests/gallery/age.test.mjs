@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { describe, beforeEach } from 'node:test';
 import { siteSuite, test, APP_ROOT, PASSWORD, resetBackend } from './harness.mjs';
-import { __dump, __seed, __writesBy } from './_helpers/blobs-stand-in.mjs';
+import { __dump, __seed, __writesBy, __serveStale } from './_helpers/blobs-stand-in.mjs';
 
 const nbsp = (s) => s.replace(/ /g, '\u{A0}');
 const piece = (id, title, art, extra = {}) => ({
@@ -119,13 +119,13 @@ siteSuite('18+ only where it\'s needed — the gallery', (env) => {
     assert.deepEqual(await ids(page), ['cat-1']);
     await page.click('#theme-tabs .theme-tab[data-tag="love"]');
     assert.deepEqual(await ids(page), []);
-    assert.equal(await page.textContent('.grid-empty'), 'Nothing here is marked all ages yet. ❄');
+    assert.equal(await page.textContent('.grid-empty'), 'All the art here is 18+ for now. Tap Show 18+ art to see it.');
     assert.equal(await page.isVisible('#age-row'), true, 'the row says why, and offers the check');
     await page.click('#theme-tabs .theme-tab[data-tag="love"]');
     // search
     await page.fill('#search', 'wolf');
     assert.deepEqual(await ids(page), []);
-    assert.equal(await page.textContent('.grid-empty'), 'Nothing here is marked all ages yet. ❄');
+    assert.equal(await page.textContent('.grid-empty'), 'All the art here is 18+ for now. Tap Show 18+ art to see it.');
     await page.fill('#search', 'cat');
     assert.deepEqual(await ids(page), ['cat-1']);
     await page.fill('#search', '');
@@ -148,7 +148,7 @@ siteSuite('18+ only where it\'s needed — the gallery', (env) => {
     assert.deepEqual(errors, []);
   });
 
-  test('the check: a missing year is explained; the boundary year is refused and the check just closes (nobody is sent away); "under 18" and Esc close it', async () => {
+  test('the check: a missing year is explained; the boundary year is refused (focus stays inside) and the check just closes (nobody is sent away); "Not now" and Esc close it', async () => {
     const { page, errors } = await env.app({ unlocked: false, age: false });
     const start = page.url();
     const year = await nowYear(page);
@@ -172,15 +172,17 @@ siteSuite('18+ only where it\'s needed — the gallery', (env) => {
     await answer(page, year - 18);
     assert.equal(await page.textContent('#cg-error'), 'You must be 18 or older to see 18+ art.');
     assert.equal(await page.isDisabled('#cg-enter'), true, 'no second try while the refusal shows');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'cg-leave', 'focus stays inside the check (on "Not now")');
     await page.waitForSelector('#content-gate', { state: 'hidden', timeout: 4000 });
     assert.equal(page.url(), start, 'still on Frostline');
     assert.equal(await confirmed(page), null);
     assert.deepEqual(await ids(page), ALL_AGES, '18+ art stays hidden');
     assert.equal(await page.evaluate(() => document.getElementById('grid').inert), false, 'the gallery is back');
-    // "I'm under 18 — Close"
+    // "Not now" only closes it
     await page.click('#age-row-btn');
     await page.waitForSelector('#content-gate:not([hidden])');
-    assert.equal(await page.textContent('#cg-leave'), 'I\'m under 18 — Close');
+    assert.equal(await page.textContent('#cg-leave'), 'Not now');
+    assert.equal(await page.getAttribute('#cg-year', 'autocomplete'), 'off', 'no birthday autofill');
     assert.equal(await page.inputValue('#cg-year'), '', 'a fresh check every time');
     await page.click('#cg-leave');
     await page.waitForSelector('#content-gate', { state: 'hidden' });
@@ -462,7 +464,7 @@ siteSuite('18+ only where it\'s needed — the curator', (env) => {
     assert.deepEqual(v.errors, []);
   });
 
-  test('☰ › Sort art for all ages: one piece at a time, All ages / 18+ / Skip, "N left", drafts last, skipped ones again at the end', async () => {
+  test('☰ › Sort art for all ages: one piece at a time, All ages / 18+ / Skip, "N left · N skipped", drafts last, skipped ones again at the end', async () => {
     const { page, errors } = await env.app({ unlocked: true, age: true });
     await openMenu(page);
     assert.equal(await page.textContent('#drawer-sort-btn .drawer-row-label'), 'Sort art for all ages');
@@ -472,42 +474,46 @@ siteSuite('18+ only where it\'s needed — the curator', (env) => {
     await page.waitForSelector('#themes-drawer', { state: 'hidden' });
     const left = () => page.textContent('#sort-count');
     const cur = () => page.evaluate(() => sortCurId);
+    // taps right after a decision are ignored for a moment: wait for the screen to take taps again
+    const tap = async (sel) => { await page.waitForSelector('#sort-modal.open:not(.is-busy)'); await page.click(sel); };
     assert.equal(await left(), `${UNSORTED.length} left`);
     assert.equal(await page.isVisible('#sort-art .art-freeze'), true, 'the piece is shown big');
+    assert.equal(await page.isVisible('#sort-undo'), false, 'nothing to undo yet');
     const seen = [];
     // 1: All ages
     let id = await cur(); seen.push(id);
     assert.equal(await page.textContent('#sort-name'), LIB.find((p) => p.id === id).title);
-    await page.click('#sort-all');
+    await tap('#sort-all');
     await waitFor(() => serverPiece(id).adult === false, `${id} → All ages`);
     assert.equal(await left(), `${UNSORTED.length - 1} left`);
     // 2: 18+
     id = await cur(); seen.push(id);
-    await page.click('#sort-adult');
+    await tap('#sort-adult');
     await waitFor(() => serverPiece(id).adult === true, `${id} → 18+`);
     assert.equal(await left(), `${UNSORTED.length - 2} left`);
-    // 3: Skip — still not sorted, still counted
+    // 3: Skip — still not sorted; counted apart
     const skipped = await cur(); seen.push(skipped);
-    await page.click('#sort-skip');
-    assert.equal(await left(), `${UNSORTED.length - 2} left`);
+    await tap('#sort-skip');
+    assert.equal(await left(), `${UNSORTED.length - 3} left · 1 skipped`);
     assert.notEqual(typeof serverPiece(skipped).adult, 'boolean', 'a skipped piece is not saved');
     // 4 and 5: 18+, then the draft comes last
     id = await cur(); seen.push(id);
-    await page.click('#sort-adult');
+    await tap('#sort-adult');
     await waitFor(() => serverPiece(id).adult === true, `${id} → 18+`);
     id = await cur(); seen.push(id);
     assert.equal(id, 'draft-1', 'drafts come after the published art');
     assert.match(await page.textContent('#sort-name'), /DRAFT/);
-    await page.click('#sort-skip');
+    await tap('#sort-skip');
     // only skipped ones are left
     await page.waitForSelector('#sort-done:not([hidden])');
     assert.equal(await page.textContent('#sort-done-text'), 'You skipped 2 pieces — still 18+ until sorted.');
+    assert.equal(await left(), '0 left · 2 skipped');
+    await tap('#sort-again');
     assert.equal(await left(), '2 left');
-    await page.click('#sort-again');
     id = await cur();
     assert.equal(id, skipped, 'the skipped ones come round again, in order');
-    await page.click('#sort-all');
-    await page.click('#sort-adult');
+    await tap('#sort-all');
+    await tap('#sort-adult');
     await page.waitForSelector('#sort-done:not([hidden])');
     assert.equal(await page.textContent('#sort-done-text'), 'All sorted ✓ Every piece is marked All ages or 18+.');
     assert.equal(await left(), '0 left');
@@ -580,8 +586,9 @@ siteSuite('18+ only where it\'s needed — the curator', (env) => {
     assert.deepEqual(errors, []);
   });
 
-  test('a visitor\'s submission is 18+ until a curator marks it; they can mark it 18+ but get no All-ages choice', async () => {
+  test('a visitor\'s submission is 18+ until a curator marks it; they can mark it 18+ but get no All-ages choice; they are told so plainly', async () => {
     const { page, errors } = await env.app({ unlocked: false, age: false });
+    const NOTE = "Your art goes live at once. People who haven't confirmed they're 18+ won't see it until the site owner has looked at it.";
     const submit = async (title, mark) => {
       await page.click('#btn-submit-art');
       await page.waitForSelector('#edit.open');
@@ -591,7 +598,7 @@ siteSuite('18+ only where it\'s needed — the curator', (env) => {
       assert.equal(await page.isVisible('#edit-age-editor'), false, 'no All ages choice');
       assert.equal(await page.isVisible('#edit-age-own'), true);
       assert.equal(await page.isChecked('#edit-age-own-input'), false);
-      assert.equal(await page.textContent('#edit-age-note'), 'New art shows as 18+ until a curator marks it All ages.');
+      assert.equal(await page.textContent('#edit-age-note'), NOTE);
       if (mark) await page.check('#edit-age-own-input');
       await page.fill('#edit-title-input', title);
       await page.click('#save-confirm');
@@ -601,8 +608,8 @@ siteSuite('18+ only where it\'s needed — the curator', (env) => {
     };
     const plain = await submit('Mine plain', false);
     assert.equal('adult' in plain, false, 'not sorted (18+)');
-    await page.waitForFunction(() => /shows as 18\+ until a curator marks it All ages/.test(document.getElementById('session-toast')?.textContent || ''));
-    assert.equal(await page.locator('.card .card-title:has-text("Mine plain")').count(), 0, 'not shown on a device that has not confirmed');
+    await page.waitForFunction(() => document.getElementById('session-toast')?.textContent
+      === "Your art is live. People who haven't confirmed they're 18+ won't see it until the site owner has looked at it.");
     const marked = await submit('Mine marked', true);
     assert.equal(marked.adult, true);
     assert.deepEqual(errors, []);
@@ -673,17 +680,23 @@ describe('submit-art: a submitter can mark their art 18+, never All ages', () =>
     assert.equal(__dump('frostline')['piece/user-age1'], before);
   });
 
-  test('a curator\'s All ages survives an owner edit that changes nothing a visitor sees — and goes when the art, title or search words change', async () => {
+  test('an owner edit — even one that changes nothing — takes a curator\'s All ages away (back to not sorted); it never writes adult:false', async () => {
     await visitor({ action: 'create', piece: mine() });
     const base = stored('user-age1');                                                   // as the server keeps it
-    __seed('frostline', 'piece/user-age1', { ...base, adult: false });                  // the curator marked it
-    assert.equal((await visitor({ action: 'update', piece: mine() })).status, 200);
-    assert.equal(stored('user-age1').adult, false, 'same content: still All ages');
-    for (const change of [{ art: 'hi there!' }, { title: 'My art 2' }, { tags: ['snow', 'night'] }]) {
-      __seed('frostline', 'piece/user-age1', { ...base, adult: false });
+    for (const change of [{}, { art: 'hi there!' }, { title: 'My art 2' }, { tags: ['snow', 'night'] }]) {
+      __seed('frostline', 'piece/user-age1', { ...base, adult: false });                // the curator marked it
       assert.equal((await visitor({ action: 'update', piece: mine(change) })).status, 200);
       assert.equal('adult' in stored('user-age1'), false, `${JSON.stringify(change)}: back to not sorted (18+)`);
     }
+  });
+
+  test('a stale read of an older All-ages copy cannot bring All ages back', async () => {
+    await visitor({ action: 'create', piece: mine({ adult: true }) });
+    const now = stored('user-age1');
+    // the store still answers with an older copy the curator had marked All ages
+    __serveStale('piece/user-age1', { ...now, adult: false }, 5);
+    assert.equal((await visitor({ action: 'update', piece: mine() })).status, 200);
+    assert.notEqual(__dump('frostline')['piece/user-age1'].includes('"adult":false'), true, 'never adult:false from an owner');
   });
 
   test('18+ stays 18+ through an owner edit; an owner can move their All-ages art to 18+', async () => {

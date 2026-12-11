@@ -13,8 +13,11 @@
 //   no `adult`    → not sorted yet, which COUNTS AS 18+ (the app hides it from
 //                   visitors who have not confirmed their age)
 // Submissions are not reviewed, so they never start All ages: a submitter who
-// sends adult:false is refused (403). An owner edit that changes the art, title
-// or search words takes a curator's "All ages" away again (back to not sorted).
+// sends adult:false is refused (403). An owner's update NEVER writes adult:false:
+// any owner edit — changed or not — takes a curator's "All ages" away again (back
+// to not sorted, until the curator looks), and 18+ stays 18+. (Deciding from the
+// stored copy was unsafe: Blobs reads are eventually consistent, so a stale read
+// of an older All-ages copy could have brought All ages back.)
 //
 // Body shapes:
 //   { action:'create', ownerToken, piece:{id,title,tags,art,width,height,adult?} }
@@ -33,7 +36,7 @@
 
 import crypto from 'node:crypto';
 import { connectLambda, getStore } from '@netlify/blobs';
-import { verifyRequest } from './_auth.js';
+import { verifyRequest, hasBearer } from './_auth.js';
 
 const ID_RE = /^[A-Za-z0-9_.-]{1,200}$/;
 const MAX_TITLE = 80;
@@ -95,17 +98,16 @@ function validatePiece(p) {
 // wos135: who may say what about `adult`. Only the admin (curator) may mark art
 // All ages; anyone may mark their own art 18+.
 const ALL_AGES_REFUSED = 'Only a curator can mark art All ages';
-const sameContent = (a, b) => a.title === b.title && a.art === b.art
-  && JSON.stringify(a.tags) === JSON.stringify(b.tags);
-/* The marker an owner/admin update stores. `sent` is what the request said
- * (true / false / undefined), `prev` the stored record (or null). */
-function adultAfterUpdate(sent, prev, next, isAdmin) {
-  if (sent === true) return true;
-  if (sent === false && isAdmin) return false;
-  if (!prev || typeof prev.adult !== 'boolean') return undefined;      // still not sorted
-  if (prev.adult === true) return true;                                // 18+ stays 18+
-  // All ages survives an owner edit only when nothing a visitor sees changed
-  return isAdmin || sameContent(prev, next) ? false : undefined;
+/* The marker an update stores. `sent` is what the request said (true / false /
+ * undefined), `prev` the stored record (or null — possibly STALE: an eventually
+ * consistent read). A non-admin update never stores adult:false: 18+ when the
+ * request or the stored copy says 18+, otherwise not sorted (undefined). */
+function adultAfterUpdate(sent, prev, isAdmin) {
+  if (isAdmin) {
+    if (typeof sent === 'boolean') return sent;
+    return prev && typeof prev.adult === 'boolean' ? prev.adult : undefined;
+  }
+  return sent === true || (prev && prev.adult === true) ? true : undefined;
 }
 
 // The exact public piece shape — identical to admin-authored pieces. Nothing
@@ -132,7 +134,9 @@ export const handler = async (event) => {
 
   const action = body.action;
   const token = typeof body.ownerToken === 'string' ? body.ownerToken : '';
-  const isAdmin = await verifyRequest(event);
+  // The editor password (PBKDF2) is checked only when one was sent: an ordinary
+  // submission carries no Authorization header and costs no password work.
+  const isAdmin = hasBearer(event) ? await verifyRequest(event) : false;
   if (!isAdmin && (token.length < 16 || token.length > 128)) {
     return json(400, { error: 'Missing owner token' });
   }
@@ -236,7 +240,7 @@ export const handler = async (event) => {
         }
       } catch { prev = null; /* corrupt/missing previous record — treat as unverified, no tabs, not sorted */ }
       // wos135: the 18+ marker (see adultAfterUpdate — never All ages on an owner's word)
-      const adult = adultAfterUpdate(sentAdult, prev && typeof prev === 'object' ? prev : null, p, isAdmin);
+      const adult = adultAfterUpdate(sentAdult, prev && typeof prev === 'object' ? prev : null, isAdmin);
       const record = {
         ...p, wosVerified: prevVerified, ...(prevTabs.length ? { tabs: prevTabs } : {}),
         ...(typeof adult === 'boolean' ? { adult } : {}),

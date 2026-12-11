@@ -246,6 +246,8 @@ export function conversationScreen(app, { id }) {
     canOpenPiece: (pid) => typeof app.host.hasPiece === 'function' && app.host.hasPiece(pid),
     artHidden: (m) => app.artHidden(m),   // wos135: 18+ art stays covered until the age check
     askAge: () => app.askAge(),
+    adultOk: () => app.adultOk(),
+    messageById: (mid) => msgs.find((x) => Number(x.id) === mid) || null,   // (a quoted message, if loaded)
     openInGallery: (pid) => { app.close(); app.host.openPiece(pid); },
     retry: (item) => app.outbox.retry(item.client_id),
     discard: async (item) => {
@@ -254,7 +256,7 @@ export function conversationScreen(app, { id }) {
   };
 
   function startReply(m) {
-    composer.setReply({ id: m.id, name: nameFor(m), preview: previewOf(m) });
+    composer.setReply({ id: m.id, name: nameFor(m), preview: previewOf(m, ctx.artHidden) });
   }
 
   function pendingItems() {
@@ -477,7 +479,10 @@ export function conversationScreen(app, { id }) {
     if (wasNear) toBottom();
   };
   window.addEventListener('frostline:age', onAge);
-  unsubs.push(() => window.removeEventListener('frostline:age', onAge));
+  // …and when the gallery's library arrives or changes: a card is shown only once the gallery
+  // knows it as All-ages art, so cards drawn before the library loaded look again
+  window.addEventListener('frostline:library', onAge);
+  unsubs.push(() => window.removeEventListener('frostline:age', onAge), () => window.removeEventListener('frostline:library', onAge));
 
   async function openArtDrawer() {
     const piece = await artDrawer(app);

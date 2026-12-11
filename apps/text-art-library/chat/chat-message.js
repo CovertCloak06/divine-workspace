@@ -6,11 +6,32 @@ import { h, nameOf, nameColor, messageTime, rankChip } from './chat-dom.js';
 
 const MENTION_RE = /@([A-Za-z0-9_]{3,20})/g;
 
-/** A short line for "replying to …", the top bar and the 📣/📌 sheet. */
-export function previewOf(m) {
+/** wos135: what a shared art card is called in a one-line preview — its title, or just
+ *  "🎨 Art" while the card itself would be covered (18+ art on a device that has not confirmed). */
+export function artLabel(m, hidden) {
+  return hidden ? '🎨 Art' : `🎨 ${m.art_title || 'Art'}`;
+}
+
+/** A short line for "replying to …", the top bar and the 📣/📌 sheet. `artHidden(m)` says whether
+ *  the message's art card is covered on this device (wos135); without it, art is never named. */
+export function previewOf(m, artHidden = () => true) {
   if (m.deleted_at) return 'Message deleted';
   if (m.body) return m.body.length > 90 ? `${m.body.slice(0, 90)}…` : m.body;
-  return `🎨 ${m.art_title || 'Art'}`;
+  return artLabel(m, !!artHidden(m));
+}
+
+/** wos135: the quoted line of a reply. The server builds it as "🎨 " + the quoted art's title, so
+ *  when the quoted message is art that is covered here, the title is replaced: by the quoted
+ *  message itself when it is loaded, and — when it is not — by "🎨 Art" for any art preview on a
+ *  device that has not confirmed the 18+ check. */
+export function quotePreview(text, replyTo, ctx) {
+  const quoted = replyTo != null && ctx.messageById ? ctx.messageById(Number(replyTo)) : null;
+  if (quoted) {
+    if (!quoted.deleted_at && !quoted.body && quoted.art_text && ctx.artHidden && ctx.artHidden(quoted)) return '🎨 Art';
+    return text;
+  }
+  if (typeof text === 'string' && text.startsWith('🎨 ') && !(ctx.adultOk && ctx.adultOk())) return '🎨 Art';
+  return text;
 }
 
 /** Message text with "@username" of people in this chat picked out (yours stands out). */
@@ -39,7 +60,7 @@ function quoteEl(m, ctx) {
   const who = m.reply_sender_id === ctx.me ? 'You' : (m.reply_sender_name || 'Removed member');
   const text = m.reply_deleted ? 'Message deleted'
     : blocked ? 'Message from someone you blocked'
-      : (m.reply_preview || '…');
+      : (quotePreview(m.reply_preview, m.reply_to, ctx) || '…');
   const q = h('button', { class: `cm-quote${m.reply_deleted || blocked ? ' is-gone' : ''}`, type: 'button', 'aria-label': `Replying to ${who}: ${text}. Show that message` },
     h('span', { class: 'cm-quote-name', text: who, style: m.reply_sender_id ? `color:${nameColor(m.reply_sender_id)}` : null }),
     h('span', { class: 'cm-quote-text', text }));
@@ -140,24 +161,36 @@ function swipeToReply(row, bubble, fn) {
  * then `show()` builds the real card in its place (an open conversation also redraws itself
  * on the 'frostline:age' event).
  */
-export function coveredArt(askAge, show) {
+export function coveredArt(askAge, show, key = null) {
   const btn = h('button', { class: 'cm-art-cover', type: 'button', text: '🔞 18+ art — tap to confirm your age' });
-  const wrap = h('div', { class: 'cm-art is-covered' }, btn);
+  const wrap = h('div', { class: 'cm-art is-covered', dataset: key != null ? { artFor: String(key) } : {} }, btn);
   btn.addEventListener('click', async (e) => {
     e.stopPropagation();
     const ok = typeof askAge === 'function' ? await askAge() : false;
-    if (ok && wrap.isConnected && show) wrap.replaceWith(show());
+    if (!ok) return;
+    let real = null;
+    if (wrap.isConnected && show) {
+      real = show();
+      wrap.replaceWith(real);
+    } else if (key != null) {
+      // the conversation redrew itself on confirming: the same card, now shown
+      real = document.querySelector(`.cm-art[data-art-for="${CSS.escape(String(key))}"]`);
+    }
+    // focus lands on the card that replaced the cover (its Copy button), not on the page
+    const scope = real && (real.closest('.chat-pin, .cm-bubble') || real);
+    const target = scope && (scope.querySelector('.cm-art-copy') || real.querySelector('button'));
+    try { target?.focus({ preventScroll: true }); } catch { /* gone */ }
   });
   return wrap;
 }
 
 /** The art block inside a message: title, the WoS bubble, Copy for WoS / Open in gallery. */
 function artBlock(m, ctx) {
-  if (ctx.artHidden && ctx.artHidden(m)) return coveredArt(ctx.askAge, () => artBlock(m, ctx));   // wos135
+  if (ctx.artHidden && ctx.artHidden(m)) return coveredArt(ctx.askAge, () => artBlock(m, ctx), m.id);   // wos135
   const copyBtn = h('button', { class: 'chat-btn small cm-art-copy', type: 'button', text: '📋 Copy for WoS' });
   copyBtn.addEventListener('click', (e) => { e.stopPropagation(); ctx.copyArt(m, copyBtn); });
   const canOpen = m.art_id && ctx.canOpenPiece(m.art_id);
-  return h('div', { class: 'cm-art' },
+  return h('div', { class: 'cm-art', dataset: { artFor: String(m.id) } },
     h('div', { class: 'cm-art-title', text: `🎨 ${m.art_title || 'Art'}` }),
     wosArt(m.art_text),
     h('div', { class: 'cm-art-actions' }, copyBtn,
@@ -263,7 +296,7 @@ export function pendingEl(item, ctx) {
   if (item.reply_to) {
     bubble.append(h('div', { class: 'cm-quote is-static' },
       h('span', { class: 'cm-quote-name', text: item.reply_name || '' }),
-      h('span', { class: 'cm-quote-text', text: item.reply_preview || '…' })));
+      h('span', { class: 'cm-quote-text', text: quotePreview(item.reply_preview, item.reply_to, ctx) || '…' })));
   }
   if (item.body) bubble.append(bodyText(item.body, ctx));
   if (item.art) {
@@ -271,7 +304,8 @@ export function pendingEl(item, ctx) {
       h('div', { class: 'cm-art-title', text: `🎨 ${item.art.title || 'Art'}` }),
       wosArt(item.art.art));
     // wos135: covered too while 18+ art is hidden on this device (e.g. hidden again after sending)
-    bubble.append(ctx.artHidden && ctx.artHidden({ art_id: item.art.id ?? null }) ? coveredArt(ctx.askAge, art) : art());
+    bubble.append(ctx.artHidden && ctx.artHidden({ art_id: item.art.id ?? null, art_text: item.art.art ?? null, art_title: item.art.title ?? null })
+      ? coveredArt(ctx.askAge, art) : art());
   }
   const meta = h('div', { class: 'cm-meta cm-pending-meta', role: item.state === 'failed' ? 'alert' : null },
     h('span', { text: item.state === 'failed' && item.error ? `Not sent: ${item.error}`
