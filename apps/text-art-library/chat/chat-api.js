@@ -323,6 +323,23 @@ export class ChatApi extends EventTarget {
   setEventReminder(eventId, minutes) { return this.rpc('set_event_reminder', { p_event: eventId, p_minutes: minutes }); }
   /** "Send me a test" to each of my phones (5 an hour). */
   pushTest() { return this.rpc('push_test'); }
+  // ---- polls and time votes (Wave 4 step 4) ----
+  /** R5/R4 (a group's owner or leaders): start a poll — one chat message with a poll card.
+   *  p: { mode: 'time'|'text', question, options: [{ utc_min, dow }] | [{ label }], multi, winners,
+   *  closesAt (ISO text or null = until closed), eventId }. Resolves the message's id. */
+  createPoll(conversationId, p) {
+    return this.rpc('create_poll', {
+      p_conversation: conversationId, p_mode: p.mode, p_question: p.question, p_options: p.options,
+      p_multi: !!p.multi, p_winners: p.winners, p_closes_at: p.closesAt ?? null, p_event: p.eventId ?? null,
+    });
+  }
+  /** My vote: the choices' numbers (idx), or "I can't make any" (cant). [] and false take it back. */
+  votePoll(pollId, picks, cant = false) { return this.rpc('vote_poll', { p_poll: pollId, p_picks: picks, p_cant: !!cant }); }
+  /** One row per choice with its count; names only for R5/R4 (the database decides). */
+  pollResults(pollId) { return this.rpc('poll_results', { p_poll: pollId }).then((r) => r || []); }
+  closePoll(pollId) { return this.rpc('close_poll', { p_poll: pollId }); }
+  /** R5/R4: a closed time vote's choice becomes an event's time of day (its day and repeat stay). */
+  usePollTime(pollId, idx, eventId = null) { return this.rpc('use_poll_time', { p_poll: pollId, p_idx: idx, p_event: eventId }); }
   /** The group's owner/R5: everyone may write (false), or only the owner and leaders (true). */
   setWhoCanWrite(conversationId, leadersOnly) {
     return this.rpc('set_who_can_write', { p_conversation: conversationId, p_leaders_only: !!leadersOnly });

@@ -7,6 +7,7 @@ import { h, clear, add, avatar, nameOf, shortTime, field, busy, rankOf, copyText
 import { conversationScreen, conversationInfoScreen } from './chat-convo.js';
 import { eventsScreen } from './chat-events.js';
 import { resetEventData } from './chat-event-data.js';
+import { resetPollData } from './chat-poll.js';
 import { friendsScreen, newChatScreen, settingsScreen, shareScreen, adminScreen } from './chat-people.js';
 import { Outbox, drafts, recentArt } from './chat-store.js';
 import { joinScreen, joinConfirmScreen, waitingScreen, extractCode, allianceTitle } from './chat-alliance.js';
@@ -703,6 +704,7 @@ export class ChatApp {
     this.gen.friends += 1;
     this.blockedSig = '';
     resetEventData();                        // the next account sees only its own groups' events
+    resetPollData();                         // … and polls
     clearTimeout(this.timers.poll);
     this.updateBadge();
     if (this.isOpen()) this.reset(authScreen, { mode: 'signin', note });

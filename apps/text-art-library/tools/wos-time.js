@@ -223,6 +223,29 @@ export function icsFor(events, { alarms = [10], nowMs = Date.now() } = {}) {
 /** frostline-bear-trap-1.ics */
 export const icsName = (title) => `frostline-${String(title || 'event').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'event'}.ics`;
 
+/* ------------------------------------------------------------ time-vote choices (polls) */
+/** A time vote's choice is a UTC time of day (minutes after 00:00 UTC) and maybe a UTC weekday
+ *  (0 = Sunday). The moment used to show it in your own time: that time on the UTC day of nowMs —
+ *  or, with a weekday, on the next such UTC day (today counts). */
+export function slotMoment(utcMin, dow, nowMs) {
+  const day = Math.floor(nowMs / DAY) * DAY;
+  if (dow === null || dow === undefined) return day + Number(utcMin) * MIN;
+  return day + ((Number(dow) - new Date(day).getUTCDay() + 7) % 7) * DAY + Number(utcMin) * MIN;
+}
+/** "19:00 UTC", or "Thu 19:00 UTC" with a weekday. */
+export const slotUtc = (utcMin, dow = null) => `${dow === null || dow === undefined ? '' : `${DAYS[Number(dow)]} `}${p2(Math.floor(utcMin / 60))}:${p2(utcMin % 60)} UTC`;
+/** "20:00 your time"; without a weekday a different day of yours says "(next day)" / "(day
+ *  before)"; with one, it names your day as fmtYours does: "00:30 your time (Fri)". */
+export function slotYours(utcMin, dow, nowMs) {
+  const t = slotMoment(utcMin, dow, nowMs);
+  if (dow !== null && dow !== undefined) return fmtYours(t);
+  const d = new Date(t);
+  const shift = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  return `${localClock(t)} your time${shift > 0 ? ' (next day)' : shift < 0 ? ' (day before)' : ''}`;
+}
+/** "19:00 UTC · 20:00 your time" — how every time-vote choice is shown. */
+export const slotLine = (utcMin, dow, nowMs) => `${slotUtc(utcMin, dow)} · ${slotYours(utcMin, dow, nowMs)}`;
+
 /** The words to paste into WoS chat: "Bear Trap 1: Thu 10 Dec, 19:00 UTC, every 2 days". */
 export function wosLine(ev, nowMs) {
   const s = nextStart(ev, nowMs);

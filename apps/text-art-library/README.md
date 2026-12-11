@@ -155,7 +155,7 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123 → wos131)
+## Chat (wos123 → wos132)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
@@ -227,8 +227,9 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   approvals), `20261210030000_chat_alliance_fixes.sql` (the step 2 review fixes) and
   `20261211000000_chat_announcements.sql` (Wave 2 step 3: announcements, below),
   `20261213000000_chat_events.sql` (Wave 4 step 1: events), `20261214000000_chat_reminders.sql`
-  (Wave 4 step 2: phone reminders) and `20261214100000_chat_push_keys.sql` (the reminder keys kept in the
-  database) — then deploy the `chat-push` Edge Function, below. Apply them in order
+  (Wave 4 step 2: phone reminders), `20261214100000_chat_push_keys.sql` (the reminder keys kept in the
+  database) — then deploy the `chat-push` Edge Function, below — and `20261215000000_chat_polls.sql` (Wave 4
+  step 4: polls and time votes). Apply them in order
   (Supabase dashboard → SQL, or the CLI), each file as ONE request (the dashboard runs it as one
   transaction), **always before** deploying the browser code that needs them (the old browser code
   keeps working on the new database; the new code does not work on the old one). Then redeploy
@@ -391,6 +392,38 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     a phone on the new version comes up), the tick, the test button and the sender only use phones on the current
     version, and every phone signs up again by itself the next time Frostline opens. Tests: `reminders.test.mjs`,
     `tests/chat-functions/push.test.mjs`, and the two reminders blocks of `tests/chat-db/test.sql`.
+- **Wave 4, step 4 — Polls and time votes** (wos132, `20261215000000_chat_polls.sql`; the card in
+  `chat/chat-poll.js`, the editor in `chat/chat-poll-edit.js`):
+  - **Who:** R5/R4 in an alliance, the owner and leaders in an ordinary group, tap **📊** next to 🎨 in the
+    message box. Everyone in the group can vote (also members of a leaders-only chat, where a poll is an
+    announcement like everything leaders write). A poll is one chat message: its text is "📊 " and the
+    question, so the chats list, replies, the top bar and older apps show it as text.
+  - **Two kinds:** *Vote for a time* — UTC times with your own time under each ("19:00 UTC · 20:00 your
+    time"; "(next day)" when your day differs), quick chips 02/12/14/19/21 (tap again to take one out),
+    "🏭 Foundry times" and "⚔️ Canyon Clash times", "+1 hour" to copy a time an hour later, and an optional
+    day; and *Quick question* — 2 to 10 short answers. Voting rules in plain words: "Tick every time you can
+    make" (the default for times), "Pick one" (the default for questions), "Choose the 2 best times" (two
+    traps or two legions: each person picks up to 2, the 2 most-picked win); time votes also have "I can't
+    make any". People tick, then **Vote**; they can change it (or take it back) until it closes.
+  - **Closing:** in 1 hour / 1 day / 2 days (default) / when a leader closes it (**Close now**). "Closed" is
+    worked out from the time, so a card closes by itself; the step 2 tick (`push_tick`, every minute) also
+    stamps overdue polls closed and signals their card once.
+  - **Results:** "6 of 12 voted", a bar and % per choice, ✅ on the winner(s) once closed, ties flagged
+    ("It's a tie — R5/R4 decide."), and 📋 Copy for WoS ("Which time for Bear? → 19:00 UTC"). R5/R4 can tap
+    **👥 Show names** to see who picked what (in `<bdi>`): the database sends names only to them. Counts are
+    kept on the choices (a trigger keeps them right when someone votes, leaves, is removed or banned).
+  - **Use this time** (R5/R4, a closed time vote): pick the time (the winner first) and an event — the event
+    keeps its day and repeat and only its UTC time of day changes (through `save_event`: same checks, limits
+    and group log; reminders follow) — or "＋ New event at 19:00 UTC", which opens the event editor with that
+    time (and the voted weekday, if any); the leader picks the day. The poll then remembers the event.
+  - **Live updates and cost:** a vote renumbers the poll's message at most once a minute per poll (votes
+    inside that minute are sent by the tick); phones read the results again only for a newer change number,
+    and at most once a minute per poll. Leaving, removal and bans drop that person's votes; deleting the poll
+    message deletes the poll. Limits: 10 polls a day per person, 10 open polls per group, 60 vote changes an
+    hour. On a database without the update, 📊 hides itself and poll messages show as their text. Tests:
+    `polls.test.mjs` and the polls block of `tests/chat-db/test.sql`.
+  - **Going live** (in this order): apply `20261215000000_chat_polls.sql` (one request); check, read-only, that
+    members can call 74 functions and visitors 1; then deploy the browser code (wos132).
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".

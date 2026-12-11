@@ -1459,7 +1459,8 @@ select least(:'an5'::uuid, f), greatest(:'an5'::uuid, f), :'an5', 'accepted'
   from unnest(array[:'an4'::uuid, :'an4b'::uuid, :'anm'::uuid, :'anl'::uuid]) f;
 
 -- shapes
-select t.ok(pg_get_function_result(p) like '%client_id uuid, announced_at timestamp with time zone, announced_by uuid)', 'the message readers end with announced_at, announced_by: ' || p)
+select t.ok(pg_get_function_result(p) like '%client_id uuid, announced_at timestamp with time zone, announced_by uuid, card_kind text, card_id bigint)',
+            'the message readers have announced_at, announced_by (then the poll step''s card_kind, card_id): ' || p)
   from unnest(array['public.get_messages(uuid,bigint,integer)', 'public.get_message_changes(uuid,bigint,integer)',
                     'public.get_pins(uuid)', 'public.get_announcements(uuid)', 'public.chat_decorate(bigint[])']::regprocedure[]) p;
 select t.ok(pg_get_function_result('public.my_conversations()'::regprocedure)
@@ -1886,8 +1887,8 @@ select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_fu
 select t.ok(not has_function_privilege('authenticated', 'public.chat_decorate(bigint[])', 'execute'), 'members cannot call chat_decorate');
 select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete(bigint)', 'execute'), 'members cannot call chat_soft_delete');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
-              and has_function_privilege('authenticated', p.oid, 'execute')) = 69,
-            'members can call exactly 69 functions (60 before the events step + 4 for events + 5 for reminders): no stale grant list');
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 74,
+            'members can call exactly 74 functions (60 before the events step + 4 for events + 5 for reminders + 5 for polls): no stale grant list');
 
 -- sending is not reading: a new announcement stays new until you open the chat, and
 -- "Seen by" does not count you (art shared from the gallery, an outbox message sent later)
@@ -3385,6 +3386,621 @@ select t.raises(format('insert into public.push_vapid_keys (version, public_key,
 select t.raises(format('insert into public.push_vapid_keys (version, public_key, private_key) values (9, %L, %L)', :'pubA', 'short'), 'push_vapid_keys_private_key_check', 'and a bad private key');
 select t.raises(format('insert into public.push_vapid_keys (version, public_key, private_key) values (0, %L, %L)', :'pubA', :'prvA'), 'push_vapid_keys_version_check', 'and version 0');
 delete from public.push_vapid_keys;
+
+\echo '# wave 4, step 4: polls and time votes'
+\set pl5  '00000000-0000-4000-8000-0000000005a1'
+\set pl4  '00000000-0000-4000-8000-0000000005a2'
+\set plm  '00000000-0000-4000-8000-0000000005a3'
+\set plm2 '00000000-0000-4000-8000-0000000005a4'
+\set plx  '00000000-0000-4000-8000-0000000005a5'
+\set plw  '00000000-0000-4000-8000-0000000005a6'
+\set plg  '00000000-0000-4000-8000-0000000005a7'
+insert into public.invites (code) values ('POLL0A01'), ('POLL0B01'), ('POLL0C01'), ('POLL0D01'), ('POLL0E01'), ('POLL0F01'), ('POLL0G01');
+set role supabase_auth_admin;
+select t.signup(:'pl5', 'q_owner', 'POLL0A01', 'Pia');
+select t.signup(:'pl4', 'q_lead', 'POLL0B01', 'Lou');
+select t.signup(:'plm', 'q_mem', 'POLL0C01', 'Mei');
+select t.signup(:'plm2', 'q_mem2', 'POLL0D01');                    -- no display name: the sign-in name is shown
+select t.signup(:'plx', 'q_out', 'POLL0E01', 'Oz');
+select t.signup(:'plw', 'q_wait', 'POLL0F01', 'Wes');
+select t.signup(:'plg', 'q_gone', 'POLL0G01', 'Gia');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'pl5'::uuid, f), greatest(:'pl5'::uuid, f), :'pl5', 'accepted'
+  from unnest(array[:'pl4'::uuid, :'plm'::uuid, :'plm2'::uuid, :'plg'::uuid]) f;
+
+-- helpers: start a poll as whoever is signed in (sensible defaults), the poll of a message, and every
+-- option's kept count next to the real count of ticks (they must always agree)
+create function t.cp(p_conv uuid, p_q text default 'Which time for Bear?',
+                     p_opts jsonb default '[{"utc_min": 720}, {"utc_min": 1140}, {"utc_min": 1260}]',
+                     p_mode text default 'time', p_multi boolean default true, p_win int default 1,
+                     p_closes timestamptz default now() + interval '2 days', p_event bigint default null)
+returns bigint language sql as $$
+  select public.create_poll(p_conv, p_mode, p_q, p_opts, p_multi, p_win, p_closes, p_event);
+$$;
+create function t.pid(p_msg bigint) returns bigint language sql security definer set search_path = '' as $$
+  select m.card_id from public.messages m where m.id = p_msg;
+$$;
+create function t.counts_ok(p_poll bigint) returns boolean language sql security definer set search_path = '' as $$
+  select coalesce(bool_and(o.votes = (select count(*) from public.poll_votes v where v.poll_id = o.poll_id and o.idx = any (v.picks))), true)
+    from public.poll_options o where o.poll_id = p_poll;
+$$;
+grant execute on function t.cp(uuid, text, jsonb, text, boolean, int, timestamptz, bigint), t.pid(bigint), t.counts_ok(bigint) to authenticated;
+
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.create_group('Polls alliance', array[:'pl4'::uuid, :'plm'::uuid, :'plm2'::uuid, :'plg'::uuid]) as pa \gset
+select public.create_group('Polls plain', array[:'pl4'::uuid, :'plm'::uuid]) as pp \gset
+select public.set_group_role(:'pa', :'pl4', 'leader');
+select public.set_group_role(:'pp', :'pl4', 'leader');
+select public.start_dm(:'plm') as pdm \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'PLL' where id = :'pa';
+update public.profiles set pending = true where id = :'plw';
+
+-- shapes ------------------------------------------------------------------------------------------
+select t.ok(pg_get_function_result('public.poll_results(bigint)'::regprocedure)
+              = 'TABLE(idx smallint, label text, utc_min smallint, dow smallint, votes integer, voters integer, member_count integer, names jsonb, my_picks smallint[], my_cant boolean, closed boolean, closes_at timestamp with time zone, mode text, question text, multi boolean, winners smallint, cant integer, cant_names jsonb, event_id bigint, event_title text, seq bigint)',
+            'poll_results: the planned columns, then the poll''s details');
+select t.ok(pg_get_function_result('public.create_poll(uuid,text,text,jsonb,boolean,integer,timestamptz,bigint)'::regprocedure) = 'bigint'
+            and pg_get_function_result('public.use_poll_time(bigint,integer,bigint)'::regprocedure) = 'bigint'
+            and pg_get_function_result('public.vote_poll(bigint,integer[],boolean)'::regprocedure) = 'void'
+            and pg_get_function_result('public.close_poll(bigint)'::regprocedure) = 'void',
+            'create_poll and use_poll_time return an id; vote_poll and close_poll nothing');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.polls'::regclass and attnum > 0 and not attisdropped)
+              = 'id bigint, conversation_id uuid, message_id bigint, created_by uuid, mode text, question text, multi boolean, winners smallint, closes_at timestamp with time zone, closed_at timestamp with time zone, event_id bigint, signal_at timestamp with time zone, signal_due boolean, created_at timestamp with time zone',
+            'polls has the planned columns, in order');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.poll_options'::regclass and attnum > 0 and not attisdropped)
+              = 'poll_id bigint, idx smallint, label text, utc_min smallint, dow smallint, votes integer',
+            'poll_options has the planned columns, in order');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.poll_votes'::regclass and attnum > 0 and not attisdropped)
+              = 'poll_id bigint, user_id uuid, picks smallint[], cant boolean, voted_at timestamp with time zone',
+            'poll_votes has the planned columns, in order');
+select t.ok((select string_agg(attname, ',' order by attnum) from pg_attribute
+               where attrelid = 'public.messages'::regclass and attnum > 0 and not attisdropped) like '%,card_kind,card_id',
+            'messages end with card_kind, card_id');
+select t.ok((select not convalidated from pg_constraint where conname = 'messages_card_kind_check'),
+            'the card check is NOT VALID (no table scan, no long lock) …');
+select t.raises($$insert into public.messages (conversation_id, sender_id, body, card_kind) select c.id, null, 'x', 'gift' from public.conversations c limit 1$$,
+                'messages_card_kind_check', '… and still refuses an unknown card on new rows');
+select t.ok((select count(*) = 6 from pg_indexes where schemaname = 'public' and indexname in
+              ('polls_conversation_idx', 'polls_open_idx', 'polls_signal_idx', 'polls_message_idx', 'polls_created_by_idx', 'poll_votes_user_idx')),
+            'the poll indexes exist');
+
+-- who may start one -------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa') as pm1 \gset
+select t.pid(:pm1) as p1 \gset
+reset role;
+select t.ok((select m.card_kind = 'poll' and m.card_id = :p1 and m.body = '📊 Which time for Bear?' and m.sender_id = :'pl5'::uuid
+               and m.announced_at is null from public.messages m where m.id = :pm1),
+            'the R5 starts a time vote: one chat message with a poll card, its text "📊 " and the question');
+select t.ok((select p.message_id = :pm1 and p.created_by = :'pl5'::uuid and p.mode = 'time' and p.multi and p.winners = 1
+               and p.closes_at > now() + interval '47 hours' and p.closed_at is null and p.signal_at is null and not p.signal_due
+             from public.polls p where p.id = :p1), 'the poll row points back at its message');
+select t.ok((select array_agg(utc_min order by idx) = '{720,1140,1260}' and bool_and(votes = 0) and bool_and(label is null)
+             from public.poll_options where poll_id = :p1), 'three time choices, no votes yet');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok((select last_preview = '📊 Which time for Bear?' from public.my_conversations() where id = :'pa'::uuid), 'the chats list shows it as its text');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'no error' and t.err(format('select t.cp(%L)', :'pp')) = 'no error',
+            'an R4, and a leader of an ordinary group, start polls too');
+select t.ok((select card_kind = 'poll' and card_id is not null from public.get_messages(:'pa') order by id desc limit 1),
+            'get_messages carries card_kind and card_id');
+reset role;
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'Only R5/R4 can start polls|42501', 'a member of an alliance: R5/R4 wording');
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'Only the group''s owner or leaders can start polls|42501', 'a member of an ordinary group: owner/leaders wording');
+select t.ok(t.err(format('select t.cp(%L)', :'pdm')) = 'Polls are only for groups|22023', 'not in a one-to-one chat');
+reset role;
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'You are not in this chat|42501', 'an outsider cannot start one');
+select t.ok(t.err(format('select t.cp(%L)', gen_random_uuid())) = 'You are not in this chat|42501', 'nor in a chat that does not exist');
+reset role;
+select set_config('request.jwt.claim.sub', :'plw', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) like 'Waiting for an R5/R4%', 'a waiting account is refused');
+reset role;
+set role anon;
+select t.raises(format('select public.create_poll(%L, ''time'', ''x'', ''[]'', true, 1, null)', :'pa'), 'permission denied', 'signed-out visitors cannot start polls');
+select t.raises(format('select * from public.poll_results(%s)', :p1), 'permission denied', 'or read them');
+select t.raises(format('select public.vote_poll(%s, ''{0}'', false)', :p1), 'permission denied', 'or vote');
+reset role;
+
+-- what is checked -----------------------------------------------------------------------------------
+delete from public.action_log where action = 'poll';
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L)', :'pa', 'vote')) = 'Pick the kind of poll|22023', 'an unknown kind of poll');
+select t.ok(t.err(format('select t.cp(%L, p_mode => null)', :'pa')) = 'Pick the kind of poll|22023', 'no kind');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', '   ')) = 'Write the question|22023', 'a blank question');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', chr(8203) || chr(8238) || chr(12644) || chr(10))) = 'Write the question|22023', 'a question of only invisible characters');
+select t.ok(t.err(format('select t.cp(%L, null)', :'pa')) = 'Write the question|22023', 'no question');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', repeat('q', 141))) = 'Questions can be up to 140 characters|22001', 'a 141-character question');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', repeat('q', 140) || chr(8203))) = 'no error', '140 is fine (invisible characters do not count)');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '{"utc_min": 720}')) = 'Add 2 to 10 choices|22023', 'choices that are not a list');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720}]')) = 'Add 2 to 10 choices|22023', 'one choice');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', (select jsonb_agg(jsonb_build_object('utc_min', i * 5)) from generate_series(0, 10) i)))
+              = 'Add 2 to 10 choices|22023', 'eleven choices');
+select t.ok(t.err(format('select t.cp(%L, p_opts => null)', :'pa')) = 'Add 2 to 10 choices|22023', 'no choices');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', o)) = 'Pick a time for every choice|22023', 'a time choice refused: ' || o)
+  from unnest(array['[{"utc_min": 720}, {}]', '[{"utc_min": 720}, {"utc_min": "1140"}]', '[{"utc_min": 720}, {"utc_min": 1440}]',
+                    '[{"utc_min": 720}, {"utc_min": -5}]', '[{"utc_min": 720}, {"utc_min": 1137.5}]', '[{"utc_min": 720}, {"utc_min": null}]',
+                    '[{"utc_min": 720}, {"utc_min": 1140, "dow": 7}]', '[{"utc_min": 720}, {"utc_min": 1140, "dow": "Thu"}]',
+                    '[{"utc_min": 720}, 1140]', '[{"utc_min": 720}, {"label": "19:00"}]']) o;
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720}, {"utc_min": 1141}]')) = 'Times go in 5-minute steps|22023', 'a time not on a 5-minute mark');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720}, {"utc_min": 720}]')) = 'Each time can only be in the poll once|22023', 'the same time twice');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720, "dow": 2}, {"utc_min": 720, "dow": 2}]')) = 'Each time can only be in the poll once|22023', 'the same day and time twice');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720, "dow": 2}, {"utc_min": 720, "dow": 4}, {"utc_min": 720}, {"utc_min": 720, "dow": null, "label": "x"}]'))
+              = 'Each time can only be in the poll once|22023', 'a missing day and a null day are the same');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720, "dow": 2}, {"utc_min": 720, "dow": 4}, {"utc_min": 720}]')) = 'no error',
+            'one time on different days (and on any day) is fine');
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L)', :'pa', 'text', o)) = 'Fill in every answer|22023', 'an answer refused: ' || o)
+  from unnest(array['[{"label": "Yes"}, {"label": "   "}]', '[{"label": "Yes"}, {}]', '[{"label": "Yes"}, {"label": 5}]',
+                    '[{"label": "Yes"}, "No"]', jsonb_build_array(jsonb_build_object('label', 'Yes'), jsonb_build_object('label', chr(8203) || chr(8238)))::text]) o;
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L)', :'pa', 'text', jsonb_build_array(jsonb_build_object('label', 'Yes'), jsonb_build_object('label', repeat('a', 61)))))
+              = 'Answers can be up to 60 characters|22001', 'a 61-character answer');
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L)', :'pa', 'text', '[{"label": "Yes"}, {"label": " yes "}]')) = 'Each answer can only be in the poll once|22023',
+            'the same answer twice (any case, any spaces)');
+select t.ok(t.err(format('select t.cp(%L, p_multi => null)', :'pa')) = 'Pick how people vote|22023', 'no voting rule');
+select t.ok(t.err(format('select t.cp(%L, p_win => 3)', :'pa')) = 'Pick how people vote|22023'
+            and t.err(format('select t.cp(%L, p_win => 0)', :'pa')) = 'Pick how people vote|22023'
+            and t.err(format('select t.cp(%L, p_win => null)', :'pa')) = 'Pick how people vote|22023', 'one or two winners only');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L, p_multi => false, p_win => 2)', :'pa', '[{"utc_min": 720}, {"utc_min": 1140}]'))
+              = 'Add at least 3 choices to pick the 2 best|22023', '"the 2 best" needs at least 3 times');
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() + interval ''30 seconds'')', :'pa')) = 'Pick when the poll closes|22023', 'a deadline in 30 seconds');
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() - interval ''1 hour'')', :'pa')) = 'Pick when the poll closes|22023', 'a deadline in the past');
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() + interval ''14 days 1 minute'')', :'pa')) = 'Pick when the poll closes|22023', 'a deadline over 14 days ahead');
+reset role;
+delete from public.action_log where action = 'poll';
+delete from public.polls where conversation_id = :'pa' and id <> :p1;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() + interval ''13 days 23 hours'')', :'pa')) = 'no error'
+            and t.err(format('select t.cp(%L, p_closes => null)', :'pa')) = 'no error', 'almost 14 days, or no deadline at all, are fine');
+reset role;
+-- events: a time vote may be for one of the group's events
+insert into public.chat_events (conversation_id, kind, title, first_at, every_s) values (:'pa', 'bear1', 'Bear Trap 1', date_trunc('day', now()) + interval '2 days 19 hours', 172800) returning id as pev \gset
+insert into public.chat_events (conversation_id, kind, title, first_at, every_s) values (:'pp', 'bear1', 'Plain bear', date_trunc('day', now()) + interval '2 days 19 hours', 172800) returning id as pev2 \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L, p_event => %s)', :'pa', 'text', '[{"label": "a"}, {"label": "b"}]', :pev))
+              = 'Only a time vote can be for an event|22023', 'a quick question cannot be for an event');
+select t.ok(t.err(format('select t.cp(%L, p_event => %s)', :'pa', :pev2)) = 'That event is gone|22023', 'an event of another group');
+select t.ok(t.err(format('select t.cp(%L, p_event => %s)', :'pa', 999999999)) = 'That event is gone|22023', 'an event that does not exist');
+select t.cp(:'pa', 'Bear Trap 1 time', '[{"utc_min": 1140}, {"utc_min": 120, "dow": 4}, {"utc_min": 720}]', p_event => :pev) as pm2 \gset
+select t.pid(:pm2) as p2 \gset
+select t.cp(:'pa', ' Who  joins' || chr(8203) || ' Canyon? ', '[{"label": " Me "}, {"label": "Not me"}, {"label": "Maybe" }]', 'text', false) as pm3 \gset
+select t.pid(:pm3) as p3 \gset
+reset role;
+select t.ok((select event_id = :pev from public.polls where id = :p2), 'the time vote remembers its event');
+select t.ok((select array_agg(coalesce(dow::text, '-') || '@' || utc_min order by idx) = '{-@720,-@1140,4@120}' from public.poll_options where poll_id = :p2),
+            'time choices are kept in time order, any-day ones first');
+select t.ok((select question = 'Who joins Canyon?' from public.polls where id = :p3)
+            and (select array_agg(label order by idx) = '{Me,"Not me",Maybe}' from public.poll_options where poll_id = :p3),
+            'questions and answers are cleaned (invisible characters out, spaces collapsed); answers keep their order');
+
+-- a leaders-only chat: a poll is an announcement there, like everything leaders write
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.set_who_can_write(:'pp', true);
+select t.cp(:'pp', 'Leaders only?') as pm4 \gset
+select public.set_who_can_write(:'pp', false);
+reset role;
+select t.ok((select announced_at is not null and announced_by = :'pl5'::uuid from public.messages where id = :pm4), 'in a leaders-only chat a poll is an announcement');
+
+-- voting --------------------------------------------------------------------------------------------
+-- (no reminders waiting from earlier blocks: the ticks below must only do poll work)
+delete from public.event_reminders;
+delete from public.push_queue;
+delete from public.action_log where action = 'vote';
+select seq as s0 from public.messages where id = :pm1 \gset
+select coalesce(msg_seq, 0) as ms0 from public.chat_signals where conversation_id = :'pa' \gset
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,1}'', false)', :p1)) = 'no error', 'a member ticks two times');
+select t.ok((select array_agg(votes order by idx) = '{1,1,0}' and bool_and(my_picks = '{0,1}') and bool_and(not my_cant)
+               and bool_and(voters = 1) and bool_and(member_count = 5) and bool_and(names is null) and bool_and(cant_names is null)
+             from public.poll_results(:p1)), 'the counts, my own picks, "1 of 5 voted" — and no names for a member');
+reset role;
+select t.ok((select seq > :s0 from public.messages where id = :pm1), 'the first vote renumbers the card''s message (phones re-read it)');
+select t.ok((select msg_seq = :ms0 from public.chat_signals where conversation_id = :'pa'), '… without touching the chats list (msg_seq stays)');
+select t.ok((select signal_at is not null and not signal_due from public.polls where id = :p1), 'and stamps the signal time');
+select seq as s1 from public.messages where id = :pm1 \gset
+select count(*) as al1 from public.action_log where action = 'vote' \gset
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.vote_poll(:p1, '{1,0,1}', false);
+reset role;
+select t.ok((select count(*) = :al1 from public.action_log where action = 'vote')
+            and (select seq = :s1 from public.messages where id = :pm1), 'the same vote again costs nothing and signals nothing (duplicates are one tick)');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.vote_poll(:p1, '{1}', false);
+reset role;
+select t.ok((select array_agg(votes order by idx) = '{0,1,0}' from public.poll_options where poll_id = :p1) and t.counts_ok(:p1),
+            'changing my vote moves the counts');
+select t.ok((select seq = :s1 from public.messages where id = :pm1) and (select signal_due from public.polls where id = :p1),
+            'a second vote inside the minute is held back (marked for the tick), not signalled');
+select count(*) as nk from net.calls \gset
+select public.push_tick();
+select t.ok((select seq = :s1 from public.messages where id = :pm1) and (select signal_due from public.polls where id = :p1),
+            'the tick keeps it back while the minute is not over');
+update public.polls set signal_at = now() - interval '61 seconds' where id = :p1;
+select public.push_tick();
+select t.ok((select seq > :s1 from public.messages where id = :pm1) and (select not signal_due and signal_at > now() - interval '5 seconds' from public.polls where id = :p1),
+            'once the minute is over the tick sends it (one renumber)');
+select seq as s2 from public.messages where id = :pm1 \gset
+select public.push_tick();
+select t.ok((select seq = :s2 from public.messages where id = :pm1), 'and only once');
+select t.ok((select count(*) = :nk from net.calls), 'poll work never wakes the reminder sender');
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select public.vote_poll(:p1, '{}', true);
+select t.ok((select bool_and(cant = 1) and bool_and(my_cant) and bool_and(my_picks = '{}') and bool_and(voters = 2) from public.poll_results(:p1)),
+            '"I can''t make any" counts as voting, with no tick');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', true)', :p1)) = 'Pick times or “I can''t make any” — not both|22023', 'not both');
+select public.vote_poll(:p1, '{2}', false);
+select t.ok((select bool_and(cant = 0) and bool_and(not my_cant) and bool_and(my_picks = '{2}') from public.poll_results(:p1)), 'and back to a time');
+select public.vote_poll(:p1, '{}', false);
+select t.ok((select bool_and(voters = 1) and bool_and(my_picks is null) from public.poll_results(:p1)), 'an empty vote takes mine back');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{3}'', false)', :p1)) = 'Pick one of the poll''s answers|22023', 'a choice the poll does not have');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{40000}'', false)', :p1)) = 'Pick one of the poll''s answers|22023', 'a number far out of range');
+select t.ok(t.err(format('select public.vote_poll(%s, array[0, null]::int[], false)', :p1)) = 'Pick one of the poll''s answers|22023', 'an empty pick');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', true)', :p3)) = 'That is only for time votes|22023', '"I can''t make any" is only for time votes');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,1}'', false)', :p3)) = 'Pick just one|22023', '"Pick one": just one');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{1}'', false)', :p3)) = 'no error', 'one is fine');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'Two traps', '[{"utc_min": 120}, {"utc_min": 720}, {"utc_min": 1140}]', p_multi => false, p_win => 2) as pm5 \gset
+select t.pid(:pm5) as p5 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,1,2}'', false)', :p5)) = 'Pick up to 2|22023', '"Choose the 2 best": not three');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,2}'', false)', :p5)) = 'no error', 'two are fine');
+reset role;
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) = 'You are not in this chat|42501', 'an outsider cannot vote');
+select t.ok(t.err(format('select * from public.poll_results(%s)', :p1)) = 'You are not in this chat|42501', 'or read the results');
+select t.ok(t.err(format('select * from public.poll_results(%s)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+reset role;
+select set_config('request.jwt.claim.sub', :'plw', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) like 'Waiting for an R5/R4%', 'a waiting account cannot vote');
+select t.ok(t.err(format('select * from public.poll_results(%s)', :p1)) like 'Waiting for an R5/R4%', 'or read');
+reset role;
+-- 60 vote changes an hour
+delete from public.action_log where action = 'vote';
+insert into public.action_log (user_id, action) select :'plm2', 'vote' from generate_series(1, 59);
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) = 'no error', 'the 60th vote change in an hour is fine');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{1}'', false)', :p1)) = 'Up to 60 votes an hour — try again later|54000', 'the 61st is refused');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) = 'no error', 'but the same vote again still works (it costs nothing)');
+reset role;
+delete from public.action_log where action = 'vote';
+
+-- names: R5/R4 only --------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select public.vote_poll(:p1, '{0,1}', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'plg', false);
+set role authenticated;
+select public.vote_poll(:p1, '{}', true);
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok((select names from public.poll_results(:p1) where idx = 0) = '["Lou", "q_mem2"]'::jsonb
+            and (select names from public.poll_results(:p1) where idx = 1) = '["Lou", "Mei"]'::jsonb
+            and (select names from public.poll_results(:p1) where idx = 2) = '[]'::jsonb
+            and (select bool_and(cant_names = '["Gia"]'::jsonb) from public.poll_results(:p1)),
+            'an R4 sees who ticked each time (display name, else sign-in name; sorted) and who can''t make any');
+reset role;
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok((select bool_and(names is null and cant_names is null) and count(*) = 3 from public.poll_results(:p1)), 'a member sees counts only, never names');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.set_group_role(:'pa', :'pl4', 'member');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok((select bool_and(names is null) from public.poll_results(:p1)), 'an R4 who lost the rank no longer sees names');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.set_group_role(:'pa', :'pl4', 'leader');
+select t.ok((select bool_and(mode = 'time' and question = 'Which time for Bear?' and multi and winners = 1 and not closed and event_id is null and event_title is null
+                             and seq = (select m.seq from public.get_messages(:'pa') m where m.id = :pm1)) from public.poll_results(:p1))
+            and (select bool_and(event_id = :pev and event_title = 'Bear Trap 1') from public.poll_results(:p2)),
+            'every row carries the poll''s details, its event and its message''s change number');
+reset role;
+select t.ok(t.counts_ok(:p1) and t.counts_ok(:p2) and t.counts_ok(:p3) and t.counts_ok(:p5), 'the kept counts match the votes');
+
+-- deadlines: "closed" is worked out from the time -------------------------------------------------
+select t.ok(not public.chat_poll_closed(null, null), 'no deadline, not closed: open');
+select t.ok(not public.chat_poll_closed(null, now() + interval '1 second'), 'a deadline still ahead: open');
+select t.ok(public.chat_poll_closed(null, now()), 'the deadline is now: closed');
+select t.ok(public.chat_poll_closed(null, now() - interval '1 second'), 'a deadline passed: closed, with nothing having run');
+select t.ok(public.chat_poll_closed(now(), null) and public.chat_poll_closed(now(), now() + interval '1 day'), 'closed by a leader: closed');
+update public.polls set created_at = now() - interval '2 hours', closes_at = now() - interval '1 second' where id = :p5;
+select seq as s5 from public.messages where id = :pm5 \gset
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok((select bool_and(closed) from public.poll_results(:p5)), 'past its deadline the poll reads closed before any tick ran');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{1}'', false)', :p5)) = 'This poll is closed|22023', 'and takes no more votes');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.close_poll(:p5);
+reset role;
+select t.ok((select closed_at is null from public.polls where id = :p5) and (select seq = :s5 from public.messages where id = :pm5),
+            'closing it again by hand changes nothing');
+select closes_at as c5 from public.polls where id = :p5 \gset
+select public.push_tick();
+select t.ok((select closed_at = :'c5'::timestamptz and not signal_due from public.polls where id = :p5), 'the tick stamps it closed at its deadline');
+select t.ok((select seq > :s5 from public.messages where id = :pm5), 'and signals its card once');
+select seq as s5b from public.messages where id = :pm5 \gset
+select public.push_tick();
+select t.ok((select seq = :s5b from public.messages where id = :pm5), 'a second tick does nothing more');
+select public.push_tick();
+select t.ok((select closed_at is null from public.polls where conversation_id = :'pa' and closes_at is null limit 1), 'a poll with no deadline is never closed by the tick');
+
+-- closing by hand -----------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.close_poll(%s)', :p1)) = 'Only R5/R4 can close polls|42501', 'a member of an alliance cannot close a poll');
+select t.ok(t.err(format('select public.close_poll(%s)', t.pid(:pm4))) = 'Only the group''s owner or leaders can close polls|42501', 'nor in an ordinary group');
+select t.ok(t.err(format('select public.close_poll(%s)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+reset role;
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.close_poll(%s)', :p1)) = 'You are not in this chat|42501', 'an outsider cannot close one');
+reset role;
+select seq as s1c from public.messages where id = :pm1 \gset
+update public.polls set signal_at = now(), signal_due = true where id = :p1;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select public.close_poll(:p1);
+select t.ok((select bool_and(closed) from public.poll_results(:p1)), 'an R4 closes it');
+reset role;
+select t.ok((select closed_at is not null and not signal_due from public.polls where id = :p1)
+            and (select seq > :s1c from public.messages where id = :pm1), 'closing signals at once (the once-a-minute rule does not hold it back)');
+select seq as s1d from public.messages where id = :pm1 \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.close_poll(:p1);
+reset role;
+select t.ok((select seq = :s1d from public.messages where id = :pm1), 'closing twice is silent');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{2}'', false)', :p1)) = 'This poll is closed|22023', 'no votes after closing');
+reset role;
+
+-- limits: 10 open polls per group, 10 polls a day per person ----------------------------------------
+delete from public.action_log where action = 'poll';
+delete from public.polls where conversation_id = :'pp';
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok((select bool_and(t.err(format('select t.cp(%L)', :'pp')) = 'no error') from generate_series(1, 9)), 'nine polls by one leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'no error', 'the 10th open poll of the group');
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'Up to 10 open polls per group — close one first|54000', 'an 11th open poll in the group is refused');
+reset role;
+update public.polls set created_at = now() - interval '2 hours', closes_at = now() - interval '1 minute'
+ where id = (select min(id) from public.polls where conversation_id = :'pp');
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'no error', 'once one is past its deadline there is room again');
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'Up to 10 polls a day — try again tomorrow|54000', 'and one person starts at most 10 polls a day');
+reset role;
+
+-- leaving, removal and bans drop votes ----------------------------------------------------------------
+delete from public.action_log where action = 'poll';
+update public.polls set closed_at = now() where conversation_id = :'pp' and closed_at is null;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'Leaving test', p_closes => null) as pm6 \gset
+select t.pid(:pm6) as p6 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.cp(:'pp', 'Plain leaving test', p_closes => null) as pm7 \gset
+select t.pid(:pm7) as p7 \gset
+reset role;
+delete from public.action_log where action = 'vote';
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.vote_poll(:p6, '{0,2}', false);
+select public.vote_poll(:p7, '{1}', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select public.vote_poll(:p6, '{0}', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'plg', false);
+set role authenticated;
+select public.vote_poll(:p6, '{2}', false);
+reset role;
+select t.ok((select array_agg(votes order by idx) = '{2,0,2}' from public.poll_options where poll_id = :p6), 'three people voted');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.leave_conversation(:'pa');
+reset role;
+select t.ok(not exists (select 1 from public.poll_votes v join public.polls p on p.id = v.poll_id where p.conversation_id = :'pa' and v.user_id = :'plm'::uuid),
+            'leaving drops my votes in that group''s polls — the closed ones too');
+select t.ok((select array_agg(votes order by idx) = '{1,0,1}' from public.poll_options where poll_id = :p6) and t.counts_ok(:p6) and t.counts_ok(:p1) and t.counts_ok(:p3),
+            'and the counts follow');
+select t.ok(exists (select 1 from public.poll_votes where poll_id = :p7 and user_id = :'plm'::uuid), 'but not my votes in my other groups');
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.remove_group_member(:'pa', :'plm2');
+reset role;
+select t.ok(not exists (select 1 from public.poll_votes v join public.polls p on p.id = v.poll_id where p.conversation_id = :'pa' and v.user_id = :'plm2'::uuid)
+            and (select array_agg(votes order by idx) = '{0,0,1}' from public.poll_options where poll_id = :p6), 'being removed drops them too');
+set role supabase_auth_admin;
+delete from auth.users where id = :'plg';
+reset role;
+select t.ok(not exists (select 1 from public.poll_votes where user_id = :'plg'::uuid)
+            and (select bool_and(votes = 0) from public.poll_options where poll_id = :p6) and t.counts_ok(:p1),
+            'a removed account (a ban) loses its votes, and the counts follow (even when Supabase Auth deletes it)');
+select t.ok((select created_by is not null from public.polls where id = :p6), '(a poll outlives its voters)');
+
+-- deleting the poll's message deletes the poll ------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select public.vote_poll(:p7, '{0}', false);
+select public.delete_message(:pm7);
+select t.ok((select deleted_at is not null and body is null and card_kind is null and card_id is null from public.get_messages(:'pp') where id = :pm7),
+            'a deleted poll message carries no card');
+reset role;
+select t.ok(not exists (select 1 from public.polls where id = :p7) and not exists (select 1 from public.poll_options where poll_id = :p7)
+            and not exists (select 1 from public.poll_votes where poll_id = :p7), 'and its poll, choices and votes are gone');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.poll_results(%s)', :p7)) = 'That poll is gone|22023', 'asking for it says so');
+reset role;
+
+-- "Use this time" -----------------------------------------------------------------------------------------
+-- (an event every 2 days whose next start is the day after tomorrow at 19:00 UTC; the phone is in Berlin:
+-- the maths must be in UTC whatever the session's time zone)
+set timezone = 'Europe/Berlin';
+select date_trunc('day', now() at time zone 'UTC') at time zone 'UTC' as d0 \gset
+update public.chat_events set first_at = :'d0'::timestamptz - interval '20 days' + interval '19 hours', every_s = 172800, extra_s = '{}', duration_s = 1800
+ where id = :pev;
+select public.chat_event_next(first_at, every_s, '{}', duration_s, until_at, now()) as evnext from public.chat_events where id = :pev \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'Bear Trap 1 time', '[{"utc_min": 720}, {"utc_min": 1170, "dow": 2}, {"utc_min": 1140}]', p_event => :pev) as pm8 \gset
+select t.pid(:pm8) as p8 \gset
+select t.cp(:'pa', 'Bear Trap 1 time, no event', '[{"utc_min": 720}, {"utc_min": 1140}]') as pm9 \gset
+select t.pid(:pm9) as p9 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p8)) = 'You are not in this chat|42501', 'someone removed from the group cannot');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p8)) = 'Close the poll first|22023', 'an open poll: close it first');
+select public.close_poll(:p8);
+select public.close_poll(:p9);
+select t.ok(t.err(format('select public.use_poll_time(%s, 5)', :p8)) = 'Pick one of the poll''s answers|22023', 'a choice the poll does not have');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p3)) = 'Only a time vote can set an event''s time|22023', 'a quick question cannot set a time');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p9)) = 'Pick the event to change|22023', 'a poll for no event needs the event');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0, %s)', :p9, :pev2)) = 'That event is gone|22023', 'an event of another group');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+reset role;
+-- a member: the events wording (it is an event change)
+insert into public.conversation_members (conversation_id, user_id) values (:'pa', :'plx');
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p8)) = 'Only R5/R4 can set events|42501', 'a member of an alliance: the events wording');
+reset role;
+delete from public.conversation_members where conversation_id = :'pa' and user_id = :'plx';
+select count(*) as glog0 from public.group_log where conversation_id = :'pa' and action = 'event' \gset
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(public.use_poll_time(:p8, 0) = :pev, 'an R4 uses 12:00 UTC for the poll''s own event');
+reset role;
+select t.ok((select first_at = date_trunc('day', :'evnext'::timestamptz at time zone 'UTC') at time zone 'UTC' + interval '12 hours'
+                    and every_s = 172800 and extra_s = '{}' and duration_s = 1800 and title = 'Bear Trap 1' and updated_by = :'pl4'::uuid
+             from public.chat_events where id = :pev),
+            'the event keeps its day (the UTC day of its next start) and repeat; only the time of day changes (in UTC, in a Berlin session)');
+select t.ok((select count(*) = :glog0 + 1 from public.group_log where conversation_id = :'pa' and action = 'event' and detail like 'Changed: Bear Trap 1 · % 12:00 UTC'),
+            'it goes through save_event: one "Changed" line in the group log');
+select t.ok((select event_id = :pev from public.polls where id = :p8), 'the poll remembers the event');
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(public.use_poll_time(:p8, 0) = :pev, 'the same time again …');
+reset role;
+select t.ok((select count(*) = :glog0 + 1 from public.group_log where conversation_id = :'pa' and action = 'event'), '… changes nothing and logs nothing');
+-- a Joe-like event: the extra start moves with it; choosing via another poll and an explicit event
+update public.chat_events set first_at = :'d0'::timestamptz - interval '20 days' + interval '2 hours', every_s = 1209600, extra_s = '{172800}', duration_s = 2400
+ where id = :pev;
+select public.chat_event_next(first_at, every_s, '{}', duration_s, until_at, now()) as evnext2 from public.chat_events where id = :pev \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(public.use_poll_time(:p9, 1, :pev) = :pev, 'the R5 uses 19:00 UTC from a poll that was for no event, naming the event');
+reset role;
+select t.ok((select first_at = date_trunc('day', :'evnext2'::timestamptz at time zone 'UTC') at time zone 'UTC' + interval '19 hours'
+                    and every_s = 1209600 and extra_s = '{172800}' and duration_s = 2400 from public.chat_events where id = :pev),
+            'a repeat with an "again 2 days later" keeps both, and the next main start''s day');
+select t.ok((select event_id = :pev from public.polls where id = :p9), 'that poll now remembers the event too');
+-- an event that is over; a time that would end a series (after its last start)
+insert into public.chat_events (conversation_id, title, first_at, duration_s) values (:'pa', 'Over', now() - interval '3 hours', 1800) returning id as pov \gset
+insert into public.chat_events (conversation_id, title, first_at, every_s) values (:'pa', 'Last one soon', :'d0'::timestamptz - interval '5 days' + interval '19 hours', 86400)
+returning id as plt \gset
+update public.chat_events set until_at = public.chat_event_next(first_at, every_s, '{}', duration_s, null, now()) where id = :plt;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0, %s)', :p9, :pov)) = 'That event is over — make a new one instead|22023', 'an event that is over');
+select t.ok(t.err(format('select public.use_poll_time(%s, 2, %s)', :p8, :plt)) = 'That would end the event — change its day in the event editor|22023',
+            'a later time on the day of a series'' last start would end it: refused');
+reset role;
+reset timezone;
+delete from public.chat_events where id in (:pov, :plt);
+delete from public.chat_events where id = :pev;
+select t.ok((select event_id is null from public.polls where id = :p8), 'removing the event unlinks the poll (it stays)');
+
+-- structure and privileges ---------------------------------------------------------------------------
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.create_poll(uuid,text,text,jsonb,boolean,integer,timestamptz,bigint)', 'public.vote_poll(bigint,integer[],boolean)',
+                    'public.poll_results(bigint)', 'public.close_poll(bigint)', 'public.use_poll_time(bigint,integer,bigint)']) f;
+select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute')
+            and not has_function_privilege('public', f, 'execute'), 'members and visitors cannot call ' || f)
+  from unnest(array['public.chat_poll_text(text)', 'public.chat_poll_closed(timestamptz,timestamptz)', 'public.chat_poll_signal(bigint,boolean)',
+                    'public.chat_poll_count()', 'public.push_tick()']) f;
+select t.ok(has_function_privilege('service_role', f, 'execute'), 'the server key can still call ' || f)
+  from unnest(array['public.push_tick()', 'public.push_prune()', 'public.push_claim(text,integer)', 'public.push_settle(text,jsonb)',
+                    'public.push_kick()', 'public.push_bad_token(integer)', 'public.push_vapid_get()', 'public.push_vapid_init(smallint,text,text)']) f;
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('create_poll', 'vote_poll', 'poll_results', 'close_poll', 'use_poll_time', 'chat_poll_text', 'chat_poll_closed',
+                   'chat_poll_signal', 'chat_poll_count', 'push_tick', 'chat_after_member_removed', 'chat_soft_delete', 'chat_bump_seq', 'chat_decorate');
+select t.ok(prosecdef, 'security definer: ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('create_poll', 'vote_poll', 'poll_results', 'close_poll', 'use_poll_time', 'chat_poll_signal', 'chat_poll_count');
+select t.ok((select relrowsecurity from pg_class where oid = ('public.' || tb)::regclass), 'row level security is on for ' || tb)
+  from unnest(array['polls', 'poll_options', 'poll_votes']) tb;
+select t.ok(not has_table_privilege(r, 'public.' || tb, p), r || ' cannot ' || p || ' ' || tb)
+  from unnest(array['polls', 'poll_options', 'poll_votes']) tb, unnest(array['anon', 'authenticated']) r, unnest(array['select', 'insert', 'update', 'delete']) p;
+select t.ok(not has_sequence_privilege('authenticated', pg_get_serial_sequence('public.polls', 'id'), 'usage'), 'nor use the poll id numbers');
+select t.ok((select count(*) = 0 from pg_policy where polrelid in ('public.polls'::regclass, 'public.poll_options'::regclass, 'public.poll_votes'::regclass)),
+            'no row policies: everything goes through the functions');
+-- the change-number rule knows about cards: clearing a card renumbers the message even when the sender
+-- goes in the same update (only "the sender alone went" is skipped, as before)
+insert into public.messages (conversation_id, sender_id, body, card_kind, card_id) values (:'pa', :'pl5', '📊 x', 'poll', 999999) returning id as cm1 \gset
+select seq as cms from public.messages where id = :cm1 \gset
+update public.messages set sender_id = null, card_kind = null, card_id = null where id = :cm1;
+select t.ok((select seq > :cms from public.messages where id = :cm1), 'a card change renumbers the message (phones see it)');
+select seq as cms2 from public.messages where id = :cm1 \gset
+update public.messages set sender_id = :'pl4' where id = :cm1;
+select t.ok((select seq = :cms2 from public.messages where id = :cm1), 'the sender alone changing still renumbers nothing');
+delete from public.messages where id = :cm1;
+select t.raises($$insert into public.poll_votes (poll_id, user_id, picks, cant) select p.id, pr.id, '{0}', true from public.polls p, public.profiles pr limit 1$$,
+                'poll_votes_cant_check', 'the table refuses a vote with ticks and "can''t make any"');
+select t.raises($$insert into public.poll_options (poll_id, idx, label, utc_min) select p.id, 9, 'x', 60 from public.polls p limit 1$$,
+                'poll_options_shape_check', 'and a choice that is both a text and a time');
+select t.raises($$insert into public.poll_options (poll_id, idx, utc_min) select p.id, 9, 62 from public.polls p limit 1$$,
+                'poll_options_utc_min_check', 'and a time off the 5-minute steps');
 
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');

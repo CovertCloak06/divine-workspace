@@ -1,6 +1,7 @@
 // Frostline chat — how one message looks: the bubble, the message it replies to,
-// @mentions, reactions, pins, announcements (📣 cards), and shared art drawn like the
-// WoS chat bubble. Everything a member typed goes on the page with textContent (never as HTML).
+// @mentions, reactions, pins, announcements (📣 cards), shared art drawn like the WoS chat
+// bubble, and cards (📊 polls, drawn by chat-poll.js through ctx.cardFor). Everything a member
+// typed goes on the page with textContent (never as HTML).
 import { h, nameOf, nameColor, messageTime, rankChip } from './chat-dom.js';
 
 const MENTION_RE = /@([A-Za-z0-9_]{3,20})/g;
@@ -170,8 +171,10 @@ function announceActions(m, ctx) {
  *   blockedIds:Set, senderOf(m), roleOf(uid), nameOfId(uid) → name|null (members only),
  *   onOpen(m), onReact(m, emoji|null), onReactors(m), onQuote(id), onReply(m),
  *   copyArt(m, btn), copyForWos(m, btn), canSeeSeen(m), onSeen(m),
- *   canOpenPiece(id), openInGallery(id) }
+ *   canOpenPiece(id), openInGallery(id), cardFor(m) → element|null }
  * leadersOnly: every leader message is an announcement there, so cards skip the 📣 head.
+ * cardFor: a message with a card (card_kind, card_id) is drawn as that card; with no card
+ * element (an older database, or none for this kind) its text is shown as usual.
  */
 export function messageEl(m, prev, ctx) {
   const mine = m.sender_id === ctx.me;
@@ -184,12 +187,14 @@ export function messageEl(m, prev, ctx) {
   const bubble = h('div', { class: 'cm-bubble' });
   const live = !m.deleted_at && !blocked;
   const ann = live && !!m.announced_at;
+  const card = live && m.card_kind && m.card_id && ctx.cardFor ? ctx.cardFor(m) : null;
   if (m.deleted_at) bubble.append(h('span', { class: 'cm-deleted', text: 'Message deleted' }));
   else if (blocked) bubble.append(h('span', { class: 'cm-deleted', text: 'Message from someone you blocked' }));
   else {
     if (ann && !ctx.leadersOnly) bubble.append(announceHead(m, ctx));
     if (m.reply_to || m.reply_deleted) bubble.append(quoteEl(m, ctx));
-    if (m.body) bubble.append(bodyText(m.body, ctx));
+    if (card) bubble.append(card);
+    else if (m.body) bubble.append(bodyText(m.body, ctx));
     if (m.art_text) bubble.append(artBlock(m, ctx));
     const actions = ann ? announceActions(m, ctx) : null;
     if (actions) bubble.append(actions);
@@ -199,7 +204,7 @@ export function messageEl(m, prev, ctx) {
     live && m.pinned_at ? h('span', { class: 'cm-pin-mark', title: 'Pinned', 'aria-label': 'Pinned', text: '📌 ' }) : null,
     messageTime(m.created_at));
   const el = h('div', {
-    class: `cm-msg ${mine ? 'mine' : 'theirs'}${m.art_text && live ? ' has-art' : ''}${ann ? ' is-announce' : ''}${forMe ? ' for-me' : ''}${sameRun ? ' same-run' : ''}`,
+    class: `cm-msg ${mine ? 'mine' : 'theirs'}${m.art_text && live ? ' has-art' : ''}${card ? ' has-card' : ''}${ann ? ' is-announce' : ''}${forMe ? ' for-me' : ''}${sameRun ? ' same-run' : ''}`,
     dataset: { id: String(m.id) },
   },
   showName ? h('div', { class: 'cm-sender', style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null },

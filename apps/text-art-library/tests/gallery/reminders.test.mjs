@@ -583,11 +583,11 @@ siteSuite('reminders', (env) => {
     return loads;
   }
   test('the self-heal on a new version keeps a service worker that holds reminders (updated, not dropped); one without them is dropped as before', async () => {
-    const kept = await healPage({ subscribed: true, versions: ['wos999', 'wos131'] });
+    const kept = await healPage({ subscribed: true, versions: ['wos999', 'wos132'] });
     assert.equal(kept.length, 2, 'one reload, and the new build is running');
     assert.equal(kept.flat().includes('unregister'), false, 'a service worker that holds reminders is never dropped');
     assert.ok(kept[0].includes('update'), 'it is told to update');
-    const plain = await healPage({ subscribed: false, versions: ['wos999', 'wos131'] });
+    const plain = await healPage({ subscribed: false, versions: ['wos999', 'wos132'] });
     assert.equal(plain.length, 2);
     assert.ok(plain[0].includes('unregister'), 'one without reminders is dropped, as before');
   });
