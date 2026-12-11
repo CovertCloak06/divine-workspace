@@ -679,4 +679,253 @@ siteSuite('polls', (env) => {
     await refused(tryAs(page, 'alice', 'poll_results', { p_poll: open }), 'That poll is gone', '22023');
     assert.deepEqual(errors, []);
   });
+
+  /* ---------------- review fixes ---------------- */
+  const readsAre = (page, n, timeout = 6000) => page.waitForFunction((x) => window.__fakeChat.calls.filter((c) => c.name === 'poll_results').length === x, n, { timeout });
+  const countsSoon = (page, pid, counts, timeout = 6000) => page.waitForFunction(({ s, c }) => {
+    const got = [...document.querySelectorAll(`${s} .pl-count`)].map((e) => e.textContent);
+    return JSON.stringify(got) === JSON.stringify(c);
+  }, { s: cardSel(pid), c: counts }, { timeout });
+  const msgOf = (page, pid) => backend(page, (p) => window.__fakeChat.polls.find((x) => x.id === p).message_id, pid);
+  const sheetHasDelete = async (page, pid) => {
+    await page.click(`${cardSel(pid)} .pl-q`);
+    await page.waitForSelector('.chat-sheet-wrap.open');
+    const n = await page.locator('.chat-sheet-wrap.open .chat-sheet-item:has(span:text-is("Delete for everyone"))').count();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.chat-sheet-wrap.open'));
+    return n === 1;
+  };
+
+  test('an R4 who loses the rank: the names this phone held go (read again once), no "Delete for everyone" on their own poll, and the database refuses it politely; the R5 can still delete it', async () => {
+    const { page, errors } = await pollApp(env, { as: 'carol' });
+    const gid = await makeAlliance(page);
+    const pid = await startPoll(page, gid, {}, 'carol');
+    await vote(page, 'bob', pid, [0]);
+    await openConvo(page);
+    await countsAre(page, pid, ['1 · 100%', '0 · 0%', '0 · 0%', '0 · 0%']);
+    await page.click(action(pid, '👥 Show names'));
+    assert.equal(await page.textContent(`${cardSel(pid)} .pl-names`), 'Bob W');
+    assert.equal(await sheetHasDelete(page, pid), true, 'an R4 may delete their own poll');
+    const r0 = await reads(page);
+    await backend(page, (g) => { const f = window.__fakeChat; f.as('alice').rpc('set_group_role', { p_conversation: g, p_user: f.idOf('carol'), p_role: 'member' }); }, gid);
+    await page.waitForFunction(() => document.querySelector('.cm-poll-btn')?.hidden === true);
+    await page.waitForFunction((s) => document.querySelector(`${s} .pl-opt`) && !document.querySelector(`${s} .pl-names`), cardSel(pid));
+    assert.equal(await page.locator(`${cardSel(pid)} .pl-actions button:has-text("names")`).count(), 0, 'no Show / Hide names any more');
+    await readsAre(page, r0 + 1);
+    await page.waitForTimeout(300);
+    assert.equal(await reads(page), r0 + 1, 'the card read again once');
+    assert.equal(await sheetHasDelete(page, pid), false, 'no "Delete for everyone" on their own poll');
+    const mid = await msgOf(page, pid);
+    assert.deepEqual(await tryAs(page, 'carol', 'delete_message', { p_message: mid }), { err: 'Only R5/R4 can delete polls', code: '42501' });
+    assert.notEqual(await pollRow(page, pid), null, 'the poll and its votes stay');
+    const plain = await backend(page, (g) => window.__fakeChat.as('carol').rpc('send_message', { p_conversation: g, p_body: 'just text' }), gid);
+    assert.equal((await tryAs(page, 'carol', 'delete_message', { p_message: plain })).err, undefined, 'their own plain message: as before');
+    assert.equal((await tryAs(page, 'alice', 'delete_message', { p_message: mid })).err, undefined);
+    assert.equal(await pollRow(page, pid), null, 'the R5 deletes it (a lower rank\'s message, as before)');
+    await page.waitForSelector('.cm-msg .cm-deleted:text-is("Message deleted")');
+    assert.deepEqual(errors, []);
+  });
+
+  test('my own vote shows at once even when a live-signal read was already on its way (read again right after it, not a minute later)', async () => {
+    const { page, errors } = await pollApp(env, { as: 'bob', gap: 1000 });
+    const gid = await makeAlliance(page);
+    const pid = await startPoll(page, gid);
+    await openConvo(page);
+    await countsAre(page, pid, ['0 · 0%', '0 · 0%', '0 · 0%', '0 · 0%']);
+    await page.waitForTimeout(1200);                              // (past the first read's gap)
+    await page.evaluate(() => { window.__frostlineChatTimeouts.pollGap = 60000; window.__fakeChat.delay.poll_results = 1200; });
+    const r0 = await reads(page);
+    await vote(page, 'dave', pid, [1]);                           // a live signal: the card starts a (slow) read
+    await readsAre(page, r0 + 1);
+    await page.click(optBtn(pid, 0));
+    await page.click(action(pid, 'Vote'));
+    await toastIs(page, 'Vote saved');
+    // the read already on its way answers without my vote; the card reads again right after it
+    await countsSoon(page, pid, ['1 · 50%', '1 · 50%', '0 · 0%', '0 · 0%']);
+    assert.equal(await reads(page), r0 + 2);
+    assert.deepEqual((await cardRows(page, pid)).map((r) => r.on), [true, false, false, false], 'my vote is ticked');
+    assert.deepEqual(errors, []);
+  });
+
+  test('the deadline passing reads the final counts once (votes held back in the last minute show; Copy for WoS uses them); votes after it are refused before any tick', async () => {
+    const { page, errors } = await pollApp(env);                 // (a minute between reads, as in the app)
+    const gid = await makeAlliance(page);
+    const pid = await startPoll(page, gid, { p_closes_at: new Date(NOW.getTime() + 3600000).toISOString(), p_question: 'Soon' });
+    await openConvo(page);
+    await countsAre(page, pid, ['0 · 0%', '0 · 0%', '0 · 0%', '0 · 0%']);
+    const r0 = await reads(page);
+    await vote(page, 'dave', pid, [1]);                           // renumbers the card: inside this phone's minute
+    await vote(page, 'bob', pid, [0, 1]);                         // inside the database's minute: no renumber
+    await page.waitForTimeout(500);
+    assert.equal(await reads(page), r0, 'nothing read inside the minute');
+    await page.clock.setFixedTime(new Date(NOW.getTime() + 3600000 + 5000));
+    await backend(page, (g) => window.__fakeChat.as('carol').rpc('send_message', { p_conversation: g, p_body: 'time is up' }), gid);
+    await page.waitForSelector(`${cardSel(pid)}.is-closed`);
+    await countsSoon(page, pid, ['1 · 50%', '2 · 100%', '0 · 0%', '0 · 0%']);
+    await page.waitForTimeout(300);
+    assert.equal(await reads(page), r0 + 1, 'one read for the deadline');
+    assert.deepEqual((await cardRows(page, pid)).map((r) => r.win), [false, true, false, false]);
+    await page.click(action(pid, '📋 Copy for WoS'));
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'Soon → 19:00 UTC');
+    assert.deepEqual(await tryAs(page, 'bob', 'vote_poll', { p_poll: pid, p_picks: [2], p_cant: false }), { err: 'This poll is closed', code: '22023' });
+    assert.equal((await pollRow(page, pid)).closed_at, null, '(no tick has run)');
+    assert.deepEqual(errors, []);
+  });
+
+  test('opening a chat full of poll cards reads at most 3 at once, each once; opening it again reads nothing; a closed card reads again only when its message changes', async () => {
+    const { page, errors } = await pollApp(env, { gap: 500 });
+    const gid = await makeAlliance(page);
+    const ids = [];
+    for (let i = 0; i < 8; i++) ids.push(await startPoll(page, gid, { p_question: `Q${i}` }));
+    for (const p of ids.slice(0, 3)) await backend(page, (x) => window.__fakeChat.as('alice').rpc('close_poll', { p_poll: x }), p);
+    await page.evaluate(() => { window.__fakeChat.delay.poll_results = 700; });
+    await openConvo(page);
+    // the chat draws itself again while the first reads are on their way (a message comes in): the
+    // cards ask again, but with nothing newer than what those reads bring back
+    await backend(page, (g) => window.__fakeChat.as('carol').rpc('send_message', { p_conversation: g, p_body: 'hello' }), gid);
+    await page.waitForSelector('.cm-text:text-is("hello")');
+    assert.ok(await backend(page, () => window.__fakeChat.out.poll_results) > 0, '(still reading)');
+    await readsAre(page, 8, 10000);
+    await page.waitForFunction(() => window.__fakeChat.out.poll_results === 0);
+    for (const p of ids) await page.waitForSelector(`${cardSel(p)} .pl-opt`);
+    assert.equal(await backend(page, () => window.__fakeChat.outPeak.poll_results), 3, 'at most 3 reads on their way at once');
+    await page.waitForTimeout(900);                               // (past the gap)
+    assert.equal(await reads(page), 8, 'one read per card (nothing read again after the gap: no news)');
+    await page.click('.chat-back');
+    await page.click('.chat-row:has-text("[iCe] Wolves")');
+    await page.waitForSelector('.chat-panel[data-screen=conversation]');
+    for (const p of ids) await page.waitForSelector(`${cardSel(p)} .pl-opt`);
+    await page.waitForTimeout(600);
+    assert.equal(await reads(page), 8, 'opening the chat again: every card is up to date, nothing is read');
+    const mid = await msgOf(page, ids[0]);
+    await backend(page, (m) => window.__fakeChat.as('bob').rpc('react', { p_message: m, p_emoji: '👍' }), mid);
+    await readsAre(page, 9);
+    await page.waitForTimeout(600);
+    assert.equal(await reads(page), 9, 'a closed card whose message changed reads again, once');
+    assert.deepEqual(errors, []);
+  });
+
+  test('the editor cleans like the database: an answer with an invisible mark or a no-break space is the same answer; only invisible marks is empty', async () => {
+    const { page, errors } = await pollApp(env);
+    await makeAlliance(page);
+    await openConvo(page);
+    await page.click('.cm-poll-btn');
+    await page.click(radio('.pl-edit', '❓ Quick question'));
+    const q = '.pl-edit input[placeholder="Your question"]';
+    await page.fill(q, String.fromCodePoint(0x180b, 0xe0100, 0xfffc, 0x2065, 0x1d17a, 0xa0));
+    assert.equal(await page.textContent('.pl-savehint'), 'Write the question');
+    await page.fill(q, 'Who comes?');
+    await page.fill('input[aria-label="Answer 1"]', 'Yes');
+    for (const c of [0x85, 0x180b, 0x180d, 0x2065, 0xfff9, 0xfffc, 0x1d173, 0x1d17a, 0xe0100, 0xe01ef]) {
+      await page.fill('input[aria-label="Answer 2"]', `Ye${String.fromCodePoint(c)}s`);
+      assert.equal(await page.textContent('.pl-savehint'), 'Each answer can only be in the poll once', `U+${c.toString(16).toUpperCase()}`);
+    }
+    await page.fill('input[aria-label="Answer 1"]', 'Not me');
+    await page.fill('input[aria-label="Answer 2"]', `Not${String.fromCodePoint(0xa0)}me`);
+    assert.equal(await page.textContent('.pl-savehint'), 'Each answer can only be in the poll once', 'a no-break space is a space');
+    await page.fill('input[aria-label="Answer 2"]', String.fromCodePoint(0xfffc, 0xe01ef));
+    assert.equal(await page.textContent('.pl-savehint'), 'Fill in every answer');
+    await page.fill('input[aria-label="Answer 2"]', `Maybe${String.fromCodePoint(0xe0100)}`);
+    assert.equal(await page.textContent('.pl-savehint'), '');
+    await page.click('.pl-edit button:text-is("Start the poll")');
+    await toastIs(page, 'Poll started');
+    const [p] = await backend(page, () => JSON.parse(JSON.stringify(window.__fakeChat.polls)));
+    assert.deepEqual([p.question, p.options.map((o) => o.label)], ['Who comes?', ['Not me', 'Maybe']]);
+    assert.deepEqual(errors, []);
+  });
+
+  test('"Use this time" with an event already at that time while the vote is for another event: says so, changes nothing (no silent relink)', async () => {
+    const { page, errors } = await pollApp(env, { gap: 300 });
+    const gid = await makeAlliance(page);
+    const ev = await backend(page, (g) => window.__fakeChat.addEvent(g, { kind: 'bear1', title: 'Bear Trap 1', first_at: '2026-12-11T19:00:00.000Z', every_s: 172800 }), gid);
+    const ev2 = await backend(page, (g) => window.__fakeChat.addEvent(g, { kind: 'bear2', title: 'Bear Trap 2', first_at: '2026-12-11T12:00:00.000Z', every_s: 172800 }), gid);
+    const pid = await startPoll(page, gid, { p_event: ev });
+    await vote(page, 'bob', pid, [0]);
+    await backend(page, (p) => window.__fakeChat.as('alice').rpc('close_poll', { p_poll: p }), pid);
+    const logged = () => backend(page, (g) => window.__fakeChat.log.filter((x) => x.conversation_id === g && x.action === 'event').length, gid);
+    const log0 = await logged();
+    await openConvo(page);
+    await page.click(action(pid, '📅 Use this time'));
+    await page.waitForSelector('.chat-sheet-wrap.open .pl-use-event');
+    await page.click('.pl-use-event:has-text("Bear Trap 2")');
+    await toastIs(page, 'Bear Trap 2 is already at 12:00 UTC');
+    assert.equal(await backend(page, () => window.__fakeChat.calls.filter((c) => c.name === 'use_poll_time').length), 0, 'nothing to send');
+    // the database (and the fake) say the same: the vote keeps its own event, nothing is logged
+    assert.equal((await tryAs(page, 'alice', 'use_poll_time', { p_poll: pid, p_idx: 0, p_event: ev2 })).ok, ev2);
+    assert.equal((await pollRow(page, pid)).event_id, ev);
+    assert.equal(await logged(), log0);
+    const other = await startPoll(page, gid, { p_question: 'No event' });
+    await backend(page, (p) => window.__fakeChat.as('alice').rpc('close_poll', { p_poll: p }), other);
+    assert.equal((await tryAs(page, 'alice', 'use_poll_time', { p_poll: other, p_idx: 0, p_event: ev2 })).ok, ev2);
+    assert.equal((await pollRow(page, other)).event_id, ev2, 'a vote for no event takes it on');
+    assert.equal(await logged(), log0);
+    assert.deepEqual(errors, []);
+  });
+
+  test('someone leaving: open cards are renumbered by the next tick ("X of Y voted"), closed ones are not', async () => {
+    const { page, errors } = await pollApp(env, { gap: 300 });
+    const gid = await makeAlliance(page);
+    const pid = await startPoll(page, gid);
+    const shut = await startPoll(page, gid, { p_question: 'Shut' });
+    await vote(page, 'bob', pid, [0]);
+    await vote(page, 'bob', shut, [1]);
+    await backend(page, (p) => window.__fakeChat.as('alice').rpc('close_poll', { p_poll: p }), shut);
+    await openConvo(page);
+    await countsAre(page, pid, ['1 · 100%', '0 · 0%', '0 · 0%', '0 · 0%']);
+    assert.equal(await foot(page, pid), '1 of 4 voted · Closes in 2d 0h 0m');
+    const seqOf = (p) => backend(page, (x) => { const f = window.__fakeChat; return f.messages.find((m) => m.id === f.polls.find((y) => y.id === x).message_id).seq; }, p);
+    const [s0, t0] = [await seqOf(pid), await seqOf(shut)];
+    await backend(page, (g) => window.__fakeChat.as('bob').rpc('leave_conversation', { p_conversation: g }), gid);
+    assert.deepEqual([(await pollRow(page, pid)).signal_due, (await pollRow(page, shut)).signal_due], [true, false], 'the open card is marked, the closed one not');
+    assert.equal(await seqOf(pid), s0, 'not renumbered by the leaving itself');
+    await backend(page, () => { const f = window.__fakeChat; for (const p of f.polls) if (p.signal_at !== null) p.signal_at -= 61000; f.pollTick(); });
+    assert.ok(await seqOf(pid) > s0, 'the tick renumbers it');
+    assert.equal(await seqOf(shut), t0);
+    await page.waitForFunction((s) => document.querySelector(`${s} .pl-foot`)?.textContent === '0 of 3 voted · Closes in 2d 0h 0m', cardSel(pid));
+    assert.deepEqual(errors, []);
+  });
+
+  test('the fake refuses like the database for the review fixes: picks, a poll you cannot see, "tick all" with 2 winners, deleting a poll after losing the rank or leaving, days Monday first', async () => {
+    const { page, errors } = await pollApp(env);
+    const gid = await makeAlliance(page);
+    const g2 = await makeGroup(page);
+    const pair = await backend(page, () => { const f = window.__fakeChat; return f.as('alice').rpc('create_group', { p_name: 'Pair', p_members: [f.idOf('bob')] }); });
+    const refused = async (got, err, code, label) => assert.deepEqual(await got, { err, code }, label);
+    const pid = await startPoll(page, gid);
+    // picks: at most 10, a plain list — checked before the poll is looked up
+    const eleven = Array.from({ length: 11 }, () => 0);
+    await refused(tryAs(page, 'bob', 'vote_poll', { p_poll: pid, p_picks: eleven, p_cant: false }), 'Pick one of the poll\'s answers', '22023', 'eleven picks');
+    await refused(tryAs(page, 'bob', 'vote_poll', { p_poll: pid, p_picks: [[0, 1]], p_cant: false }), 'Pick one of the poll\'s answers', '22023', 'a list of lists');
+    await refused(tryAs(page, 'bob', 'vote_poll', { p_poll: 999, p_picks: eleven, p_cant: false }), 'Pick one of the poll\'s answers', '22023', 'before the lookup');
+    // a poll in a group you are not in: the same answer as one that does not exist
+    const hidden = await startPoll(page, pair, { p_question: 'Just us' });
+    for (const [n, a] of [['vote_poll', { p_picks: [0], p_cant: false }], ['poll_results', {}], ['close_poll', {}], ['use_poll_time', { p_idx: 0 }]]) {
+      await refused(tryAs(page, 'carol', n, { p_poll: hidden, ...a }), 'That poll is gone', '22023', `${n}: not in that group`);
+      await refused(tryAs(page, 'carol', n, { p_poll: 999, ...a }), 'That poll is gone', '22023', `${n}: no such poll`);
+    }
+    // the fake cleans answers with the database's list (and a no-break space is a space)
+    const text2 = (a, b) => tryAs(page, 'alice', 'create_poll', { p_conversation: gid, p_mode: 'text', p_question: 'Q', p_options: [{ label: a }, { label: b }], p_multi: false, p_winners: 1, p_closes_at: null });
+    for (const c of [0x85, 0x180b, 0x2065, 0xfff9, 0xfffc, 0x1d173, 0xe0100, 0xe01ef]) {
+      await refused(text2('Yes', `Ye${String.fromCodePoint(c)}s`), 'Each answer can only be in the poll once', '22023', `U+${c.toString(16).toUpperCase()}`);
+    }
+    await refused(text2('Not me', `Not${String.fromCodePoint(0xa0)}me`), 'Each answer can only be in the poll once', '22023', 'a no-break space');
+    // "tick every time" has no second winner
+    await refused(tryAs(page, 'alice', 'create_poll', { p_conversation: gid, p_mode: 'time', p_question: 'Q', p_options: [{ utc_min: 720 }, { utc_min: 1140 }, { utc_min: 1260 }], p_multi: true, p_winners: 2, p_closes_at: null }),
+      'Pick how people vote', '22023');
+    // deleting your own poll: only while you could start one (ordinary group words)
+    const lp = await startPoll(page, g2, { p_question: 'Leader poll' }, 'carol');
+    const lmid = await msgOf(page, lp);
+    await backend(page, (g) => { const f = window.__fakeChat; f.as('alice').rpc('set_group_role', { p_conversation: g, p_user: f.idOf('carol'), p_role: 'member' }); }, g2);
+    await refused(tryAs(page, 'carol', 'delete_message', { p_message: lmid }), 'Only the group\'s owner or leaders can delete polls', '42501', 'a leader who lost the rank');
+    await backend(page, (g) => { const f = window.__fakeChat; f.as('alice').rpc('remove_group_member', { p_conversation: g, p_user: f.idOf('carol') }); }, g2);
+    await refused(tryAs(page, 'carol', 'delete_message', { p_message: lmid }), 'Only the group\'s owner or leaders can delete polls', '42501', 'someone removed');
+    assert.notEqual(await pollRow(page, lp), null);
+    // days: any day first, then Monday to Sunday
+    const days = await startPoll(page, gid, { p_question: 'Days', p_options: [{ utc_min: 720, dow: 0 }, { utc_min: 600, dow: 6 }, { utc_min: 720, dow: 1 }, { utc_min: 1140 }] });
+    assert.deepEqual((await pollRow(page, days)).options.map((o) => [o.utc_min, o.dow]), [[1140, null], [720, 1], [600, 6], [720, 0]]);
+    await openConvo(page);
+    await page.waitForSelector(`${cardSel(days)} .pl-opt`);
+    assert.deepEqual((await cardRows(page, days)).map((r) => r.label.split(' · ')[0]), ['19:00 UTC', 'Mon 12:00 UTC', 'Sat 10:00 UTC', 'Sun 12:00 UTC', "I can't make any"]);
+    assert.deepEqual(errors, []);
+  });
 });

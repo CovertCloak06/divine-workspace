@@ -45,6 +45,7 @@
     friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
     nextId: 1, nextSeq: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
     revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply (answered as of when it was asked)
+    out: {}, outPeak: {},                                  // slow replies on their way, now and at most, per rpc name
     hang: new Set(seed.hang || []),                        // rpc names whose replies never come
     cap: seed.cap || 200,                                  // people per group (chat_group_cap)
     loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
@@ -233,8 +234,13 @@
     const groupEvents = new Set(db.chatEvents.filter((e) => e.conversation_id === cid).map((e) => e.id));
     db.reminders = db.reminders.filter((r) => !(r.user_id === uid && groupEvents.has(r.event_id)));
     db.pushQueue = db.pushQueue.filter((q) => !(q.user_id === uid && groupEvents.has(q.event_id) && ['queued', 'sending'].includes(q.status)));
-    // polls are for members only too: that person's votes in this group go
-    for (const pl of db.polls) if (pl.conversation_id === cid) pl.votes = pl.votes.filter((v) => v.user_id !== uid);
+    // polls are for members only too: that person's votes in this group go, and every open card is
+    // marked for a renumber ("X of Y voted" changed) — sent by the tick (db.pollTick)
+    for (const pl of db.polls) {
+      if (pl.conversation_id !== cid) continue;
+      pl.votes = pl.votes.filter((v) => v.user_id !== uid);
+      if (!pollClosed(pl)) pl.signal_due = true;
+    }
     const left = membersOf(cid);
     if (!left.length) {
       db.convos.delete(cid);
@@ -768,6 +774,9 @@
         const theirs = m.sender_id ? rankIn(m.conversation_id, m.sender_id) : 0;
         if (!db.convos.get(m.conversation_id)?.is_group || mine < 4 || theirs >= mine) throw fail('You can only delete your own messages', '42501');
         logAction(m.conversation_id, me, 'delete', m.sender_id, (m.body || '') + (m.art_text ? `${m.body ? '\n' : ''}🎨 ${m.art_title || 'Art'}` : ''));
+      } else if (m.card_kind === 'poll' && rankIn(m.conversation_id, me) < 4) {
+        // (a poll goes with everyone's votes: your own only while you could start one there today)
+        throw fail(db.convos.get(m.conversation_id)?.is_alliance ? 'Only R5/R4 can delete polls' : 'Only the group\'s owner or leaders can delete polls', '42501');
       }
       Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null, announced_at: null, announced_by: null, card_kind: null, card_id: null });
       db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
@@ -1083,10 +1092,16 @@
   });
 
   /* ---------- polls and time votes (Wave 4 step 4: supabase/migrations/20261215000000_chat_polls.sql) ---------- */
-  /** chat_poll_text: invisible / direction-changing / control characters out, white space collapsed. */
-  const pollText = (v) => String(v ?? '')
-    .replace(/[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{E0000}-\u{E007F}]/gu, '')
-    .replace(/\s+/g, ' ').replace(/[\u0001-\u001F\u007F]/g, '').trim() || null;
+  /** chat_poll_text: invisible / direction-changing / formatting / control characters out (the same
+   *  list as the database, built from code points), a no-break space made a space, white space collapsed. */
+  const POLL_STRIP = new RegExp('[' + [
+    [0x85, 0x85], [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180e],
+    [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x206f], [0x2800, 0x2800], [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff],
+    [0xffa0, 0xffa0], [0xfff9, 0xfffc], [0x1d173, 0x1d17a], [0xe0000, 0xe007f], [0xe0100, 0xe01ef],
+  ].map(([a, b]) => String.fromCodePoint(a) + (b > a ? '-' + String.fromCodePoint(b) : '')).join('') + ']', 'gu');
+  const POLL_CONTROL = new RegExp('[' + String.fromCodePoint(1) + '-' + String.fromCodePoint(0x1f) + String.fromCodePoint(0x7f) + ']', 'g');
+  const pollText = (v) => String(v ?? '').replace(POLL_STRIP, '').replaceAll(String.fromCodePoint(0xa0), ' ')
+    .replace(/\s+/g, ' ').replace(POLL_CONTROL, '').trim() || null;
   /** chat_poll_closed: closed by a leader (or the tick), or past its deadline. */
   const pollClosed = (pl) => pl.closed_at !== null || (!!pl.closes_at && Date.parse(pl.closes_at) <= Date.now());
   const pollMsg = (pl) => db.messages.find((m) => m.id === pl.message_id) || null;
@@ -1114,7 +1129,7 @@
       if (pl.closed_at === null && pl.closes_at && Date.parse(pl.closes_at) <= now) {
         Object.assign(pl, { closed_at: pl.closes_at, signal_due: false, signal_at: now });
         if (m) touch(m, false);
-      } else if (pl.signal_due && pl.closed_at === null && pl.signal_at <= now - 60000) {
+      } else if (pl.signal_due && pl.closed_at === null && (pl.signal_at === null || pl.signal_at <= now - 60000)) {
         Object.assign(pl, { signal_due: false, signal_at: now });
         if (m) touch(m, false);
       }
@@ -1150,7 +1165,7 @@
       }
       const keys = opts.map((o) => (p_mode === 'time' ? `${o.utc_min}|${o.dow ?? -1}` : o.label.toLowerCase()));
       if (new Set(keys).size < keys.length) throw fail(p_mode === 'time' ? 'Each time can only be in the poll once' : 'Each answer can only be in the poll once', '22023');
-      if (typeof p_multi !== 'boolean' || ![1, 2].includes(p_winners)) throw fail('Pick how people vote', '22023');
+      if (typeof p_multi !== 'boolean' || ![1, 2].includes(p_winners) || (p_multi && p_winners === 2)) throw fail('Pick how people vote', '22023');
       if (p_winners === 2 && opts.length < 3) throw fail('Add at least 3 choices to pick the 2 best', '22023');
       if (p_closes_at !== null && p_closes_at !== undefined) {
         const t = Date.parse(p_closes_at);
@@ -1162,7 +1177,8 @@
       }
       if (db.polls.filter((x) => x.conversation_id === p_conversation && !pollClosed(x)).length >= 10) throw fail('Up to 10 open polls per group — close one first', '54000');
       if (!hit(db.pollHits.poll, me, 10, 86400000)) throw fail('Up to 10 polls a day — try again tomorrow', '54000');
-      if (p_mode === 'time') opts.sort((a, b) => (a.dow ?? -1) - (b.dow ?? -1) || a.utc_min - b.utc_min);
+      const day = (d) => (d === null ? -1 : (d + 6) % 7);                // any day first, then Monday to Sunday
+      if (p_mode === 'time') opts.sort((a, b) => day(a.dow) - day(b.dow) || a.utc_min - b.utc_min);
       const pid = db.polls.reduce((n, x) => Math.max(n, x.id), 0) + 1;
       const pl = {
         id: pid, conversation_id: p_conversation, message_id: null, created_by: me, mode: p_mode, question: q, multi: p_multi, winners: p_winners,
@@ -1182,11 +1198,13 @@
     },
     vote_poll(me, { p_poll, p_picks = [], p_cant = false }) {
       requireMember(me);
-      const pl = pollOf(p_poll);
-      if (!pl) throw fail('That poll is gone', '22023');
-      if (!isMember(pl.conversation_id, me)) throw fail('You are not in this chat', '42501');
-      if (pollClosed(pl)) throw fail('This poll is closed', '22023');
       const raw = p_picks || [];
+      // at most 10 picks, as a plain list: refused before anything is looked up
+      if (raw.length > 10 || raw.some(Array.isArray)) throw fail('Pick one of the poll\'s answers', '22023');
+      const pl = pollOf(p_poll);
+      // a poll that does not exist and one in a group you are not in get the same answer
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
+      if (pollClosed(pl)) throw fail('This poll is closed', '22023');
       if (raw.some((x) => x === null || !pl.options.some((o) => o.idx === x))) throw fail('Pick one of the poll\'s answers', '22023');
       const picks = [...new Set(raw)].sort((a, b) => a - b);
       const cant = !!p_cant;
@@ -1205,8 +1223,7 @@
     poll_results(me, { p_poll }) {
       requireMember(me);
       const pl = pollOf(p_poll);
-      if (!pl) throw fail('That poll is gone', '22023');
-      if (!isMember(pl.conversation_id, me)) throw fail('You are not in this chat', '42501');
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
       const lead = rankIn(pl.conversation_id, me) >= 4;
       const mine = pl.votes.find((v) => v.user_id === me) || null;
       const ev = pl.event_id ? db.chatEvents.find((e) => e.id === pl.event_id) : null;
@@ -1228,8 +1245,7 @@
     close_poll(me, { p_poll }) {
       requireMember(me);
       const pl = pollOf(p_poll);
-      if (!pl) throw fail('That poll is gone', '22023');
-      if (!isMember(pl.conversation_id, me)) throw fail('You are not in this chat', '42501');
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
       if (rankIn(pl.conversation_id, me) < 4) throw fail(db.convos.get(pl.conversation_id)?.is_alliance ? 'Only R5/R4 can close polls' : 'Only the group\'s owner or leaders can close polls', '42501');
       if (pollClosed(pl)) return null;
       pl.closed_at = iso();
@@ -1239,7 +1255,7 @@
     use_poll_time(me, { p_poll, p_idx, p_event = null }) {
       requireMember(me);
       const pl = pollOf(p_poll);
-      if (!pl) throw fail('That poll is gone', '22023');
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
       eventRights(me, pl.conversation_id);
       if (pl.mode !== 'time') throw fail('Only a time vote can set an event\'s time', '22023');
       if (!pollClosed(pl)) throw fail('Close the poll first', '22023');
@@ -1257,8 +1273,8 @@
         if (eventNext({ ...ev, first_at: new Date(first).toISOString() }, now) === null) throw fail('That would end the event — change its day in the event editor', '22023');
         RPC.save_event(me, { p_conversation: pl.conversation_id, p_id: ev.id, p_kind: ev.kind, p_title: ev.title, p_first_at: new Date(first).toISOString(),
           p_every_s: ev.every_s, p_extra_s: ev.extra_s, p_duration_s: ev.duration_s, p_until_at: ev.until_at, p_note: ev.note });
-      }
-      pl.event_id = ev.id;
+        pl.event_id = ev.id;
+      } else if (pl.event_id === null) pl.event_id = ev.id;       // already at that time: only a vote for no event takes it on
       return ev.id;
     },
   });
@@ -1352,7 +1368,12 @@
         if (!wait) return run();
         // like the real database: the answer is as of the moment it was asked, it just arrives late
         const answer = JSON.parse(JSON.stringify(runOrError(() => runRpc(currentUid(), name, args))));
-        return new Promise((r) => setTimeout(() => r(answer.error ? { data: null, error: answer.error } : { data: answer.data, error: null }), wait));
+        db.out[name] = (db.out[name] || 0) + 1;
+        db.outPeak[name] = Math.max(db.outPeak[name] || 0, db.out[name]);
+        return new Promise((r) => setTimeout(() => {
+          db.out[name] -= 1;
+          r(answer.error ? { data: null, error: answer.error } : { data: answer.data, error: null });
+        }, wait));
       },
       from: (table) => {
         const q = { filters: [] };

@@ -17,9 +17,10 @@ export function sheetHead(title, done) {
 /**
  * The message menu. Resolves { action, emoji? } or null.
  * opts: { mine, canPin, canWrite (react), canReply (defaults to canWrite; false for members
- *   of a leaders-only chat), canModDelete, canAnnounce, canUndoAnnounce, canSeeSeen }
+ *   of a leaders-only chat), canModDelete, canAnnounce, canUndoAnnounce, canSeeSeen,
+ *   canDeleteOwn (default true; false for your own poll once you can no longer start polls there) }
  */
-export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModDelete = false, canAnnounce = false, canUndoAnnounce = false, canSeeSeen = false }) {
+export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModDelete = false, canAnnounce = false, canUndoAnnounce = false, canSeeSeen = false, canDeleteOwn = true }) {
   return app.openSheet((done) => {
     const myEmoji = (m.reactions || []).find((r) => r.me)?.e || null;
     const bar = h('div', { class: 'cm-react-bar', role: 'group', 'aria-label': 'React' },
@@ -40,7 +41,7 @@ export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModD
       canUndoAnnounce ? item('📣', 'Undo announcement', 'unannounce') : null,
       canSeeSeen ? item('👁', 'Seen by…', 'seen') : null,
       has ? item('👀', 'See who reacted', 'reactors') : null,
-      mine ? item('🗑', 'Delete for everyone', 'delete', 'danger') : null,
+      mine && canDeleteOwn ? item('🗑', 'Delete for everyone', 'delete', 'danger') : null,
       !mine && canModDelete ? item('🗑', 'Delete (as leader)', 'delete', 'danger') : null,
       !mine ? item('⚑', 'Report to the admins', 'report') : null,
     ];
