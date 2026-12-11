@@ -35,7 +35,7 @@ async function open(opts, el = null) {
  * chat login; after that it follows the 'frostline:chat-state' event that chat-ui.js
  * sends once it knows more (signed in as …, waiting, admin, alliances with their counts
  * for you — new announcements included — "a new announcement" and requests waiting). */
-const SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info', 'events']);
+const SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info', 'events', 'gifts']);
 const rowOf = (go) => document.querySelector(`#drawer-sections [data-chat-go="${go}"]`);
 const count = (n) => (n > 99 ? '99+' : String(n));
 const num = (n) => (typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0);
@@ -113,6 +113,19 @@ function paintMenu(d = {}) {
     const n = member ? num(d.friendRequests) : 0;
     fr.textContent = count(n);
     fr.hidden = !n;
+  }
+
+  // 🎁 gift codes still to redeem (Wave 4 step 5): a quiet grey row with a grey count — never a red
+  // badge — "9+" from 9 (the database counts at most 9 per group)
+  const gifts = rowOf('gifts');
+  if (gifts) {
+    const n = member ? num(d.gifts) : 0;
+    gifts.hidden = !n;
+    const c = gifts.querySelector('.drawer-row-count');
+    if (c) c.textContent = n >= 9 ? '9+' : String(n);
+    const w = gifts.querySelector('[data-gift-words]');
+    if (w) w.textContent = n === 1 ? ' code to redeem' : ' codes to redeem';
+    gifts.setAttribute('aria-label', n ? `Gift codes: ${n >= 9 ? '9 or more' : n} to redeem` : 'Gift codes');
   }
 
   const box = document.getElementById('drawer-chat-alliances');

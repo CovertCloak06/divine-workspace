@@ -894,3 +894,57 @@ button.pl-opt:focus-visible { outline: 2px solid var(--c-accent-2); outline-offs
 /* "Use this time" */
 .pl-use-line { margin: 0; font-weight: 800; color: #fff; }
 .pl-use-event span { overflow-wrap: anywhere; }
+
+/* ---------- wos133 — Wave 4 step 5: gift codes (the card, the editor, the ☰ sheet and row) ---------- */
+.gf-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.gf-card.is-plain { display: block; }
+.gf-head { font-size: 12px; font-weight: 800; color: var(--c-accent-2); }
+.gf-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.gf-code {
+  display: inline-block; max-width: 100%; padding: 6px 12px; border-radius: 999px; background: #0a1628;
+  border: 1.5px dashed rgba(255, 209, 102, 0.65); color: #ffe9a8; font: 700 17px/1.25 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: 0.04em; overflow-wrap: anywhere; -webkit-user-select: all; user-select: all;
+}
+.gf-note { margin: 0; font-size: 14px; color: #f2f8ff; overflow-wrap: anywhere; white-space: pre-wrap; }
+.gf-ends, .gf-loading, .gf-error { margin: 0; font-size: 12.5px; color: #cfe2f5; overflow-wrap: anywhere; }
+.gf-advice { margin: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.gf-adv { padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 800; background: rgba(124, 196, 240, 0.14); color: #cfe2f5; overflow-wrap: anywhere; }
+.gf-adv.is-got { background: rgba(110, 231, 183, 0.16); color: #6ee7b7; }
+.gf-adv.is-failed, .gf-adv.is-spelling { background: rgba(255, 209, 102, 0.16); color: #ffd166; }
+.gf-adv.is-ended, .gf-adv.is-old { background: rgba(157, 180, 204, 0.16); color: #c7d6e6; }
+.gf-state { margin: 0; font-size: 13px; font-weight: 800; color: var(--c-dim); }
+.cm-msg.mine .gf-state.is-none { color: #cfe6ff; }
+.gf-state.is-got { color: #6ee7b7; }
+.gf-state.is-failed { color: #ffc2c4; }
+.gf-marks, .gf-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.gf-marks .chat-btn, .gf-actions .chat-btn, .gf-hidden-row .chat-btn, .gf-copy { min-height: 36px; padding: 5px 10px; font-size: 12.5px; }
+.gf-mark-btn.is-got[aria-pressed="true"] { background: #1f7a55; border-color: #1f7a55; color: #fff; }
+.gf-mark-btn.is-failed[aria-pressed="true"] { background: #8a2f33; border-color: #8a2f33; color: #fff; }
+.gf-reasons .chat-choice { min-height: 34px; padding: 4px 10px; font-size: 12.5px; }
+.gf-official { align-self: flex-start; padding: 6px 0; color: var(--c-accent-2); font-weight: 800; font-size: 13.5px; text-decoration: underline; }
+.cm-msg.mine .gf-official { color: #e6f3ff; }
+.gf-how { margin: 0; padding-left: 18px; font-size: 12.5px; color: #cfe2f5; overflow-wrap: anywhere; }
+.gf-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.gf-hidden-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--c-dim); font-size: 13px; }
+.cm-msg.mine .gf-hidden-text { color: #cfe6ff; }
+.gf-code-mini { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+/* the message box: four round buttons and the text box fit a 320px phone */
+.cm-composer .cm-input { min-width: 0; }
+@media (max-width: 359px) {
+  .cm-composer { gap: 6px; padding-left: 8px; padding-right: 8px; }
+  .cm-composer .cm-art-btn { width: 40px; height: 40px; font-size: 18px; }
+}
+/* the editor */
+.gf-edit { display: flex; flex-direction: column; gap: 8px; }
+.gf-edit .chat-hint, .gf-edit .chat-error { margin: 0; }
+.gf-code-input { font-family: 'JetBrains Mono', ui-monospace, monospace; letter-spacing: 0.04em; }
+/* the ☰ "Gift codes" sheet */
+.gf-sheet-count, .gf-sheet-how { margin: 0; }
+.gf-sheet-count { font-weight: 800; color: #f2f8ff; }
+.gf-sheet-list { display: flex; flex-direction: column; gap: 10px; }
+.gf-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px; border-radius: 12px; background: var(--c-raise); border: 1px solid var(--c-line); }
+.gf-item-where { margin: 0; font-size: 12px; font-weight: 800; color: var(--c-dim); overflow-wrap: anywhere; }
+/* the ☰ row: quiet grey, its count grey too (never a red badge) */
+.drawer-row.drawer-row-quiet { color: rgba(207, 225, 245, 0.72); }
+.drawer-row-quiet .drawer-row-ico { background: rgba(157, 180, 204, 0.12); }
+.drawer-row-quiet .drawer-row-label .drawer-row-count { display: inline-block; vertical-align: 1px; margin-right: 2px; }

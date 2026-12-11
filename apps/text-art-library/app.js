@@ -2822,7 +2822,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos132';
+const APP_VERSION = 'wos133';
 
 function captureFeedbackContext() {
   let editorState = 'locked';

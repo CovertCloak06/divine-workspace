@@ -21,8 +21,8 @@
   <!-- wos106: Noto JP/KR/Tibetan/Symbols-2 removed — they rendered glyphs the
        WoS game font can't, making broken art look fine in-app. -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="style.css?v=wos132">
-  <link rel="stylesheet" href="chat/chat.css?v=wos132">
+  <link rel="stylesheet" href="style.css?v=wos133">
+  <link rel="stylesheet" href="chat/chat.css?v=wos133">
   <script>
     /* wos89 — AUTO-UPDATE self-heal. The PWA service worker can keep serving an
        old build (esp. on iOS / an installed app resumed from memory), so a new
@@ -1387,6 +1387,8 @@
         </button>
         <!-- your alliance(s), and for R5/R4 its requests (built by chat/boot.js) -->
         <div class="drawer-chat-alliances" id="drawer-chat-alliances"></div>
+        <!-- wos133: gift codes still to redeem in my groups (a quiet grey row; chat/boot.js shows it and sets the count) -->
+        <button type="button" class="drawer-row drawer-row-quiet" data-chat-go="gifts" hidden><span class="drawer-row-ico" aria-hidden="true">🎁</span><span class="drawer-row-text"><span class="drawer-row-label"><span class="drawer-row-count">0</span><span data-gift-words> codes to redeem</span></span><span class="drawer-row-sub">Gift codes shared in your groups</span></span></button>
         <button type="button" class="drawer-row" data-chat-go="new" hidden><span class="drawer-row-ico" aria-hidden="true">✎</span><span class="drawer-row-text"><span class="drawer-row-label">New chat</span><span class="drawer-row-sub">A friend or a group</span></span></button>
         <button type="button" class="drawer-row" data-chat-go="friends" hidden><span class="drawer-row-ico" aria-hidden="true">👥</span><span class="drawer-row-text"><span class="drawer-row-label">Friends</span></span><span class="chat-badge drawer-row-badge" hidden>0</span></button>
         <button type="button" class="drawer-row" data-chat-go="code" hidden><span class="drawer-row-ico" aria-hidden="true">🎟</span><span class="drawer-row-text"><span class="drawer-row-label">I have a code</span><span class="drawer-row-sub">Invite code or alliance join link</span></span></button>
@@ -1995,9 +1997,9 @@
   </script>
   <script src="art.js?v=ds7r2"></script>
   <script src="palette-data.js?v=wos6"></script>
-  <script src="app.js?v=wos132"></script>
-  <script type="module" src="chat/boot.js?v=wos132"></script>
-  <script type="module" src="tools/tools-boot.js?v=wos132"></script>
+  <script src="app.js?v=wos133"></script>
+  <script type="module" src="chat/boot.js?v=wos133"></script>
+  <script type="module" src="tools/tools-boot.js?v=wos133"></script>
   <script>
     /* PWA: register the service worker so the app is installable and runs
        offline. Only on production-like origins (https or localhost). */

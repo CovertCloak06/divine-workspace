@@ -17,9 +17,10 @@ export function sheetHead(title, done) {
 /**
  * The message menu. Resolves { action, emoji? } or null.
  * opts: { mine, canPin, canWrite (react), canReply (defaults to canWrite; false for members
- *   of a leaders-only chat), canModDelete, canAnnounce, canUndoAnnounce, canSeeSeen }
+ *   of a leaders-only chat), canModDelete, canAnnounce, canUndoAnnounce, canSeeSeen,
+ *   canGift ("Share a gift code" — my own text message, in a group with gift codes) }
  */
-export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModDelete = false, canAnnounce = false, canUndoAnnounce = false, canSeeSeen = false }) {
+export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModDelete = false, canAnnounce = false, canUndoAnnounce = false, canSeeSeen = false, canGift = false }) {
   return app.openSheet((done) => {
     const myEmoji = (m.reactions || []).find((r) => r.me)?.e || null;
     const bar = h('div', { class: 'cm-react-bar', role: 'group', 'aria-label': 'React' },
@@ -35,6 +36,7 @@ export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModD
       (canReply ?? canWrite) ? item('↩', 'Reply', 'reply') : null,
       m.art_text ? item('📋', 'Copy for WoS', 'copyArt') : null,
       m.body ? item('📄', 'Copy text', 'copy') : null,
+      canGift ? item('🎁', 'Share a gift code', 'gift') : null,
       canPin ? item('📌', m.pinned_at ? 'Unpin' : 'Pin to the top of the chat', m.pinned_at ? 'unpin' : 'pin') : null,
       canAnnounce ? item('📣', 'Announce', 'announce') : null,
       canUndoAnnounce ? item('📣', 'Undo announcement', 'unannounce') : null,
