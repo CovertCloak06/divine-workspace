@@ -243,24 +243,13 @@ Only 18+ art stays behind the same birth-year check.
   - **Chat messages carry the art text in the API response.** `get_messages`, pins and
     announcements return `art_text` and `art_title` to every member of the chat; only the screen
     covers them. (Fixing that needs a database change, which wos135 does not make.)
-  - **`backups/` is published with the site and includes 18+ art.** `netlify.toml` publishes the
-    whole folder (`publish = "."`), so `backups/library-latest.json` and the monthly snapshots
-    (written by `.github/workflows/frostline-backup.yml`) can be downloaded by anyone who knows the
-    path — every piece, 18+ included. The site does not need them (they are for restoring Blobs), so
-    excluding them from the published site is recommended. **Not changed in wos135** (deploy config);
-    the proposed change for `netlify.toml` is:
-
-    ```toml
-    # Library snapshots are for the GitHub backup job only — never serve them.
-    [[redirects]]
-      from = "/backups/*"
-      to = "/404.html"
-      status = 404
-      force = true
-    ```
-
-    (`force = true` makes the rule win even though the files exist.) The snapshots are also in the
-    git repository, so they are only private if the repository is.
+  - **`backups/` is no longer served by the site.** `netlify.toml` publishes the whole folder
+    (`publish = "."`), so the library snapshots in `backups/` (written by
+    `.github/workflows/frostline-backup.yml`, every piece, 18+ included) used to be downloadable by
+    anyone who knew the path. The site never needs them (they are for restoring Blobs), so wos135 adds
+    a `[[redirects]]` rule in `netlify.toml` that answers `/backups/*` with a 404 (`force = true` makes
+    the rule win even though the files exist). The snapshots are still in the git repository, so they
+    are only private if the repository is.
 - **Going live:** deploy the files (no database or Blobs change, nothing to migrate). Until the
   curator sorts the art, a visitor who has not confirmed sees **no art** — just the quiet row (and
   "All the art here is 18+ for now. Tap Show 18+ art to see it."); everyone who confirmed before
