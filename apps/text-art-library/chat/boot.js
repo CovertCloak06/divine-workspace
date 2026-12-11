@@ -2,7 +2,7 @@
 // (☰) — the card, and the chat rows under it — and "Send to a friend" in the picture view.
 // The chat itself and the Supabase library load only when someone opens chat — or quietly
 // in the background for a member already signed in on this device, so the counts can show.
-import { hasSavedSession } from './chat-api.js';
+import { hasSavedSession, hasPushOptIn } from './chat-api.js';
 
 const btn = document.getElementById('btn-chat');
 let uiPromise = null;
@@ -175,9 +175,33 @@ let joinCode = null;
 try { joinCode = sessionStorage.getItem('frostline:join'); } catch { /* blocked */ }
 if (joinCode && /^[A-Z0-9]{8}$/.test(joinCode)) open({ join: joinCode });
 
+// A phone reminder that was tapped opens Frostline at #chat-events=<group> (sw.js builds that
+// address itself). Read it when the page loads AND when the site was already open: take it out
+// of the address bar, keep it in this tab until chat has opened, then show that group's Events
+// (after signing in, if this phone is signed out).
+const EVENTS_KEY = 'frostline:open-events';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function takeEventsHash() {
+  const m = /(?:^#|[#&])chat-events=([0-9a-f-]{36})(?:&|$)/.exec(location.hash || '');
+  if (!m) return null;
+  try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* old browser */ }
+  if (!UUID.test(m[1])) return null;
+  try { sessionStorage.setItem(EVENTS_KEY, m[1]); } catch { /* blocked */ }
+  return m[1];
+}
+function openEvents(id) {
+  if (!UUID.test(id || '')) return;
+  open({ screen: 'events', id }).finally(() => { try { sessionStorage.removeItem(EVENTS_KEY); } catch { /* blocked */ } });
+}
+let eventsId = takeEventsHash();
+if (!eventsId) { try { eventsId = sessionStorage.getItem(EVENTS_KEY); } catch { /* blocked */ } }
+if (eventsId && !joinCode) openEvents(eventsId);
+
 // A join link opened while the site is already open in this tab only changes the #…:
 // take the code out of the address bar the same way, then open it.
 window.addEventListener('hashchange', () => {
+  const ev = takeEventsHash();
+  if (ev) { openEvents(ev); return; }
   const m = /(?:^#|[#&])join=([A-Za-z0-9-]{8,9})/.exec(location.hash || '');
   if (!m) return;
   try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* old browser */ }
@@ -186,6 +210,29 @@ window.addEventListener('hashchange', () => {
   try { sessionStorage.setItem('frostline:join', code); } catch { /* blocked */ }
   open({ join: code });
 });
+
+// The service worker (sw.js) talks to an open Frostline: a reminder arrived while it was on
+// screen (it came without a sound; show it here), or a reminder was tapped (open its Events).
+// Only the fields it checks are used, and only as text.
+if (navigator.serviceWorker?.addEventListener) {
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    const d = e.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'frostline-open-events') { if (UUID.test(d.c || '')) openEvents(d.c); return; }
+    if (d.type === 'frostline-reminder' && typeof d.title === 'string' && typeof d.body === 'string') {
+      const msg = `🔔 ${d.title.slice(0, 120)} — ${d.body.slice(0, 60)}`;
+      if (uiPromise) uiPromise.then((c) => c.toast(msg, 6000)).catch(() => {});
+      else window.FrostlineHost?.toast?.(msg, 6000);
+    }
+  });
+  try { navigator.serviceWorker.startMessages?.(); } catch { /* not needed there */ }
+}
+
+// Reminders were turned on in this browser, but nobody is signed in any more (the login ran out
+// while Frostline was closed): this phone stops getting them, without loading chat.
+if (!hasSavedSession() && hasPushOptIn()) {
+  import('./chat-push.js').then((m) => m.forgetThisPhone(null, { forced: true })).catch(() => {});
+}
 
 if (hasSavedSession()) {
   const start = () => loadUi().then((chat) => chat.startBackground()).catch(() => {});

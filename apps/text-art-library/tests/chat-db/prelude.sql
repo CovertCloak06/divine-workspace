@@ -46,3 +46,32 @@ alter default privileges in schema public grant all on functions to anon, authen
 alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
 
 create publication supabase_realtime;
+
+-- pg_cron and pg_net (Wave 4 step 2, phone reminders) are not in a plain Postgres. These
+-- stand-ins have the same names and arguments and only RECORD each call, so the tests can see
+-- which jobs the migration scheduled and whether push_tick() asked for an HTTP call. (A test
+-- server that does offer pg_cron / pg_net is fine too: the migration does not create an
+-- extension whose schema already exists.)
+create schema cron;
+create table cron.calls (id bigserial primary key, fn text not null, args jsonb not null, at timestamptz not null default clock_timestamp());
+create table cron.job_run_details (runid bigserial primary key, jobid bigint, status text, end_time timestamptz);
+create function cron.schedule(job_name text, schedule text, command text) returns bigint language sql as $$
+  insert into cron.calls (fn, args) values ('schedule', jsonb_build_object('job_name', job_name, 'schedule', schedule, 'command', command))
+  returning id;
+$$;
+create function cron.unschedule(job_name text) returns boolean language sql as $$
+  insert into cron.calls (fn, args) values ('unschedule', jsonb_build_object('job_name', job_name)) returning true;
+$$;
+
+create schema net;
+create table net.calls (id bigserial primary key, url text, body jsonb, params jsonb, headers jsonb, timeout_milliseconds int,
+                        at timestamptz not null default clock_timestamp());
+create function net.http_post(url text, body jsonb default '{}'::jsonb, params jsonb default '{}'::jsonb,
+                              headers jsonb default '{"Content-Type": "application/json"}'::jsonb,
+                              timeout_milliseconds int default 5000) returns bigint language sql as $$
+  insert into net.calls (url, body, params, headers, timeout_milliseconds) values (url, body, params, headers, timeout_milliseconds)
+  returning id;
+$$;
+-- (Supabase lets anon / authenticated / service_role use the net schema; the reminders migration
+-- takes that away from anon and authenticated — the tests check it does)
+grant usage on schema net, cron to anon, authenticated, service_role;

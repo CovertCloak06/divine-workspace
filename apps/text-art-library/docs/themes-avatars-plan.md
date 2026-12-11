@@ -1,0 +1,40 @@
+# Personal themes and avatars — decisions so far
+
+Owner request (2026-12-10): each person can pick their own look for Frostline, apart from
+the stock WoS-style look, and pick their own avatar.
+
+## Decided
+
+| Question | Answer |
+|---|---|
+| When | **After all of Wave 4** (events, reminders, calculator, polls, gift codes, activity chart) |
+| Avatars | **Built-in set first**: Frostline-drawn avatars (original icons and text-art faces, with a colour and a frame). No uploads, nothing to moderate. Photo upload can come later. No game art. |
+| Sync | **Synced for signed-in members**: a member's theme and avatar are saved to their chat account and follow them to every device. Visitors (no account) keep a per-device theme. |
+| How much each person can change | **Option A plus text size** (owner, 2026-12-11) — see below |
+
+## Themes: option A plus text size
+
+- A "My look" screen in ☰ with about 6–8 ready-made looks: Frostline (today's WoS style,
+  the default), Frostfire, Aurora, Monochrome, plus new ones (e.g. Midnight, Light, and an
+  extra-readable high-contrast look).
+- Two colour pickers: **Accent** (buttons, top bar) and **Background**.
+- Text colour is chosen automatically so it stays readable; a pick that would make text
+  hard to read is nudged to the nearest readable colour.
+- **Text size**: smaller / normal / larger.
+- Live preview, and "Reset to Frostline default" always works.
+- Not now (option C, can be added later under "More options"): separate card / title bar /
+  search bar / bubble colours, card roundness, button thickness.
+
+## What exists today (starting point)
+
+- `index.html` already has a theme engine used by the editor to set the site-wide look
+  (`window.FROSTLINE_TWEAKS`): 4 moods (arctic = the stock WoS look, frostfire, aurora,
+  monochrome), accent colour, page and card colours, title/search bar colours, card
+  roundness and button "chunkiness". A personal theme would reuse it, layered on top of
+  the site default.
+- Many colours are still written straight into the stylesheets (about 590 in `style.css`,
+  170 in `chat/chat.css`, 30 in `tools/tools.css`). Those parts would not follow a theme
+  until they are moved onto the shared colour settings — a one-time clean-up needed for
+  either option.
+- Chat avatars today: the first letter of the name on a colour picked from the username
+  (`chat/chat-dom.js` `avatar()`).

@@ -21,8 +21,8 @@
   <!-- wos106: Noto JP/KR/Tibetan/Symbols-2 removed — they rendered glyphs the
        WoS game font can't, making broken art look fine in-app. -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="style.css?v=wos130">
-  <link rel="stylesheet" href="chat/chat.css?v=wos130">
+  <link rel="stylesheet" href="style.css?v=wos131">
+  <link rel="stylesheet" href="chat/chat.css?v=wos131">
   <script>
     /* wos89 — AUTO-UPDATE self-heal. The PWA service worker can keep serving an
        old build (esp. on iOS / an installed app resumed from memory), so a new
@@ -31,7 +31,13 @@
        ?v=) and compares it to version.json fetched fresh from the network. If
        they differ, it drops the service worker + all caches and reloads ONCE
        (sessionStorage-guarded so it can never loop). After this ships, every
-       future update applies itself with no manual cache-clearing. */
+       future update applies itself with no manual cache-clearing.
+       wos131: a service worker that holds this phone's REMINDER subscription is
+       not unregistered at first (that would silently end reminders on every release):
+       it is only told to update; the caches are still cleared and the page reloads.
+       If the old build is STILL running after that reload, it is a stuck worker:
+       the second try drops every service worker anyway (reminders sign up again by
+       themselves on the next open — better than being stuck), and then it stops. */
     (function () {
       try {
         var link = document.querySelector('link[rel="stylesheet"][href*="style.css"]');
@@ -42,14 +48,23 @@
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (v) {
             if (!v || !v.version || v.version === running) return;
-            if (sessionStorage.getItem('fl:heal') === v.version) return; // already tried this build
-            sessionStorage.setItem('fl:heal', v.version);
+            var tried = sessionStorage.getItem('fl:heal') === v.version;
+            if (tried && sessionStorage.getItem('fl:heal2') === v.version) return; // tried both ways: stop
+            var hard = tried; // the gentle try did not help: drop every service worker this time
+            sessionStorage.setItem(hard ? 'fl:heal2' : 'fl:heal', v.version);
             var reload = function () { location.reload(); };
             var p = Promise.resolve();
             if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
               p = p.then(function () {
                 return navigator.serviceWorker.getRegistrations().then(function (rs) {
-                  return Promise.all(rs.map(function (x) { return x.unregister(); }));
+                  return Promise.all(rs.map(function (x) {
+                    if (hard) return x.unregister();
+                    var pm = x.pushManager;
+                    var sub = pm && pm.getSubscription ? pm.getSubscription().catch(function () { return null; }) : Promise.resolve(null);
+                    return sub.then(function (s) {
+                      return s ? Promise.resolve(x.update()).catch(function () {}) : x.unregister();
+                    });
+                  }));
                 });
               });
             }
@@ -1395,6 +1410,7 @@
       <div class="drawer-group" role="group" aria-labelledby="drawer-group-tools">
         <h3 class="drawer-group-label" id="drawer-group-tools">Game tools</h3>
         <button type="button" class="drawer-row" id="drawer-time-btn" data-tool="time" aria-haspopup="dialog"><span class="drawer-row-ico" aria-hidden="true">🕒</span><span class="drawer-row-text"><span class="drawer-row-label">Game time &amp; events</span><span class="drawer-row-sub">UTC, resets, your alliance’s times</span></span></button>
+        <button type="button" class="drawer-row" id="drawer-calc-btn" data-tool="calc" aria-haspopup="dialog"><span class="drawer-row-ico" aria-hidden="true">🧮</span><span class="drawer-row-text"><span class="drawer-row-label">Speedup calculator</span><span class="drawer-row-sub">Training time and speedups</span></span></button>
       </div>
       <section class="drawer-section" data-section="feedback">
         <button class="drawer-section-head" type="button" aria-expanded="false" aria-controls="drawer-section-feedback">
@@ -1979,9 +1995,9 @@
   </script>
   <script src="art.js?v=ds7r2"></script>
   <script src="palette-data.js?v=wos6"></script>
-  <script src="app.js?v=wos130"></script>
-  <script type="module" src="chat/boot.js?v=wos130"></script>
-  <script type="module" src="tools/tools-boot.js?v=wos130"></script>
+  <script src="app.js?v=wos131"></script>
+  <script type="module" src="chat/boot.js?v=wos131"></script>
+  <script type="module" src="tools/tools-boot.js?v=wos131"></script>
   <script>
     /* PWA: register the service worker so the app is installable and runs
        offline. Only on production-like origins (https or localhost). */

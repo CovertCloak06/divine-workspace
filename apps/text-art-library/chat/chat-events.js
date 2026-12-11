@@ -3,6 +3,8 @@
 // calendar; R5/R4 — a group's owner and leaders — also Change and Remove), and the calendar
 // sheet. The editor is in chat-event-edit.js. Every time is "HH:MM UTC · your time"; the
 // game's UTC is the truth, so every screen says leaders set the times and to check the game.
+// Phone reminders (Wave 4 step 2): "Remind me" chips on each card and a "Reminders are off on
+// this phone" banner (chat-reminders.js) — only on a database that has them.
 // Titles and names come from members: always textContent, names in <bdi>.
 import { friendlyError } from './chat-api.js';
 import { h, clear, copyText, rankOf } from './chat-dom.js';
@@ -10,9 +12,10 @@ import { sheetHead } from './chat-sheets.js';
 import { eventEditScreen } from './chat-event-edit.js';
 import { loadEvents, cachedEvents, forgetEvents, eventsMissing } from './chat-event-data.js';
 import {
-  nextStart, fmtUtc, fmtYours, fmtDay, whenLine, inWords, repeatWords, iconOf, icsFor, icsName, wosLine, tzName, DAY,
+  nextStart, fmtUtc, fmtYours, fmtDay, whenLine, inWords, repeatWords, iconOf, icsFor, icsName, wosLine, tzName, DAY, REMIND_MINUTES,
 } from '../tools/wos-time.js';
 import { alarmChips, downloadText, CALENDAR_NOTE } from '../tools/wos-ui.js';
+import { remindersReady, remindersBanner, reminderChips } from './chat-reminders.js';
 
 const CHIP = { chip: 'chat-choice', row: 'chat-choice-row', label: 'chat-field-label' };
 
@@ -58,12 +61,14 @@ export function eventsSection(app, c) {
 
 /* ---------------- the calendar sheet ---------------- */
 function calendarSheet(app, ev) {
-  const chosen = new Set([10]);
+  // the alarms start as my own reminder picks (10 minutes when I have none)
+  const mine = (ev.my_minutes || []).map(Number).filter((m) => REMIND_MINUTES.includes(m));
+  const chosen = new Set(mine.length ? mine : [10]);
   return app.openSheet((done) => ({
     body: [
       sheetHead('Add to calendar', done),
       h('p', { class: 'chat-sheet-preview' }, h('bdi', { text: ev.title }), ` — ${repeatWords(ev)}`),
-      alarmChips(chosen, CHIP),
+      alarmChips(chosen, { ...CHIP, options: REMIND_MINUTES }),
       h('p', { class: 'chat-dim chat-hint', text: CALENDAR_NOTE }),
       h('button', {
         class: 'chat-btn primary wide', type: 'button', text: 'Download calendar file',
@@ -86,6 +91,7 @@ export function eventsScreen(app, { id, returnTo = null }) {
   let timer = null;
   let updaters = [];
   let ask = 0;
+  let banner = null;          // "Reminders are off on this phone" (made once per visit)
 
   const convo = () => app.convos.find((c) => c.id === id) || null;
   const canEdit = () => rankOf(convo()?.my_role) >= 4;
@@ -110,12 +116,14 @@ export function eventsScreen(app, { id, returnTo = null }) {
       canEdit() ? h('button', { class: 'chat-btn small', type: 'button', text: '✎ Change', onclick: () => app.go(eventEditScreen, { id, event: ev }) }) : null,
       canEdit() ? h('button', { class: 'chat-btn small danger', type: 'button', text: '🗑 Remove', onclick: () => remove(ev) }) : null,
     ];
+    const remind = start !== null && remindersReady(rows) ? reminderChips(app, ev) : null;
     return h('section', { class: 'ev-card', dataset: { id: ev.id }, 'aria-label': ev.title },
       h('h3', { class: 'ev-title' }, h('span', { 'aria-hidden': 'true', text: iconOf(ev.kind) }), ' ', h('bdi', { text: ev.title })),
       h('p', { class: 'ev-repeat', text: repeatWords(ev) + (ev.duration_s ? ` · lasts ${Math.round(ev.duration_s / 60)} min` : '') }),
       next,
       ev.note ? h('p', { class: 'ev-note' }, h('bdi', { text: ev.note })) : null,
       ev.updated_by_name ? h('p', { class: 'chat-dim chat-hint' }, 'Set by ', h('bdi', { text: ev.updated_by_name })) : null,
+      remind,
       h('div', { class: 'ev-actions' }, actions));
   }
 
@@ -139,6 +147,10 @@ export function eventsScreen(app, { id, returnTo = null }) {
       h('p', { text: 'All times are game time (UTC) and your time.' }),
       h('p', { class: 'chat-dim', text: `Your time zone: ${tzName()}` }),
       h('p', { class: 'chat-dim', text: 'Times are set by your leaders; check the game.' })));
+    if (remindersReady(rows) && rows.some((ev) => nextStart(ev, Date.now()) !== null)) {
+      if (!banner) banner = remindersBanner(app, () => { banner = null; });
+      wrap.append(banner);
+    }
     if (canEdit()) wrap.append(h('button', { class: 'chat-btn primary', type: 'button', text: '＋ New event', onclick: () => app.go(eventEditScreen, { id }) }));
     if (error && !rows) {
       wrap.append(h('div', { class: 'chat-center' }, h('p', { class: 'chat-error', text: friendlyError(error) }),

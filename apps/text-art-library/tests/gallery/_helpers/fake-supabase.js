@@ -14,7 +14,15 @@
  *                                //   and announce_message, get_announcements, announcement_seen and
  *                                //   set_who_can_write do not exist (PGRST202)
  *     noEvents: true,            // the live database before the events update: group_events, my_events,
- *                                //   save_event and delete_event do not exist (PGRST202)
+ *                                //   save_event and delete_event do not exist (PGRST202); implies noReminders
+ *     noReminders: true,         // the database before the reminders update: push_subscribe, push_unsubscribe,
+ *                                //   my_push_devices, set_event_reminder and push_test do not exist (PGRST202),
+ *                                //   events have no my_minutes, admin_capacity has no push_* numbers
+ *     pushKey: { publicKey, version } | null,  // what chat-push answers to GET (null: 503, not set up);
+ *                                //   sessionStorage '__fakePushKey' (JSON) overrides it, so a test can change the
+ *                                //   keys across a reload
+ * db.fireAuth(event, session) makes Supabase announce an auth event itself (e.g. 'SIGNED_OUT' when a
+ * login runs out).
  *     oldConvoShape: true }      // my_conversations as the live database had it before the
  *                                //   alliance update (no is_alliance / alliance_tag / … fields);
  *                                //   implies noAnnounceShape (that database is older still)
@@ -41,12 +49,22 @@
     log: [],                                               // the group log: { id, conversation_id, actor, action, target, detail, created_at }
     announceHits: {}, writerHits: {},                      // rate limits: user → times (ms) of announces / "who can write" changes
     chatEvents: [], nextEventId: 1, eventHits: {},         // Wave 4 step 1: the group's events (db.events is something else: live notices)
+    pushDevices: [], nextDeviceId: 1, reminders: [], pushQueue: [], nextQueueId: 1, // Wave 4 step 2: phones, picks, the send queue
+    pushHits: { sub: {}, reminder: {}, test: {} }, vapidVersion: 1, kicks: 0,
   };
   window.__fakeChat = db;
   // the database before the announcements update (and the one before alliances, older still)
   const noAnnounce = !!(seed.noAnnounceShape || seed.oldConvoShape);
   const ANNOUNCE_FNS = new Set(['announce_message', 'get_announcements', 'announcement_seen', 'set_who_can_write']);
   const EVENT_FNS = new Set(['group_events', 'my_events', 'save_event', 'delete_event']);
+  const noReminders = !!(seed.noReminders || seed.noEvents);
+  const REMINDER_FNS = new Set(['push_subscribe', 'push_unsubscribe', 'my_push_devices', 'set_event_reminder', 'push_test']);
+  /** Reminders and waiting pushes whose event is gone go too (the foreign keys cascade). */
+  const dropOrphanReminders = () => {
+    const live = new Set(db.chatEvents.map((e) => e.id));
+    db.reminders = db.reminders.filter((r) => live.has(r.event_id));
+    db.pushQueue = db.pushQueue.filter((q) => q.event_id === null || live.has(q.event_id));
+  };
   /** rate_limit() in the database: at most `max` in the last `ms` (a refused try is not counted). */
   const hit = (store, uid, max, ms) => {
     const now = Date.now();
@@ -204,11 +222,16 @@
     const row = db.members.find((m) => m.conversation_id === cid && m.user_id === uid);
     db.members = db.members.filter((m) => !(m.conversation_id === cid && m.user_id === uid));
     if (db.members.length === before) return false;
+    // reminders are for members only: that person's picks and waiting pushes for this group go
+    const groupEvents = new Set(db.chatEvents.filter((e) => e.conversation_id === cid).map((e) => e.id));
+    db.reminders = db.reminders.filter((r) => !(r.user_id === uid && groupEvents.has(r.event_id)));
+    db.pushQueue = db.pushQueue.filter((q) => !(q.user_id === uid && groupEvents.has(q.event_id) && ['queued', 'sending'].includes(q.status)));
     const left = membersOf(cid);
     if (!left.length) {
       db.convos.delete(cid);
       db.messages = db.messages.filter((m) => m.conversation_id !== cid);
       db.chatEvents = db.chatEvents.filter((e) => e.conversation_id !== cid);
+      dropOrphanReminders();
     } else if (row.role === 'owner' && !left.some((m) => m.role === 'owner')) {
       left.sort((a, b) => a.joined_at.localeCompare(b.joined_at) || a.user_id.localeCompare(b.user_id))[0].role = 'owner';
     }
@@ -777,6 +800,13 @@
         members: db.profiles.size, groups: sizes.length, chats: db.convos.size, messages_30d: recent.length,
         deliveries_30d: recent.reduce((n, m) => n + membersOf(m.conversation_id).length, 0), deliveries_limit: 2000000,
         largest_group: sizes.length ? Math.max(...sizes) : 0, last_ping: db.lastPing || null,
+        ...(noReminders ? {} : {
+          push_devices: db.pushDevices.length,
+          push_sent_7d: db.pushQueue.filter((q) => q.status === 'sent').length,
+          push_failed_7d: db.pushQueue.filter((q) => q.status === 'failed').length,
+          push_bad_token_24h: db.pushBadToken || 0,
+          push_dropped_7d: new Set(db.pushQueue.filter((q) => q.status === 'dropped').map((q) => `${q.user_id}|${q.event_id}|${q.occurrence_at}|${q.minutes}`)).size,
+        }),
       }];
     },
     admin_list_members(me) { requireAdmin(me); return [...db.profiles.values()].map((p) => ({ ...p, pending: !!p.pending })); },
@@ -863,7 +893,7 @@
       const now = Date.now();
       return db.chatEvents.filter((e) => e.conversation_id === p_conversation).map((e) => ({ ...eventRow(e, now), updated_by_name: evNames(e, p_conversation) }))
         .sort((a, b) => (a.next_at === null) - (b.next_at === null) || (a.next_at || '').localeCompare(b.next_at || '') || a.id - b.id).slice(0, 20)
-        .map(({ updated_by, ...r }) => ({ id: r.id, kind: r.kind, title: r.title, first_at: r.first_at, every_s: r.every_s, extra_s: r.extra_s, duration_s: r.duration_s, until_at: r.until_at, note: r.note, next_at: r.next_at, updated_at: r.updated_at, updated_by_name: r.updated_by_name }));
+        .map(({ updated_by, ...r }) => ({ id: r.id, kind: r.kind, title: r.title, first_at: r.first_at, every_s: r.every_s, extra_s: r.extra_s, duration_s: r.duration_s, until_at: r.until_at, note: r.note, next_at: r.next_at, updated_at: r.updated_at, updated_by_name: r.updated_by_name, ...myMinutes(me, r.id) }));
     },
     my_events(me) {
       requireMember(me);
@@ -871,7 +901,7 @@
       return db.chatEvents.filter((e) => isMember(e.conversation_id, me)).map((e) => ({ e, r: eventRow(e, now), c: db.convos.get(e.conversation_id) }))
         .filter((x) => x.r.next_at !== null)
         .sort((a, b) => a.r.next_at.localeCompare(b.r.next_at) || a.e.id - b.e.id).slice(0, 50)
-        .map(({ r, c }) => ({ id: r.id, conversation_id: c.id, group_name: c.name, is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag ?? null, kind: r.kind, title: r.title, first_at: r.first_at, every_s: r.every_s, extra_s: r.extra_s, duration_s: r.duration_s, until_at: r.until_at, note: r.note, next_at: r.next_at }));
+        .map(({ r, c }) => ({ id: r.id, conversation_id: c.id, group_name: c.name, is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag ?? null, kind: r.kind, title: r.title, first_at: r.first_at, every_s: r.every_s, extra_s: r.extra_s, duration_s: r.duration_s, until_at: r.until_at, note: r.note, next_at: r.next_at, ...myMinutes(me, r.id) }));
     },
     save_event(me, { p_conversation, p_id = null, p_kind, p_title, p_first_at, p_every_s = null, p_extra_s = [], p_duration_s, p_until_at = null, p_note = null }) {
       eventRights(me, p_conversation);
@@ -915,10 +945,129 @@
       eventRights(me, e.conversation_id);
       eventHit(me);
       db.chatEvents = db.chatEvents.filter((x) => x.id !== p_id);
+      dropOrphanReminders();
       logAction(e.conversation_id, me, 'event', null, `Removed: ${e.title}`);
     },
   });
   db.eventNext = (e, after, dur) => eventNext(e, after, dur);
+
+  /* ---------- phone reminders (Wave 4 step 2: supabase/migrations/20261214000000_chat_reminders.sql) ---------- */
+  /** my_minutes on group_events / my_events (none on the database before the update). */
+  function myMinutes(me, eventId) {
+    if (noReminders) return {};
+    const r = db.reminders.find((x) => x.user_id === me && x.event_id === eventId);
+    return { my_minutes: r ? r.minutes.slice() : null };
+  }
+  /** chat_push_endpoint_ok — the same allow-list, character for character. */
+  const PUSH_ENDPOINT = new RegExp('^https://(fcm\\.googleapis\\.com|updates\\.push\\.services\\.mozilla\\.com|([a-z0-9-]+\\.)+push\\.apple\\.com|([a-z0-9-]+\\.)+notify\\.windows\\.com)/[A-Za-z0-9._~%/+=:-]+(\\?[A-Za-z0-9._~%/+=:&-]+)?$');
+  db.pushEndpointOk = (e) => typeof e === 'string' && e.length <= 1000 && PUSH_ENDPOINT.test(e);
+  /** sha256 as hex, written out (the database's sha256; the fake's functions answer at once). */
+  function sha256Hex(text) {
+    const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+      0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+    const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    const msg = new TextEncoder().encode(String(text));
+    const total = Math.ceil((msg.length + 9) / 64) * 64;
+    const buf = new Uint8Array(total);
+    buf.set(msg);
+    buf[msg.length] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(total - 4, (msg.length * 8) >>> 0);
+    dv.setUint32(total - 8, Math.floor(msg.length / 0x20000000));
+    const W = new Uint32Array(64);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let o = 0; o < total; o += 64) {
+      for (let i = 0; i < 16; i++) W[i] = dv.getUint32(o + i * 4);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+        const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+        W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+      }
+      let [a, b, c, d, e, f, g, h] = H;
+      for (let i = 0; i < 64; i++) {
+        const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + W[i]) >>> 0;
+        const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] += a; H[1] += b; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+    }
+    return [...H].map((x) => x.toString(16).padStart(8, '0')).join('');
+  }
+  db.sha256Hex = sha256Hex;
+  Object.assign(RPC, {
+    push_subscribe(me, { p_endpoint, p_p256dh, p_auth, p_key_version = 1, p_platform = null, p_old_endpoint = null }) {
+      requireMember(me);
+      if (!db.pushEndpointOk(p_endpoint)) throw fail('Reminders don\'t work in this browser yet — try Chrome', '22023');
+      if (!/^[A-Za-z0-9_-]{87}$/.test(p_p256dh || '') || !/^[A-Za-z0-9_-]{22}$/.test(p_auth || '')) throw fail('This phone sent a broken reminder key — turn reminders off and on again', '22023');
+      if (!(Number.isInteger(p_key_version) && p_key_version >= 1 && p_key_version <= 32767)) throw fail('This copy of Frostline is out of date — reload the page and try again', '22023');
+      if (!hit(db.pushHits.sub, me, 20, 3600000)) throw fail('Too many tries — wait an hour and try again', '54000');
+      const platform = ['android', 'ios', 'desktop', 'other'].includes(p_platform) ? p_platform : null;
+      if (p_old_endpoint && p_old_endpoint !== p_endpoint) db.pushDevices = db.pushDevices.filter((d) => !(d.endpoint === p_old_endpoint && d.user_id === me));
+      const d = db.pushDevices.find((x) => x.endpoint === p_endpoint);
+      if (d) {
+        if (d.user_id !== me) {
+        // the same browser always shows the same keys; anything else is not this phone
+        if (d.p256dh !== p_p256dh || d.auth !== p_auth) throw fail('This phone gets reminders for another account — turn them off there first', '42501');
+        db.pushQueue = db.pushQueue.filter((q) => q.device_id !== d.id);
+        d.created_at = iso();
+      }
+        Object.assign(d, { user_id: me, p256dh: p_p256dh, auth: p_auth, key_version: p_key_version, platform, fail_count: 0 });
+      } else {
+        db.pushDevices.push({ id: db.nextDeviceId++, user_id: me, endpoint: p_endpoint, p256dh: p_p256dh, auth: p_auth, key_version: p_key_version, platform, created_at: iso(), last_ok_at: null, fail_count: 0 });
+      }
+      // at most 5 phones: the ones used least recently go (never the one signing up now)
+      const drop = db.pushDevices.filter((x) => x.user_id === me && x.endpoint !== p_endpoint)
+        .sort((a, b) => (b.last_ok_at || b.created_at).localeCompare(a.last_ok_at || a.created_at) || b.id - a.id).slice(4);
+      db.pushDevices = db.pushDevices.filter((x) => !drop.includes(x));
+      db.pushQueue = db.pushQueue.filter((q) => db.pushDevices.some((x) => x.id === q.device_id));
+      return drop.length;
+    },
+    push_unsubscribe(me, { p_endpoint }) {
+      requireAccount(me);
+      const gone = db.pushDevices.filter((d) => d.endpoint === p_endpoint && d.user_id === me).map((d) => d.id);
+      db.pushDevices = db.pushDevices.filter((d) => !gone.includes(d.id));
+      db.pushQueue = db.pushQueue.filter((q) => !gone.includes(q.device_id));
+    },
+    my_push_devices(me) {
+      requireMember(me);
+      return db.pushDevices.filter((d) => d.user_id === me)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
+        .map((d) => ({ id: d.id, platform: d.platform, created_at: d.created_at, last_ok_at: d.last_ok_at, key_version: d.key_version, endpoint_hash: sha256Hex(d.endpoint) }));
+    },
+    set_event_reminder(me, { p_event, p_minutes }) {
+      requireMember(me);
+      const e = db.chatEvents.find((x) => x.id === p_event);
+      if (!e) throw fail('That event is gone', '22023');
+      if (!isMember(e.conversation_id, me)) throw fail('You are not in this chat', '42501');
+      const list = p_minutes || [];
+      if (list.some((x) => x === null || ![60, 30, 10, 0].includes(x))) throw fail('Pick when to be reminded', '22023');
+      const want = [...new Set(list)].sort((a, b) => b - a);
+      const old = db.reminders.find((r) => r.user_id === me && r.event_id === p_event);
+      if (JSON.stringify(want) === JSON.stringify(old ? old.minutes : [])) return null;
+      if (!hit(db.pushHits.reminder, me, 60, 3600000)) throw fail('Up to 60 reminder changes an hour — try again later', '54000');
+      if (!want.length) db.reminders = db.reminders.filter((r) => r !== old);
+      else if (old) old.minutes = want;
+      else {
+        if (db.reminders.filter((r) => r.user_id === me).length >= 100) throw fail('You can have reminders on up to 100 events', '54000');
+        db.reminders.push({ user_id: me, event_id: p_event, minutes: want });
+      }
+      db.pushQueue = db.pushQueue.filter((q) => !(q.user_id === me && q.event_id === p_event && q.status === 'queued' && !want.includes(q.minutes)));
+      return null;
+    },
+    push_test(me) {
+      requireMember(me);
+      const mine = db.pushDevices.filter((d) => d.user_id === me && d.key_version === db.vapidVersion);
+      if (!mine.length) throw fail('Turn on reminders on this phone first', '22023');
+      if (!hit(db.pushHits.test, me, 5, 3600000)) throw fail('You can send 5 tests an hour — try again later', '54000');
+      for (const d of mine) db.pushQueue.push({ id: db.nextQueueId++, user_id: me, device_id: d.id, kind: 'test', event_id: null, occurrence_at: null, minutes: null, due_at: iso(), status: 'queued', created_at: iso() });
+      db.kicks += 1;
+      return null;
+    },
+  });
 
   function runOrError(fn) {
     try { return { data: fn() ?? null, error: null }; } catch (e) { return { data: null, error: { message: e.message, code: e.code, details: null, hint: null } }; }
@@ -928,7 +1077,7 @@
     db.calls.push({ uid, name, args });
     const injected = db.failNext.get(name);
     if (injected) { db.failNext.delete(name); throw fail(injected.message, injected.code || 'P0001'); }
-    const fn = (noAnnounce && ANNOUNCE_FNS.has(name)) || (seed.noEvents && EVENT_FNS.has(name)) ? null : RPC[name];
+    const fn = (noAnnounce && ANNOUNCE_FNS.has(name)) || (seed.noEvents && EVENT_FNS.has(name)) || (noReminders && REMINDER_FNS.has(name)) ? null : RPC[name];
     if (!fn) throw fail(`Could not find the function public.${name}`, 'PGRST202');
     if (!uid) throw fail(`permission denied for function ${name}`, '42501');
     return fn(uid, args || {});
@@ -945,6 +1094,7 @@
   db.befriend = (u1, u2) => { const a = db.as(u1); const b = db.as(u2); a.rpc('send_friend_request', { p_username: u2 }); b.rpc('respond_friend_request', { p_user: a.id, p_accept: true }); };
   db.setLive = (on) => { db.live = !!on; for (const ch of db.channels) ch._status(); };
   db.idOf = (username) => profileByName(username)?.id ?? null;
+  db.fireAuth = (event, session = null) => { for (const f of db.authFires || []) f(event, session); };
 
   /* ---------- the client (the parts of supabase-js the chat uses) ---------- */
   function createClient(_url, _key, opts = {}) {
@@ -952,6 +1102,10 @@
     const listeners = new Set();
     const readSession = () => { try { return JSON.parse(localStorage.getItem(storageKey) || 'null'); } catch { return null; } };
     const fire = (event, session) => { for (const cb of listeners) { try { cb(event, session); } catch (e) { console.error(e); } } };
+    (db.authFires = db.authFires || new Set()).add((event, session) => {
+      if (event === 'SIGNED_OUT') localStorage.removeItem(storageKey);   // (as supabase-js does when a login runs out)
+      fire(event, session);
+    });
     const currentUid = () => {
       const s = readSession();
       if (!s || db.revoked.has(s.access_token) || !db.users.has(s.user.id)) return null;
@@ -1054,6 +1208,15 @@
   const realFetch = window.fetch.bind(window);
   window.fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : input.url;
+    if (/\/functions\/v1\/chat-push$/.test(url)) {
+      // the phone-reminder sender: phones only GET its public key
+      db.calls.push({ name: 'fn.push-key', method: init.method || 'GET', cache: init.cache || 'default' });
+      let override = null;
+      try { override = JSON.parse(sessionStorage.getItem('__fakePushKey') || 'null'); } catch { override = null; }
+      const key = override || ('pushKey' in seed ? seed.pushKey : { publicKey: `B${'A'.repeat(86)}`, version: 1 });
+      if (!key) return new Response(JSON.stringify({ error: 'Reminders are not set up yet' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify(key), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     if (!/\/functions\/v1\/chat-account$/.test(url)) return realFetch(input, init);
     const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
     const body = JSON.parse(init.body || '{}');
@@ -1116,6 +1279,9 @@
     }
     if (body.action === 'remove_member') {
       for (const m of db.members.filter((x) => x.user_id === target)) removeMembership(m.conversation_id, target);
+      db.pushDevices = db.pushDevices.filter((d) => d.user_id !== target);
+      db.reminders = db.reminders.filter((r) => r.user_id !== target);
+      db.pushQueue = db.pushQueue.filter((q) => q.user_id !== target);
       db.friendships = db.friendships.filter((f) => f.a !== target && f.b !== target);
       db.blocks = db.blocks.filter((b) => b.blocker !== target && b.blocked !== target);
       // like the foreign keys (on delete set null): nothing is renumbered, no signal goes out
@@ -1135,7 +1301,7 @@
   // seed.persist: keep the backend across page reloads in this tab ("the phone closed the app")
   const PERSIST = '__fakeChatDb';
   const MAPS = ['users', 'profiles', 'invites', 'convos'];
-  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log', 'joinRequests', 'chatEvents'];
+  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log', 'joinRequests', 'chatEvents', 'pushDevices', 'reminders', 'pushQueue'];
   let saved = null;
   if (seed.persist) {
     try { saved = JSON.parse(sessionStorage.getItem(PERSIST) || 'null'); } catch { saved = null; }

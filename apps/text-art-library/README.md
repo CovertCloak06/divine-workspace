@@ -155,7 +155,7 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123 → wos130)
+## Chat (wos123 → wos131)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
@@ -225,7 +225,10 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   member ranks and the group log), `20261210010000_chat_wave1_fixes.sql` (the Wave 1 review fixes),
   `20261210020000_chat_alliances.sql` (Wave 2 step 2: alliances, join links, waiting accounts,
   approvals), `20261210030000_chat_alliance_fixes.sql` (the step 2 review fixes) and
-  `20261211000000_chat_announcements.sql` (Wave 2 step 3: announcements, below). Apply them in order
+  `20261211000000_chat_announcements.sql` (Wave 2 step 3: announcements, below),
+  `20261213000000_chat_events.sql` (Wave 4 step 1: events), `20261214000000_chat_reminders.sql`
+  (Wave 4 step 2: phone reminders) and `20261214100000_chat_push_keys.sql` (the reminder keys kept in the
+  database) — then deploy the `chat-push` Edge Function, below. Apply them in order
   (Supabase dashboard → SQL, or the CLI), each file as ONE request (the dashboard runs it as one
   transaction), **always before** deploying the browser code that needs them (the old browser code
   keeps working on the new database; the new code does not work on the old one). Then redeploy
@@ -321,6 +324,73 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     top; a row opens the chat Events screen and Back (the "‹ Game time" link, or the phone's Back) returns to
     the tool. The tool's code loads on the first tap (`tools/tools-boot.js` is the only part that loads with
     the gallery). Tests: `tools.test.mjs`, `events.test.mjs`, `wos-time.test.mjs`.
+  - **☰ → Game tools → 🧮 Speedup calculator** (Wave 4 step 3, ships with wos131; no account, no database):
+    a Training tab (batch time, troops per batch, troops wanted, Training + General speedups as steppers →
+    still to wait, troops your speedups can finish, items left over, a suggested item mix and any waste, and an
+    approximate "what if I add a buff") and a Speedups tab (Building / Research / Training / Healing, time left →
+    left after speedups, or "Enough — X wasted"). The last numbers are kept on the phone. Maths in
+    `tools/calc.js` (pure functions), screen in `tools/speedup-calc.js` + `.css`. Tests: `calc.test.mjs`,
+    `speedup-calc.test.mjs`.
+- **Wave 4, step 2 — Phone reminders** (wos131, `20261214000000_chat_reminders.sql` and
+  `20261214100000_chat_push_keys.sql` + the Edge Function
+  `supabase/functions/chat-push`; screens in `chat/chat-reminders.js`, browser plumbing in `chat/chat-push.js`,
+  the notifications themselves in `sw.js`):
+  - **Per phone, opt-in.** Chat account → *Phone reminders* → "🔔 Turn on reminders on this phone" (the browser
+    asks only after that tap), "Send me a test" (5 an hour), "Turn off on this phone", and *Quiet hours (my time)*
+    (reminders still come, without a sound). The Events screen shows "🔕 Reminders are off on this phone — 🔔 Turn
+    on" until this phone is on. In an iPhone Safari tab the button is replaced by "Share → Add to Home Screen, then
+    open Frostline from its icon" (Web Push needs the Home Screen app, iOS 16.4+). Up to 5 phones per person: a 6th
+    turns off the one used least recently, and says so.
+  - **Per event, per person:** "Remind me" chips on each event card — 60 / 30 / 10 min and *When it starts* (0; the
+    owner has not confirmed that one yet: it is the single `0` in `REMIND_MINUTES` in `tools/wos-time.js`, and the
+    database accepts it either way). Nothing is ticked for you. "📅 Add to calendar" starts with your own picks.
+  - **How it is sent:** pg_cron runs `push_tick()` every minute → it queues what is due (once per phone, only for
+    current members, at most 40 reminder pushes an hour per person — the rest are kept as "dropped" and shown as
+    skipped in Admin → Room; a phone signed up after a reminder was queued still gets it before the start) → only
+    then pg_net wakes `chat-push` → which claims a batch (`push_claim`, leased 90 s, each row with a lease number),
+    sends Web Push (web-push 3.6.7 encrypts; one signed VAPID token per push service, reused 6 h), and reports back
+    (`push_settle`, tried 3 times; only under the same lease: 404/410 removes the phone, 429/5xx/no answer — and a
+    signing or encrypting hiccup — try again after Retry-After or 1/2/4/8 min; a phone refused 3 times in a row that
+    never got a reminder is removed). A wrong wake-up token is refused without any database write; `chat-push`
+    remembers the right one (its hash) for 5 minutes and counts wrong ones in batches (Admin → Room).
+    **The VAPID keys live in the database** (`push_vapid_keys`: row level security on, no member rights, read and
+    written only by `push_vapid_get` / `push_vapid_init`, server key only). There are no key secrets: the first time
+    a key version is needed, `chat-push` makes a pair itself (WebCrypto, P-256), stores it, and everyone uses the pair
+    stored first; a pair that fails a sign-and-verify check is never used. Every message is signed with the key
+    version its phone signed up with (`push_claim` says which). The phone writes the words itself from checked fields ("Bear Trap 1 · 19:00 UTC ·
+    20:00 your time" / "in 28 min"); a tap opens that group's Events (`#chat-events=…`, also read on page load).
+    Leaving, removal and bans drop that person's reminders for the group. Push addresses must be on one allow-list
+    (`chat_push_endpoint_ok`: Google FCM, Mozilla, Apple, Windows; Samsung Internet's host is still to be checked on
+    a real Galaxy phone). A daily job (`push_prune`) clears old queue rows, dead phones, rate-limit rows older than 2
+    days and old cron history. Admin → Room shows "Phone reminders" numbers.
+  - **The version self-heal** in `index.html` no longer unregisters a service worker that holds a reminder
+    subscription (it is only updated), and every signed-in open quietly re-checks this phone (re-subscribes when the
+    browser dropped or renewed it, or the keys changed — it asks `chat-push` for the key fresh each time); signing out
+    (every path goes through `ChatApi.signOut`) removes this phone, and so does a login that Supabase ends by itself
+    (only on the phone), or finding nobody signed in where reminders were on. If the old build is still running after
+    the self-heal's gentle reload, a second try drops every service worker anyway (reminders sign up again by
+    themselves), then it stops.
+  - **Setting it up live** (in this order): pg_cron and pg_net (Database → Extensions, or let the migration create
+    them); apply `20261214000000_chat_reminders.sql` (it schedules `frostline-push-tick` and `frostline-prune`, makes
+    the database's own wake-up token in `chat_meta`, and takes the net and cron schemas away from anon/authenticated
+    where it can), then `20261214100000_chat_push_keys.sql`; check, read-only, that
+    `has_schema_privilege('authenticated', 'net', 'usage')`, `has_table_privilege('authenticated', 'net._http_response',
+    'select')` and `has_table_privilege('authenticated', 'net.http_request_queue', 'select')` (and the same for `anon`)
+    are all false — pg_net keeps request headers, the token among them, in those tables for a while; deploy
+    `chat-push` with **verify_jwt = false** (no secrets to create; `VAPID_SUBJECT` is optional, the site address by
+    default); then the browser code. Phones read the public key from `chat-push` (GET; cached 5 minutes, asked for
+    fresh on every open; a 503 — the database out of reach — reads "Reminders are not ready yet" on the phone).
+  - **Applying the migration again** makes a new wake-up token: a run that is in flight is then refused when it
+    reports back (counted as a wrong token), and a warm `chat-push` keeps trusting the old token for up to 5
+    minutes. Apply it while the queue is idle (`select count(*) from public.push_queue where status in ('queued',
+    'sending')` is 0).
+  - **New keys:** `update chat_meta set value = '2' where key = 'vapid_version'` — that is all. Never edit or delete
+    rows in `push_vapid_keys` (a deleted row is remade under the same version, and phones signed up with the old pair
+    would be refused): always move to a new version instead. `chat-push` makes the
+    version 2 pair the next time it needs one (it reads the version again at least every 5 minutes, and at once when
+    a phone on the new version comes up), the tick, the test button and the sender only use phones on the current
+    version, and every phone signs up again by itself the next time Frostline opens. Tests: `reminders.test.mjs`,
+    `tests/chat-functions/push.test.mjs`, and the two reminders blocks of `tests/chat-db/test.sql`.
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".
