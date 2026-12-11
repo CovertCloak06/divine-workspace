@@ -403,6 +403,28 @@ siteSuite('reminders', (env) => {
     assert.deepEqual(errors.filter((e) => !/401|403/.test(e)), []);
   });
 
+  test('chat-push cannot hand out a key right now (503, e.g. the database is unreachable): a calm message, no question asked, and the quiet open check just waits', async () => {
+    const { page, errors } = await remApp(env, { seed: { pushKey: null } });
+    await openSettings(page);
+    await page.waitForSelector('.rm-section[data-state=off]');
+    await page.click('.rm-section .rm-on');
+    await toastIs(page, 'Reminders are not ready yet — try again later');
+    assert.equal((await pushCalls(page)).includes('requestPermission'), false, 'the browser\'s question is not asked');
+    assert.deepEqual(await devices(page), []);
+    await page.waitForSelector('.rm-section .rm-on', { state: 'visible' });
+    // a phone that had them on: the open check finds no key and leaves everything as it is
+    await page.evaluate(() => localStorage.setItem('frostline:push', JSON.stringify({ uid: '00000000-0000-4000-8000-00000000000a', hash: 'x', key: `B${'A'.repeat(86)}`, version: 1 })));
+    await page.evaluate(() => { window.__fakePush.permission = 'granted'; window.__fakePush.sub = window.__fakePush.makeSub(); window.__fakePush.save(); });
+    await page.reload();
+    await page.waitForFunction(() => document.documentElement.dataset.chat === 'member', null, { timeout: 15000 });
+    await page.waitForFunction(() => window.__fakeChat.calls.some((c) => c.name === 'fn.push-key'), null, { timeout: 15000 });
+    await page.waitForTimeout(300);
+    assert.equal((await rpcCalls(page, 'push_subscribe')).length, 0);
+    assert.notEqual(await page.evaluate(() => window.__fakePush.sub), null, 'the subscription is kept for when the key is back');
+    assert.notEqual(await page.evaluate(() => localStorage.getItem('frostline:push')), null);
+    assert.deepEqual(errors, []);
+  });
+
   test('Supabase ends the login by itself (SIGNED_OUT, not asked for): this phone stops getting reminders, on the phone only', async () => {
     const { page, errors } = await remApp(env);
     await openSettings(page);

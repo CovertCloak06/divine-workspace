@@ -1,13 +1,15 @@
 // Tests for supabase/functions/chat-push/handler.ts (the phone-reminder sender) with the
-// database RPCs, the push services and web-push all faked. The VAPID keys are throwaway ones
-// made here, at test time. Run:
+// database RPCs (push_vapid_keys included), the push services and web-push all faked. The VAPID
+// keys are throwaway ones made here, at test time (or by the handler itself). Run:
 //   node --experimental-strip-types --test tests/chat-functions/*.test.mjs
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import {
   handle, run, BATCH, PARALLEL, ENDPOINT_PATTERN, endpointOk, safePayload, cleanTitle, retryAfter, resetMemory, TRUST_MS,
+  generateVapidKeys, keysWork, loadKeys, KEYS_REUSE_MS, DEFAULT_SUBJECT,
 } from '../../supabase/functions/chat-push/handler.ts';
 
 const BASE = 'https://proj.supabase.co';
@@ -23,26 +25,40 @@ function vapidKeys() {
   return { publicKey: b64u(raw), privateKey: privateKey.export({ format: 'jwk' }).d, keyObject: privateKey, publicObject: publicKey };
 }
 const KEYS = vapidKeys();
-const ENV = {
-  SUPABASE_URL: BASE, SUPABASE_SECRET_KEYS: JSON.stringify({ default: SECRET }),
-  VAPID_PUBLIC_KEY: KEYS.publicKey, VAPID_PRIVATE_KEY: KEYS.privateKey, VAPID_SUBJECT: 'https://frostline-art.netlify.app',
-};
-/** A real ES256 VAPID token (what web-push's getVapidHeaders makes), signed with the throwaway key. */
-function signVapid(audience, exp) {
+// (no VAPID settings at all: the keys live in the database)
+const ENV = { SUPABASE_URL: BASE, SUPABASE_SECRET_KEYS: JSON.stringify({ default: SECRET }) };
+/** Node key objects for a { publicKey, privateKey } pair in web-push's formats. */
+function keyObjects(k) {
+  const point = Buffer.from(k.publicKey, 'base64url');
+  const jwk = { kty: 'EC', crv: 'P-256', x: b64u(point.subarray(1, 33)), y: b64u(point.subarray(33)) };
+  return { priv: crypto.createPrivateKey({ key: { ...jwk, d: k.privateKey }, format: 'jwk' }), pub: crypto.createPublicKey({ key: jwk, format: 'jwk' }) };
+}
+/** A real ES256 VAPID token (what web-push's getVapidHeaders makes), signed with the pair it is given. */
+function signVapid(audience, exp, keys = KEYS, subject = DEFAULT_SUBJECT) {
   const part = (o) => b64u(JSON.stringify(o));
-  const data = `${part({ typ: 'JWT', alg: 'ES256' })}.${part({ aud: audience, exp, sub: ENV.VAPID_SUBJECT })}`;
-  const sig = crypto.sign('sha256', Buffer.from(data), { key: KEYS.keyObject, dsaEncoding: 'ieee-p1363' });
-  return `vapid t=${data}.${b64u(sig)}, k=${KEYS.publicKey}`;
+  const data = `${part({ typ: 'JWT', alg: 'ES256' })}.${part({ aud: audience, exp, sub: subject })}`;
+  const sig = crypto.sign('sha256', Buffer.from(data), { key: keyObjects(keys).priv, dsaEncoding: 'ieee-p1363' });
+  return `vapid t=${data}.${b64u(sig)}, k=${keys.publicKey}`;
+}
+/** The claims of a "vapid t=…, k=…" header, after checking its signature with its own k=. */
+function readVapid(header) {
+  const m = /^vapid t=([^.]+)\.([^.]+)\.([^,]+), k=(.+)$/.exec(header || '');
+  assert.ok(m, 'a vapid Authorization header');
+  const ok = crypto.verify('sha256', Buffer.from(`${m[1]}.${m[2]}`), { key: keyObjects({ publicKey: m[4], privateKey: KEYS.privateKey }).pub, dsaEncoding: 'ieee-p1363' }, Buffer.from(m[3], 'base64url'));
+  return { claims: JSON.parse(Buffer.from(m[2], 'base64url')), k: m[4], ok };
 }
 
 const UUID = '11111111-2222-4333-8444-555555555555';
 const ep = (n, host = 'fcm.googleapis.com') => `https://${host}/fcm/send/dev${n}:APA91bH-x${n}`;
 const payload = (extra = {}) => ({ t: 'r', e: 7, c: UUID, title: 'Bear Trap 1', start: '2026-12-11T19:00:00Z', min: 10, u: '0123abcd', ...extra });
-const row = (n, extra = {}) => ({ queue_id: n, endpoint: ep(n), p256dh: 'B'.repeat(87), auth: 'A'.repeat(22), payload: payload(), ttl: 600, topic: `topic${n}`, lease: 1, ...extra });
+const row = (n, extra = {}) => ({ queue_id: n, endpoint: ep(n), p256dh: 'B'.repeat(87), auth: 'A'.repeat(22), payload: payload(), ttl: 600, topic: `topic${n}`, lease: 1, key_version: 1, ...extra });
 
 /** The database (RPCs) and the push services, faked. answers: endpoint → status | 'throw' | { status, headers }. */
-function world({ rows = [], answers = {}, claimFails = false, settleFails = 0, settleRefuses = false, claimDelay = 0, good = TOKEN, now = Date.parse('2026-12-11T18:50:00Z') } = {}) {
-  const w = { rpc: [], sends: [], built: [], logs: [], signed: [], pending: [], slept: [], inflight: 0, maxInflight: 0, now, settleFails };
+/** keys: the pairs stored in the fake database by version ({ 1: KEYS } unless given); version: chat_vapid_version(). */
+function world({ rows = [], answers = {}, claimFails = false, settleFails = 0, settleRefuses = false, claimDelay = 0, good = TOKEN, now = Date.parse('2026-12-11T18:50:00Z'),
+  keys = { 1: KEYS }, version = 1, dbDown = false, getDelay = 0 } = {}) {
+  const w = { rpc: [], sends: [], built: [], logs: [], signed: [], pending: [], slept: [], generated: 0, inflight: 0, maxInflight: 0, now, settleFails,
+    db: { version, keys: new Map(Object.entries(keys).map(([v, k]) => [Number(v), { publicKey: k.publicKey, privateKey: k.privateKey }])), down: dbDown } };
   const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   w.fetch = async (url, init = {}) => {
     const u = new URL(url);
@@ -63,6 +79,17 @@ function world({ rows = [], answers = {}, claimFails = false, settleFails = 0, s
         return reply(200, args.p_results.length);
       }
       if (name === 'push_bad_token') return reply(200, null);
+      // the key pairs (push_vapid_get / push_vapid_init, 20261214100000_chat_push_keys.sql)
+      if (name === 'push_vapid_get' || name === 'push_vapid_init') {
+        if (w.db.down) return reply(503, { message: 'down' });
+        if (name === 'push_vapid_get' && getDelay) await new Promise((r) => setTimeout(r, getDelay));
+        const rowOf = (v) => { const k = w.db.keys.get(v); return [{ version: v, public_key: k?.publicKey ?? null, private_key: k?.privateKey ?? null }]; };
+        if (name === 'push_vapid_get') return reply(200, rowOf(w.db.version));
+        if (args.p_version !== w.db.version) return reply(400, { message: 'That is not the current key version' });
+        if (!/^B[A-Za-z0-9_-]{86}$/.test(args.p_public || '') || !/^[A-Za-z0-9_-]{43}$/.test(args.p_private || '')) return reply(400, { message: 'Those are not reminder keys' });
+        if (!w.db.keys.has(args.p_version)) w.db.keys.set(args.p_version, { publicKey: args.p_public, privateKey: args.p_private });
+        return reply(200, rowOf(args.p_version));
+      }
       if (name === 'push_kick') return reply(200, 1);
       return reply(404, {});
     }
@@ -86,7 +113,8 @@ function world({ rows = [], answers = {}, claimFails = false, settleFails = 0, s
         body: new Uint8Array(42),
       };
     },
-    signVapid: (aud, exp) => { w.signed.push({ aud, exp }); return signVapid(aud, exp); },
+    signVapid: (aud, exp, k, subject) => { w.signed.push({ aud, exp, version: k.version, subject }); return signVapid(aud, exp, k, subject); },
+    generateKeys: async () => { w.generated += 1; return generateVapidKeys(); },
     now: () => w.now,
     waitUntil: (p) => w.pending.push(p),
     log: (m) => w.logs.push(m),
@@ -116,8 +144,7 @@ test('other methods; and a server that is not set up yet does nothing', async ()
   const w = world({ rows: [row(1)] });
   assert.equal((await handle(new Request('https://fn.local/x', { method: 'PUT' }), ENV, w.deps)).status, 405);
   assert.equal((await handle(new Request('https://fn.local/x', { method: 'OPTIONS' }), ENV, w.deps)).status, 204);
-  for (const env of [{ ...ENV, SUPABASE_SECRET_KEYS: undefined }, { ...ENV, SUPABASE_URL: '' }, { ...ENV, VAPID_PRIVATE_KEY: '' },
-    { ...ENV, VAPID_SUBJECT: undefined }, { ...ENV, VAPID_PUBLIC_KEY: 'short' }]) {
+  for (const env of [{ ...ENV, SUPABASE_SECRET_KEYS: undefined }, { ...ENV, SUPABASE_URL: '' }]) {
     const res = await handle(post(), env, w.deps);
     assert.equal(res.status, 500);
   }
@@ -125,7 +152,7 @@ test('other methods; and a server that is not set up yet does nothing', async ()
   assert.equal(w.rpc.length, 0);
 });
 
-test('GET hands out the public key (and only that) for phones to subscribe with', async () => {
+test('GET hands out the stored public key and its version (and only that) for phones to subscribe with', async () => {
   const w = world();
   const res = await handle(new Request('https://fn.local/chat-push'), ENV, w.deps);
   assert.equal(res.status, 200);
@@ -134,10 +161,31 @@ test('GET hands out the public key (and only that) for phones to subscribe with'
   const body = await res.json();
   assert.deepEqual(body, { publicKey: KEYS.publicKey, version: 1 });
   assert.ok(!JSON.stringify(body).includes(KEYS.privateKey), 'never the private key');
-  assert.deepEqual(await (await handle(new Request('https://fn.local/c'), { ...ENV, VAPID_VERSION: '2' }, w.deps)).json(), { publicKey: KEYS.publicKey, version: 2 });
-  const none = await handle(new Request('https://fn.local/c'), { ...ENV, VAPID_PUBLIC_KEY: undefined }, w.deps);
-  assert.equal(none.status, 503);
-  assert.equal(w.rpc.length, 0);
+  assert.deepEqual(w.rpc.map((c) => c.name), ['push_vapid_get']);
+  await handle(new Request('https://fn.local/chat-push'), ENV, w.deps);
+  assert.equal(w.rpc.length, 1, 'kept for a minute: no second database call');
+  // a new version: once the minute is over, GET hands out the new pair (made and stored on the way)
+  w.db.version = 2;
+  w.now += 61000;
+  const v2 = await (await handle(new Request('https://fn.local/chat-push'), ENV, w.deps)).json();
+  assert.equal(v2.version, 2);
+  assert.equal(v2.publicKey, w.db.keys.get(2).publicKey);
+  assert.equal(w.generated, 1);
+  // no server key: calmly unavailable
+  assert.equal((await handle(new Request('https://fn.local/c'), { ...ENV, SUPABASE_SECRET_KEYS: undefined }, w.deps)).status, 503);
+});
+
+test('GET while the database cannot be reached: a calm 503 (the app says reminders are not ready yet); nothing about keys in the log', async () => {
+  const w = world({ dbDown: true });
+  const res = await handle(new Request('https://fn.local/chat-push'), ENV, w.deps);
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: 'Reminders are not available right now' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*', '(the browser can read the answer)');
+  assert.match(res.headers.get('Cache-Control'), /no-store/, 'and does not keep it');
+  assert.deepEqual(w.logs, ['chat-push: the reminder keys are not available (push_vapid_get answered 503)']);
+  const app = fs.readFileSync(new URL('../../chat/chat-push.js', import.meta.url), 'utf8');
+  assert.match(app, /if \(!res\.ok \|\| !b \|\| !PUBLIC_KEY\.test\(b\.publicKey \|\| ''\)\) throw new Error\('Reminders are not ready yet — try again later'\)/,
+    'the app turns any refusal of the key into "Reminders are not ready yet"');
 });
 
 test('a run: 202 at once, then claim → send each → settle, with the token, the server key and the VAPID header', async () => {
@@ -147,9 +195,9 @@ test('a run: 202 at once, then claim → send each → settle, with the token, t
   assert.equal(w.sends.length, 0);
   assert.equal(w.pending.length, 1, 'the work goes on in the background');
   await w.settle();
-  assert.deepEqual(w.rpc.map((c) => c.name), ['push_claim', 'push_settle'], 'no push_kick: the batch was not full');
+  assert.deepEqual(w.rpc.map((c) => c.name), ['push_claim', 'push_vapid_get', 'push_settle'], 'the key pair once; no push_kick: the batch was not full');
   assert.deepEqual(w.rpc[0].args, { p_token: TOKEN, p_limit: BATCH });
-  assert.equal(w.rpc[1].args.p_token, TOKEN);
+  assert.equal(w.rpc.find((c) => c.name === 'push_settle').args.p_token, TOKEN);
   assert.deepEqual(w.results(), [{ id: 1, lease: 1, status: 201 }, { id: 2, lease: 1, status: 201 }, { id: 3, lease: 1, status: 201 }], 'each result with its lease');
   assert.deepEqual(w.sends.map((s) => s.url).sort(), [ep(1), ep(2), ep(3, 'web.push.apple.com')].sort());
   for (const s of w.sends) {
@@ -161,15 +209,13 @@ test('a run: 202 at once, then claim → send each → settle, with the token, t
     assert.equal(h.get('Urgency'), 'high');
     assert.equal(h.get('TTL'), '600');
     assert.match(h.get('Topic'), /^topic\d$/);
-    // the VAPID token: for this push service, valid for 12 hours, signed with our key
-    const m = /^vapid t=([^.]+)\.([^.]+)\.([^,]+), k=(.+)$/.exec(h.get('Authorization'));
-    assert.ok(m, 'a vapid Authorization header');
-    const claims = JSON.parse(Buffer.from(m[2], 'base64url'));
-    assert.equal(claims.aud, new URL(s.url).origin);
-    assert.equal(claims.sub, 'https://frostline-art.netlify.app');
-    assert.equal(claims.exp, Math.floor(w.now / 1000) + 12 * 3600);
-    assert.equal(m[4], KEYS.publicKey);
-    assert.ok(crypto.verify('sha256', Buffer.from(`${m[1]}.${m[2]}`), { key: KEYS.publicObject, dsaEncoding: 'ieee-p1363' }, Buffer.from(m[3], 'base64url')));
+    // the VAPID token: for this push service, valid for 12 hours, signed with the stored pair
+    const v = readVapid(h.get('Authorization'));
+    assert.equal(v.claims.aud, new URL(s.url).origin);
+    assert.equal(v.claims.sub, 'https://frostline-art.netlify.app', 'the default subject (no setting needed)');
+    assert.equal(v.claims.exp, Math.floor(w.now / 1000) + 12 * 3600);
+    assert.equal(v.k, KEYS.publicKey);
+    assert.ok(v.ok, 'the signature checks out with the public key');
   }
   assert.deepEqual(w.built.map((b) => b.opts), [1, 2, 3].map((n) => ({ TTL: 600, urgency: 'high', topic: `topic${n}` })));
   assert.deepEqual(w.built[0].sub, { endpoint: ep(1), keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) } });
@@ -247,7 +293,7 @@ test('a full batch wakes the sender again after settling; never more than 10 sen
   const w = world({ rows: Array.from({ length: BATCH }, (_, i) => row(i + 1)) });
   await handle(post(), ENV, w.deps);
   await w.settle();
-  assert.deepEqual(w.rpc.map((c) => c.name), ['push_claim', 'push_settle', 'push_kick']);
+  assert.deepEqual(w.rpc.map((c) => c.name), ['push_claim', 'push_vapid_get', 'push_settle', 'push_kick']);
   assert.equal(w.sends.length, BATCH);
   assert.equal(PARALLEL, 10);
   assert.ok(w.maxInflight <= 10 && w.maxInflight > 1, `at most 10 at once (saw ${w.maxInflight})`);
@@ -285,7 +331,7 @@ test('nothing due: one claim, nothing else; logs never hold the token, an addres
   await handle(post(), ENV, w.deps);
   await w.settle();
   const all = w.logs.join('\n');
-  for (const secret of [TOKEN, ep(1), ep(2), 'Bear Trap', KEYS.privateKey, SECRET]) assert.ok(!all.includes(secret), `no ${secret.slice(0, 12)}… in the log`);
+  for (const secret of [TOKEN, ep(1), ep(2), 'Bear Trap', KEYS.privateKey, KEYS.publicKey, SECRET]) assert.ok(!all.includes(secret), `no ${secret.slice(0, 12)}… in the log`);
 });
 
 test('Retry-After: seconds or a date, kept between 1 second and 1 day', () => {
@@ -399,4 +445,132 @@ test('a wrong token is not trusted while the database is still deciding: the rig
   assert.equal((await handle(post(), ENV, w.deps)).status, 202, 'the right token is not turned away');
   await w.settle();
   assert.equal(w.sends.length, 1);
+});
+
+/* ---------------- the key pairs in the database ---------------- */
+
+test('no pair yet: one is made here, stored with push_vapid_init for the current version, and the stored pair signs', async () => {
+  const w = world({ rows: [row(1)], keys: {} });
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  assert.equal(w.generated, 1, 'one pair made');
+  const init = w.rpc.find((c) => c.name === 'push_vapid_init');
+  assert.equal(init.args.p_version, 1);
+  assert.match(init.args.p_public, /^B[A-Za-z0-9_-]{86}$/);
+  assert.match(init.args.p_private, /^[A-Za-z0-9_-]{43}$/);
+  const stored = w.db.keys.get(1);
+  const v = readVapid(new Headers(w.sends[0].init.headers).get('Authorization'));
+  assert.equal(v.k, stored.publicKey);
+  assert.ok(v.ok);
+  assert.deepEqual(w.results().map((r) => r.status), [201]);
+  for (const l of w.logs) assert.ok(!l.includes(stored.privateKey) && !l.includes(stored.publicKey), 'no key in the log');
+});
+
+test('a stored pair is used as it is: nothing is made, nothing stored', async () => {
+  const w = world({ rows: [row(1)] });
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  assert.equal(w.generated, 0);
+  assert.equal(w.rpc.some((c) => c.name === 'push_vapid_init'), false);
+  assert.equal(readVapid(new Headers(w.sends[0].init.headers).get('Authorization')).k, KEYS.publicKey);
+});
+
+test('two copies starting at the same moment both make a pair, but end up signing with the same stored one (first writer wins)', async () => {
+  const w = world({ keys: {}, getDelay: 15 });            // (both read "no pair" before either stores one)
+  const [a, b] = await Promise.all([loadKeys(BASE, SECRET, w.deps), loadKeys(BASE, SECRET, w.deps)]);
+  assert.equal(w.generated, 2, 'each made its own');
+  assert.equal(w.rpc.filter((c) => c.name === 'push_vapid_init').length, 2);
+  assert.deepEqual(a, b, 'but both got the stored one back');
+  assert.deepEqual({ publicKey: a.publicKey, privateKey: a.privateKey }, w.db.keys.get(1));
+});
+
+test('a new key version is picked up: after 5 minutes the version is read again; a row of the new version makes the copy read it at once', async () => {
+  const w = world({ rows: [row(1)] });
+  await run(TOKEN, BASE, SECRET, w.deps);
+  assert.equal(readVapid(new Headers(w.sends[0].init.headers).get('Authorization')).k, KEYS.publicKey);
+  // `vapid_version = 2`: no pair yet; within 5 minutes this copy keeps its pair for version-1 rows
+  assert.equal(KEYS_REUSE_MS, 5 * 60 * 1000);
+  w.db.version = 2;
+  w.now += 5 * 60 * 1000 - 1000;
+  await run(TOKEN, BASE, SECRET, w.deps);
+  assert.equal(w.rpc.filter((c) => c.name === 'push_vapid_get').length, 1, 'version 1 rows, a fresh pair: no new read');
+  // a row of a phone that signed up with version 2: read again now, make and store the version 2 pair
+  w.rows = null;
+  const w2rows = [row(2, { key_version: 2 })];
+  const w2 = { ...w.deps, fetch: async (url, init) => (url.endsWith('/push_claim') ? new Response(JSON.stringify(w2rows), { status: 200 }) : w.fetch(url, init)) };
+  await run(TOKEN, BASE, SECRET, w2);
+  assert.equal(w.generated, 1);
+  assert.equal(readVapid(new Headers(w.sends.at(-1).init.headers).get('Authorization')).k, w.db.keys.get(2).publicKey, 'signed with the version 2 pair');
+  // and plain expiry: after 5 minutes the version is read again by itself
+  w.db.version = 3;
+  w.now += 5 * 60 * 1000 + 1000;
+  await run(TOKEN, BASE, SECRET, { ...w.deps, fetch: async (url, init) => (url.endsWith('/push_claim') ? new Response(JSON.stringify([row(3, { key_version: 3 })]), { status: 200 }) : w.fetch(url, init)) });
+  assert.equal(w.generated, 2);
+  assert.equal(readVapid(new Headers(w.sends.at(-1).init.headers).get('Authorization')).k, w.db.keys.get(3).publicKey);
+});
+
+test('a row on a version this copy has no pair for (the version moved on meanwhile) is tried again later, not failed', async () => {
+  const w = world({ rows: [row(1, { key_version: 1 }), row(2, { key_version: 2 })], version: 2, keys: { 1: KEYS } });
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  const byId = Object.fromEntries(w.results().map((r) => [r.id, r.status]));
+  assert.deepEqual(byId, { 1: 0, 2: 201 }, 'version 1: no key for it any more (try later; the next claim closes it); version 2: sent with the new pair');
+});
+
+test('a stored pair that does not work (sign + verify) is never used: GET is unavailable, rows are tried again later', async () => {
+  const other = vapidKeys();
+  const broken = { publicKey: KEYS.publicKey, privateKey: other.privateKey };    // (the right shape, the wrong pair)
+  assert.equal(await keysWork(broken), false);
+  assert.equal(await keysWork(KEYS), true);
+  const w = world({ rows: [row(1)], keys: { 1: broken } });
+  assert.equal((await handle(new Request('https://fn.local/chat-push'), ENV, w.deps)).status, 503);
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  assert.equal(w.sends.length, 0);
+  assert.deepEqual(w.results().map((r) => r.status), [0]);
+  assert.ok(w.logs.some((l) => l.includes('the stored keys do not work — set a new vapid_version')));
+  for (const l of w.logs) assert.ok(!l.includes(other.privateKey) && !l.includes(KEYS.publicKey), 'no key in the log');
+});
+
+test('the database cannot be reached for the keys during a run: nothing is sent, the rows are tried again later', async () => {
+  const w = world({ rows: [row(1)], dbDown: true });
+  await handle(post(), ENV, w.deps);
+  await w.settle();
+  assert.equal(w.sends.length, 0);
+  assert.deepEqual(w.results(), [{ id: 1, lease: 1, status: 0 }]);
+});
+
+test('VAPID_SUBJECT is optional: the site by default, an https or mailto setting when given, anything else ignored', async () => {
+  for (const [env, want] of [[ENV, 'https://frostline-art.netlify.app'], [{ ...ENV, VAPID_SUBJECT: 'mailto:owner@example.invalid' }, 'mailto:owner@example.invalid'],
+    [{ ...ENV, VAPID_SUBJECT: 'javascript:alert(1)' }, 'https://frostline-art.netlify.app']]) {
+    resetMemory();
+    const w = world({ rows: [row(1)] });
+    await handle(post(), env, w.deps);
+    await w.settle();
+    assert.equal(readVapid(new Headers(w.sends[0].init.headers).get('Authorization')).claims.sub, want);
+  }
+});
+
+test('a pair made here works with VAPID as web-push does it: a 65-byte point and a 32-byte key, the JWT checks out with the public key', async () => {
+  const k = await generateVapidKeys();
+  assert.match(k.publicKey, /^B[A-Za-z0-9_-]{86}$/);
+  assert.match(k.privateKey, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(Buffer.from(k.publicKey, 'base64url').length, 65);
+  assert.equal(Buffer.from(k.privateKey, 'base64url').length, 32);
+  assert.equal(await keysWork(k), true);
+  const v = readVapid(signVapid('https://fcm.googleapis.com', 1900000000, k));
+  assert.ok(v.ok, 'an ES256 token signed with the private key checks out with the public key');
+  assert.notDeepEqual(await generateVapidKeys(), k, 'a new pair each time');
+});
+
+test('…and with web-push itself, when it is installed here (getVapidHeaders with a pair made here)', async (t) => {
+  let webpush;
+  try { webpush = createRequire(import.meta.url)('web-push'); } catch { t.skip('web-push is not installed here (it runs in the Edge Function)'); return; }
+  const k = await generateVapidKeys();
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const header = webpush.getVapidHeaders('https://fcm.googleapis.com', DEFAULT_SUBJECT, k.publicKey, k.privateKey, 'aes128gcm', exp).Authorization;
+  const v = readVapid(header);
+  assert.ok(v.ok, 'web-push\'s signature checks out with the public key made here');
+  assert.equal(v.k, k.publicKey);
+  assert.deepEqual([v.claims.aud, v.claims.sub, v.claims.exp], ['https://fcm.googleapis.com', DEFAULT_SUBJECT, exp]);
 });

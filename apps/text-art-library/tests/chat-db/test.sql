@@ -3314,6 +3314,78 @@ select t.raises($$insert into public.event_reminders (user_id, event_id, minutes
 select t.raises($$insert into public.push_queue (user_id, device_id, kind, due_at) select d.user_id, d.id, 'reminder', now() from public.push_devices d limit 1$$,
                 'push_queue_shape_check', 'a reminder row needs its event, start and minutes');
 
+\echo '# wave 4, step 2: reminder keys in the database'
+-- (made-up key shapes: the database checks the shape; chat-push checks that a pair works)
+\set pubA 'BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+\set prvA 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+\set pubB 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+\set prvB 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+select t.ok(char_length(:'pubA') = 87 and char_length(:'prvA') = 43, '(the made-up keys have the real lengths)');
+delete from public.push_queue;
+set role service_role;
+select t.ok((select count(*) = 1 from public.push_vapid_get()), 'no pair yet: one row all the same');
+select t.ok((select version = 1 and public_key is null and private_key is null from public.push_vapid_get()), '… the current version, with no keys');
+select t.ok((select version = 1 and public_key = :'pubA' and private_key = :'prvA' from public.push_vapid_init(1::smallint, :'pubA', :'prvA')),
+            'the first pair stored for the version is handed back');
+select t.ok((select public_key = :'pubA' and private_key = :'prvA' from public.push_vapid_init(1::smallint, :'pubB', :'prvB')),
+            'a second copy storing another pair gets the FIRST one back (first writer wins: everyone signs with the same pair)');
+select t.ok((select public_key = :'pubA' from public.push_vapid_init(1::smallint, :'pubA', :'prvA')), 'storing the same pair again changes nothing');
+select t.ok((select public_key = :'pubA' and private_key = :'prvA' and version = 1 from public.push_vapid_get()), 'and that is the pair read back');
+select t.raises(format('select * from public.push_vapid_init(2::smallint, %L, %L)', :'pubB', :'prvB'), 'not the current key version', 'a pair for a version that is not the current one is refused');
+select t.raises(format('select * from public.push_vapid_init(null, %L, %L)', :'pubB', :'prvB'), 'not the current key version', 'and one with no version');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', 'A' || repeat('A', 86), :'prvB'), 'not reminder keys', 'a public key that is not an uncompressed point (no leading B)');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', 'B' || repeat('A', 85), :'prvB'), 'not reminder keys', 'a public key one character short');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', 'B' || repeat('A', 85) || '+', :'prvB'), 'not reminder keys', 'a public key that is not base64url');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', :'pubB', repeat('b', 42)), 'not reminder keys', 'a private key one character short');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', :'pubB', repeat('b', 44)), 'not reminder keys', 'or one too long');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', :'pubB', repeat('b', 42) || '/'), 'not reminder keys', 'or not base64url');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, null, %L)', :'prvB'), 'not reminder keys', 'or missing');
+reset role;
+select t.ok((select count(*) = 1 from public.push_vapid_keys), 'only the first pair is in the table');
+-- a new version: nothing until chat-push makes its pair; the old one is no longer handed out
+update public.chat_meta set value = '2' where key = 'vapid_version';
+set role service_role;
+select t.ok((select version = 2 and public_key is null and private_key is null from public.push_vapid_get()), 'after `vapid_version = 2`: version 2, no keys yet (the old pair is not handed out)');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', :'pubB', :'prvB'), 'not the current key version', 'the old version cannot be written any more');
+select t.ok((select version = 2 and public_key = :'pubB' from public.push_vapid_init(2::smallint, :'pubB', :'prvB')), 'the new pair is stored for version 2');
+select t.ok((select version = 2 and public_key = :'pubB' and private_key = :'prvB' from public.push_vapid_get()), 'and handed out');
+reset role;
+-- push_claim says which key each phone signed up with; phones on another version are closed
+insert into public.push_devices (user_id, endpoint, p256dh, auth, key_version) values (:'rmm', t.ep('kv2'), repeat('B', 87), repeat('A', 22), 2) returning id as d_kv2 \gset
+insert into public.push_devices (user_id, endpoint, p256dh, auth, key_version) values (:'rmm', t.ep('kv1'), repeat('B', 87), repeat('A', 22), 1) returning id as d_kv1 \gset
+insert into public.push_queue (user_id, device_id, kind, due_at) values (:'rmm', :d_kv2, 'test', now()), (:'rmm', :d_kv1, 'test', now());
+set role service_role;
+create temp table claimed_kv as select * from public.push_claim(:'ptok', 40);
+reset role;
+select t.ok((select count(*) = 1 and bool_and(key_version = 2) from claimed_kv), 'a phone on the current version is handed out with its key version');
+select t.ok((select status = 'gone' from public.push_queue where device_id = :d_kv1), 'a row for a phone on an older version is closed (no key for it any more)');
+update public.chat_meta set value = '1' where key = 'vapid_version';
+delete from public.push_devices where id in (:d_kv1, :d_kv2);
+delete from public.push_queue;
+-- structure and privileges
+select t.ok((select relrowsecurity from pg_class where oid = 'public.push_vapid_keys'::regclass), 'row level security is on for the key table');
+select t.ok(not has_table_privilege(r, 'public.push_vapid_keys', p), r || ' cannot ' || p || ' the key table')
+  from unnest(array['anon', 'authenticated']) r, unnest(array['select', 'insert', 'update', 'delete', 'truncate', 'references']) p;
+select t.ok((select count(*) = 0 from pg_policy where polrelid = 'public.push_vapid_keys'::regclass), 'no row policies on it');
+set role authenticated;
+select t.raises('select * from public.push_vapid_keys', 'permission denied', 'members cannot read the keys');
+select t.raises('select * from public.push_vapid_get()', 'permission denied', 'or get them');
+select t.raises(format('select * from public.push_vapid_init(1::smallint, %L, %L)', :'pubB', :'prvB'), 'permission denied', 'or store some');
+reset role;
+set role anon;
+select t.raises('select * from public.push_vapid_get()', 'permission denied', 'nor can visitors');
+reset role;
+select t.ok(has_function_privilege('service_role', f, 'execute') and not has_function_privilege('authenticated', f, 'execute')
+            and not has_function_privilege('anon', f, 'execute') and not has_function_privilege('public', f, 'execute'), 'only the server key can call ' || f)
+  from unnest(array['public.push_vapid_get()', 'public.push_vapid_init(smallint,text,text)']) f;
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false) and prosecdef, 'security definer with an empty search_path: ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace and proname in ('push_vapid_get', 'push_vapid_init', 'push_claim');
+select t.ok(pg_get_function_result('public.push_claim(text,integer)'::regprocedure) like '%lease integer, key_version smallint)', 'push_claim ends with lease and key_version');
+select t.raises(format('insert into public.push_vapid_keys (version, public_key, private_key) values (9, %L, %L)', 'nope', :'prvA'), 'push_vapid_keys_public_key_check', 'the table itself refuses a bad public key');
+select t.raises(format('insert into public.push_vapid_keys (version, public_key, private_key) values (9, %L, %L)', :'pubA', 'short'), 'push_vapid_keys_private_key_check', 'and a bad private key');
+select t.raises(format('insert into public.push_vapid_keys (version, public_key, private_key) values (0, %L, %L)', :'pubA', :'prvA'), 'push_vapid_keys_version_check', 'and version 0');
+delete from public.push_vapid_keys;
+
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');
 select t.ok(not has_function_privilege('anon', 'public.get_message_changes(uuid,bigint,integer)', 'execute'), 'anon cannot read changes');

@@ -10,13 +10,23 @@
 //         running copy remembers the last token the database accepted (its hash) for 5 minutes:
 //         another one is refused with no database call at all. Refusals are counted and reported
 //         (push_bad_token) at most once a minute.
-//   GET   the public VAPID key the phones subscribe with: { publicKey, version } (public by design).
+//   GET   the public VAPID key the phones subscribe with: { publicKey, version } (public by design;
+//         503 when the database cannot be reached — the app then says reminders are not ready).
+//
+// The VAPID keys live in the database (push_vapid_keys, supabase/migrations/20261214100000_chat_push_keys.sql),
+// one pair per key version (chat_meta 'vapid_version'), never in an Edge Function secret. The first
+// time a version is needed this function makes a pair (WebCrypto, P-256) and stores it with
+// push_vapid_init; the first pair stored wins, so copies starting together sign with the same one.
+// A running copy keeps the pair for 5 minutes (1 minute for GET), then reads the version again, so
+// `update chat_meta set value = '2' where key = 'vapid_version'` is all a key change takes. Every
+// message is signed with the key version its phone signed up with (push_claim says which). A pair
+// that does not work (sign + verify) is never used. VAPID_SUBJECT is optional (default: the site).
 //
 // Safety: every push address is checked against the same allow-list as the database
 // (chat_push_endpoint_ok in supabase/migrations/20261214000000_chat_reminders.sql) right before
 // it is used; redirects are never followed; each send times out after 10 s; at most 10 at once.
 // The payload is rebuilt here from checked fields only (the phone writes the words itself).
-// Nothing logged ever holds the token, a push address or a payload.
+// Nothing logged ever holds the token, a key, a push address or a payload.
 //
 // Written as a plain function (deps injected) so it runs under Deno (index.ts, with web-push)
 // and Node (tests/chat-functions/push.test.mjs, with fakes).
@@ -25,13 +35,17 @@ type Env = Record<string, string | undefined>;
 type FetchFn = typeof fetch;
 
 export type Subscription = { endpoint: string; keys: { p256dh: string; auth: string } };
+export type VapidKeys = { version: number; publicKey: string; privateKey: string };
 export type RequestDetails = { endpoint: string; method?: string; headers: Record<string, string | number>; body: Uint8Array | null };
 export type Deps = {
   fetch: FetchFn;
   /** web-push's generateRequestDetails (encrypts the payload; no VAPID — that is added here). */
   buildRequest: (sub: Subscription, payload: string, opts: { TTL: number; urgency: 'high'; topic?: string }) => RequestDetails;
-  /** The Authorization header value ("vapid t=…, k=…") for one push service, valid until expSeconds. */
-  signVapid: (audience: string, expSeconds: number) => string | Promise<string>;
+  /** The Authorization header value ("vapid t=…, k=…") for one push service, valid until expSeconds,
+   *  signed with these keys (web-push's getVapidHeaders in index.ts). */
+  signVapid: (audience: string, expSeconds: number, keys: VapidKeys, subject: string) => string | Promise<string>;
+  /** Makes a new key pair (default: generateVapidKeys, WebCrypto). */
+  generateKeys?: () => Promise<{ publicKey: string; privateKey: string }>;
   now: () => number;
   /** Keeps the background work alive after the reply (EdgeRuntime.waitUntil). */
   waitUntil: (p: Promise<unknown>) => void;
@@ -46,6 +60,9 @@ export const VAPID_REUSE_MS = 6 * 3600 * 1000;   // a signed token is reused for
 export const VAPID_LIFETIME_S = 12 * 3600;       // and is valid for 12 h (the limit is 24 h)
 export const TRUST_MS = 5 * 60 * 1000;           // a running copy trusts the last accepted token this long
 export const SETTLE_WAITS = [1000, 3000];        // push_settle is tried again after these waits
+export const KEYS_REUSE_MS = 5 * 60 * 1000;      // the key pair is read again after this (a new version is picked up)
+export const KEYS_REUSE_GET_MS = 60 * 1000;      // … and after a minute for phones asking for the public key
+export const DEFAULT_SUBJECT = 'https://frostline-art.netlify.app';
 
 /** The push services we send to — the same pattern, character for character, as the database's
  *  chat_push_endpoint_ok (a test compares the two). */
@@ -56,7 +73,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const USER_TAG = /^[0-9a-f]{8}$/;
 const START = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const TOPIC = /^[A-Za-z0-9_-]{1,32}$/;
-const PUBLIC_KEY = /^[A-Za-z0-9_-]{87}$/;
+const PUBLIC_KEY = /^B[A-Za-z0-9_-]{86}$/;     // an uncompressed P-256 point (0x04 ‖ x ‖ y), base64url
+const PRIVATE_KEY = /^[A-Za-z0-9_-]{43}$/;
 const MINUTES = new Set([0, 10, 30, 60]);
 // control, invisible and direction-changing characters (as the database strips them)
 const STRIP = /[\u0000-\u001F\u007F­͏؜ᅟᅠ឴឵᠎​-‏‪-‮⁠-⁤⁦-⁯⠀ㅤ︀-️﻿ﾠ]|\uDB40[\uDC00-\uDC7F]/g;
@@ -141,7 +159,82 @@ export function retryAfter(v: string | null, nowMs: number): number | null {
   return Math.min(Math.max(secs, 1), 86400);
 }
 
-/* ---- the signed VAPID token, one per push service, reused for 6 hours ---- */
+/* ---- the key pair (from the database; made here the first time a version needs one) ---- */
+const b64u = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function unb64u(s: string): Uint8Array {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
+  return Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+}
+/** A new VAPID key pair: public = base64url(0x04 ‖ x ‖ y), private = base64url(d). */
+export async function generateVapidKeys(): Promise<{ publicKey: string; privateKey: string }> {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as CryptoKeyPair;
+  const jwk = await crypto.subtle.exportKey('jwk', pair.privateKey) as JsonWebKey;
+  const point = new Uint8Array(65);
+  point[0] = 4;
+  point.set(unb64u(String(jwk.x)), 1);
+  point.set(unb64u(String(jwk.y)), 33);
+  return { publicKey: b64u(point), privateKey: String(jwk.d) };
+}
+/** True when the private key signs what the public key verifies (a pair stored broken is never used). */
+export async function keysWork(k: { publicKey: string; privateKey: string }): Promise<boolean> {
+  try {
+    if (!PUBLIC_KEY.test(k.publicKey) || !PRIVATE_KEY.test(k.privateKey)) return false;
+    const point = unb64u(k.publicKey);
+    if (point.length !== 65 || point[0] !== 4) return false;
+    const algo = { name: 'ECDSA', namedCurve: 'P-256' };
+    const priv = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: b64u(point.slice(1, 33)), y: b64u(point.slice(33)), d: k.privateKey, ext: true }, algo, false, ['sign']);
+    const pub = await crypto.subtle.importKey('raw', point, algo, false, ['verify']);
+    const data = new TextEncoder().encode('frostline reminder keys');
+    const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, priv, data);
+    return await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, sig, data);
+  } catch {
+    return false;
+  }
+}
+const first = (rows: any) => (Array.isArray(rows) ? rows[0] : rows) ?? null;
+const keyRow = (r: any) => !!r && Number.isInteger(Number(r.version)) && Number(r.version) >= 1
+  && PUBLIC_KEY.test(String(r.public_key ?? '')) && PRIVATE_KEY.test(String(r.private_key ?? ''));
+/** The current version's pair from the database — made and stored first when there is none yet
+ *  (whichever copy stores first wins, and everyone gets that one back). */
+export async function loadKeys(base: string, key: string, deps: Deps): Promise<VapidKeys> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let row = first(await rpc(base, key, deps.fetch, 'push_vapid_get', {}));
+    const version = Number(row?.version);
+    if (!Number.isInteger(version) || version < 1) throw new Error('no key version');
+    if (!keyRow(row)) {
+      const made = await (deps.generateKeys ?? generateVapidKeys)();
+      try {
+        row = first(await rpc(base, key, deps.fetch, 'push_vapid_init', { p_version: version, p_public: made.publicKey, p_private: made.privateKey }));
+      } catch (e) {
+        if (attempt === 0 && Number((e as any)?.status) === 400) continue;   // (the version changed meanwhile: read again)
+        throw e;
+      }
+    }
+    if (!keyRow(row)) throw new Error('no keys stored');
+    const keys = { version: Number(row.version), publicKey: String(row.public_key), privateKey: String(row.private_key) };
+    if (!(await keysWork(keys))) throw new Error('the stored keys do not work — set a new vapid_version');
+    return keys;
+  }
+  throw new Error('the key version keeps changing');
+}
+let keyCache: { keys: VapidKeys; at: number } | null = null;
+let keyLoad: Promise<VapidKeys> | null = null;
+/** The key pair, read again when the copy here is older than maxAge (0: read it now). */
+function vapidKeys(base: string, key: string, deps: Deps, maxAge = KEYS_REUSE_MS): Promise<VapidKeys> {
+  if (keyCache && deps.now() - keyCache.at < maxAge) return Promise.resolve(keyCache.keys);
+  if (!keyLoad) {
+    keyLoad = loadKeys(base, key, deps)
+      .then((k) => { keyCache = { keys: k, at: deps.now() }; return k; })
+      .finally(() => { keyLoad = null; });
+  }
+  return keyLoad;
+}
+const subjectOf = (env: Env) => {
+  const s = String(env.VAPID_SUBJECT ?? '').trim();
+  return /^(https:\/\/|mailto:)\S+$/.test(s) ? s : DEFAULT_SUBJECT;
+};
+
+/* ---- the signed VAPID token, one per key version and push service, reused for 6 hours ---- */
 // (the promise is kept, so ten sends to the same service at once still sign only once)
 const vapidCache = new Map<string, { value: Promise<string>; at: number }>();
 
@@ -151,7 +244,7 @@ const refused = new Map<string, number>();                  // tokens the databa
 let badPending = 0;                                         // refusals not reported yet
 let badReportedAt = -Infinity;
 /** Tests: forget everything this copy remembers. */
-export function resetMemory(): void { vapidCache.clear(); trusted = null; refused.clear(); badPending = 0; badReportedAt = -Infinity; }
+export function resetMemory(): void { vapidCache.clear(); trusted = null; refused.clear(); badPending = 0; badReportedAt = -Infinity; keyCache = null; keyLoad = null; }
 export const resetVapidCache = resetMemory;
 
 async function sha256(text: string): Promise<string> {
@@ -173,13 +266,14 @@ function rememberRefused(hash: string, now: number): void {
   if (refused.size > 100) refused.delete(refused.keys().next().value as string);
   if (trusted?.hash === hash) trusted = null;
 }
-function vapidAuth(audience: string, deps: Deps): Promise<string> {
+function vapidAuth(audience: string, keys: VapidKeys, subject: string, deps: Deps): Promise<string> {
   const now = deps.now();
-  const hit = vapidCache.get(audience);
+  const slot = `${keys.version} ${keys.publicKey} ${audience}`;
+  const hit = vapidCache.get(slot);
   if (hit && now - hit.at < VAPID_REUSE_MS) return hit.value;
-  const value = Promise.resolve().then(() => deps.signVapid(audience, Math.floor(now / 1000) + VAPID_LIFETIME_S));
-  vapidCache.set(audience, { value, at: now });
-  value.catch(() => { if (vapidCache.get(audience)?.value === value) vapidCache.delete(audience); });
+  const value = Promise.resolve().then(() => deps.signVapid(audience, Math.floor(now / 1000) + VAPID_LIFETIME_S, keys, subject));
+  vapidCache.set(slot, { value, at: now });
+  value.catch(() => { if (vapidCache.get(slot)?.value === value) vapidCache.delete(slot); });
   return value;
 }
 
@@ -198,7 +292,7 @@ type Result = { id: number; lease: number; status: number; retry_after?: number 
 
 /** One push. status 400 = never sendable (failed a check here); 0 = try again later (no answer
  *  from the push service, or signing / encrypting it failed this time). */
-async function sendOne(row: any, deps: Deps): Promise<Result> {
+async function sendOne(row: any, keys: VapidKeys, subject: string, deps: Deps): Promise<Result> {
   const id = Number(row?.queue_id);
   const lease = Number(row?.lease);
   const r = (status: number, extra: Partial<Result> = {}): Result => ({ id, lease, status, ...extra });
@@ -217,7 +311,7 @@ async function sendOne(row: any, deps: Deps): Promise<Result> {
   if (!details || details.endpoint !== endpoint) return r(400);
   const u = new URL(endpoint);
   let authorization: string;
-  try { authorization = await vapidAuth(`${u.protocol}//${u.host}`, deps); } catch { return r(0); }   // (signing failed)
+  try { authorization = await vapidAuth(`${u.protocol}//${u.host}`, keys, subject, deps); } catch { return r(0); }   // (signing failed)
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(details.headers || {})) {
     const lk = k.toLowerCase();
@@ -252,7 +346,7 @@ async function pool<T, R>(items: T[], limit: number, f: (x: T) => Promise<R>): P
 }
 
 /** One background run: claim, send, settle, and wake again when there may be more. */
-export async function run(token: string, base: string, key: string, deps: Deps): Promise<{ claimed: number; sent: number; failed: number }> {
+export async function run(token: string, base: string, key: string, deps: Deps, subject = DEFAULT_SUBJECT): Promise<{ claimed: number; sent: number; failed: number }> {
   const log = deps.log ?? ((m: string) => console.log(m));
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
   const hash = await sha256(token);
@@ -270,7 +364,18 @@ export async function run(token: string, base: string, key: string, deps: Deps):
   }
   trusted = { hash, at: deps.now() };
   if (!rows.length) return { claimed: 0, sent: 0, failed: 0 };
-  const results = await pool(rows, PARALLEL, (r) => sendOne(r, deps));
+  // the key pair: each row is signed with the version its phone signed up with (read again when
+  // this copy's pair is older than a row's version — the version was just changed)
+  let keys: VapidKeys | null = null;
+  try {
+    keys = await vapidKeys(base, key, deps);
+    if (rows.some((r) => Number(r?.key_version) !== keys!.version)) keys = await vapidKeys(base, key, deps, 0);
+  } catch (e) {
+    log(`chat-push: the reminder keys are not available (${e instanceof Error ? e.message : 'error'})`);
+  }
+  const results = await pool(rows, PARALLEL, (r) => (keys && Number(r?.key_version) === keys.version
+    ? sendOne(r, keys, subject, deps)
+    : Promise.resolve({ id: Number(r?.queue_id), lease: Number(r?.lease), status: 0 })));   // (no key for it right now: later)
   const sent = results.filter((r) => r.status >= 200 && r.status < 300).length;
   // (if the report never arrives, the whole batch goes out again once the leases run out: try hard)
   for (let i = 0; ; i++) {
@@ -292,26 +397,32 @@ export async function run(token: string, base: string, key: string, deps: Deps):
   return { claimed: rows.length, sent, failed: rows.length - sent };
 }
 
-function publicKey(env: Env): Response {
-  const key = String(env.VAPID_PUBLIC_KEY ?? '');
-  if (!PUBLIC_KEY.test(key)) return json(503, { error: 'Reminders are not set up yet' }, CORS);
-  const version = Number(env.VAPID_VERSION ?? '1');
-  return json(200, { publicKey: key, version: Number.isInteger(version) && version >= 1 ? version : 1 },
-    { ...CORS, 'Cache-Control': 'public, max-age=3600' });
+/** GET: the public key and its version — or 503 when the database cannot be reached right now. */
+async function publicKey(env: Env, deps: Deps): Promise<Response> {
+  const unavailable = () => json(503, { error: 'Reminders are not available right now' }, CORS);
+  const base = String(env.SUPABASE_URL ?? '').replace(/\/+$/, '');
+  let key: string;
+  try { key = serverKey(env); } catch { return unavailable(); }
+  if (!base) return unavailable();
+  try {
+    const k = await vapidKeys(base, key, deps, KEYS_REUSE_GET_MS);
+    return json(200, { publicKey: k.publicKey, version: k.version }, { ...CORS, 'Cache-Control': 'public, max-age=3600' });
+  } catch (e) {
+    (deps.log ?? ((m: string) => console.log(m)))(`chat-push: the reminder keys are not available (${e instanceof Error ? e.message : 'error'})`);
+    return unavailable();
+  }
 }
 
 export async function handle(req: Request, env: Env, deps: Deps): Promise<Response> {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-  if (req.method === 'GET') return publicKey(env);
+  if (req.method === 'GET') return publicKey(env, deps);
   if (req.method !== 'POST') return json(405, { error: 'Use POST' });
   const token = req.headers.get('x-push-token') ?? '';
   if (!TOKEN.test(token)) return json(401, { error: 'Not allowed' });
   const base = String(env.SUPABASE_URL ?? '').replace(/\/+$/, '');
   let key: string;
   try { key = serverKey(env); } catch { return json(500, { error: 'Not set up yet' }); }
-  if (!base || !PUBLIC_KEY.test(String(env.VAPID_PUBLIC_KEY ?? '')) || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT) {
-    return json(500, { error: 'Not set up yet' });
-  }
+  if (!base) return json(500, { error: 'Not set up yet' });
   // a running copy that knows the right token (or this wrong one) answers without the database
   const hash = await sha256(token);
   const now = deps.now();
@@ -321,6 +432,6 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
     return json(401, { error: 'Not allowed' });
   }
   const log = deps.log ?? ((m: string) => console.log(m));
-  deps.waitUntil(run(token, base, key, deps).catch((e) => log(`chat-push: run failed (${e instanceof Error ? e.message : 'error'})`)));
+  deps.waitUntil(run(token, base, key, deps, subjectOf(env)).catch((e) => log(`chat-push: run failed (${e instanceof Error ? e.message : 'error'})`)));
   return json(202, { ok: true });
 }
