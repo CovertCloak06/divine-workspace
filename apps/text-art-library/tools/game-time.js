@@ -4,7 +4,7 @@
 // top. Pure page code: it never loads chat or Supabase for a visitor.
 import {
   nextStart, fmtUtc, fmtLocal, fmtYours, dayUtc, fmtLeft, tzName, untilDailyReset, untilWeekReset,
-  utcToLocal, localToUtc, whenLine, inWords, iconOf, icsFor,
+  utcToLocal, localToUtc, whenLine, inWords, iconOf, icsFor, REMIND_MINUTES,
 } from './wos-time.js';
 import { el, bdi, copyPlain, downloadText, alarmChips, CALENDAR_NOTE } from './wos-ui.js';
 
@@ -132,9 +132,11 @@ export function mount(body, ctx) {
     paintEvents(now);
   }
   function calendarAll() {
-    const chosen = new Set([10]);
+    // the alarms start as my own reminder picks (10 minutes when I have none)
+    const mine = rows.flatMap((r) => (r.ev.my_minutes || []).map(Number)).filter((m) => REMIND_MINUTES.includes(m));
+    const chosen = new Set(mine.length ? mine : [10]);
     const panel = el('div', { class: 'wt-cal', hidden: true },
-      alarmChips(chosen),
+      alarmChips(chosen, { options: REMIND_MINUTES }),
       el('button', { class: 'wt-btn primary', type: 'button', text: 'Download calendar file', onclick: () => {
         downloadText('frostline-events.ics', icsFor(rows.map((r) => r.ev), { alarms: [...chosen], nowMs: Date.now() }));
         ctx.toast('Calendar file ready');

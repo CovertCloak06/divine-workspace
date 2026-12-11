@@ -9,6 +9,8 @@
 export const SUPABASE_URL = 'https://rqfmlniwobkvlenrqfjr.supabase.co';
 export const SUPABASE_KEY = 'sb_publishable_Ncfyn2GkHxm8nnQZrA6hhA_Zgq2-ktn';
 export const ACCOUNT_FN = `${SUPABASE_URL}/functions/v1/chat-account`;
+/** The phone-reminder sender (Wave 4 step 2); phones only ever GET its public key. */
+export const PUSH_FN = `${SUPABASE_URL}/functions/v1/chat-push`;
 export const EMAIL_DOMAIN = 'frostline.invalid';
 export const STORAGE_KEY = 'sb-rqfmlniwobkvlenrqfjr-auth-token';
 const LIB_URL = new URL('../vendor/supabase-js-2.119.2.min.js', import.meta.url).href;
@@ -106,7 +108,7 @@ export class ChatApi extends EventTarget {
     try {
       return await this.loadProfile();
     } catch (e) {
-      if (isAuthError(e)) { await this.signOut(); return null; }
+      if (isAuthError(e)) { await this.signOut({ forced: true }); return null; }
       throw e;
     }
   }
@@ -117,7 +119,7 @@ export class ChatApi extends EventTarget {
     if (error) throw error;
     const row = Array.isArray(data) ? data[0] : data;
     if (!row) {                        // the login exists but the member was removed
-      await this.signOut();
+      await this.signOut({ forced: true });
       throw new Error('This account was removed from Frostline chat');
     }
     this.profile = row;
@@ -179,10 +181,16 @@ export class ChatApi extends EventTarget {
     }
   }
 
-  /** Sign out on THIS device only (other phones/computers stay signed in). */
-  async signOut() {
+  /** Sign out on THIS device only (other phones/computers stay signed in). Every way of signing
+   *  out comes here, so this phone's reminders always go with it. forced: the login was already
+   *  refused (an auth error) — the reminders are then only let go of on the phone itself. */
+  async signOut({ forced = false } = {}) {
     this.stopLive();
     this.signingOut = true;
+    try {
+      const push = await import('./chat-push.js');
+      await push.forgetThisPhone(this, { forced: forced || !this.user });
+    } catch { /* never stands in the way of signing out */ }
     try { await this.sb.auth.signOut({ scope: 'local' }); } catch { /* already gone */ }
     this.signingOut = false;
     this.user = null;
@@ -284,6 +292,20 @@ export class ChatApi extends EventTarget {
     });
   }
   deleteEvent(id) { return this.rpc('delete_event', { p_id: id }); }
+  // ---- phone reminders (Wave 4 step 2) ----
+  /** Save this phone for reminders. Resolves how many of my older phones were turned off (5 at most). */
+  pushSubscribe({ endpoint, p256dh, auth, version = 1, platform = null, old = null }) {
+    return this.rpc('push_subscribe', {
+      p_endpoint: endpoint, p_p256dh: p256dh, p_auth: auth, p_key_version: version, p_platform: platform, p_old_endpoint: old,
+    });
+  }
+  pushUnsubscribe(endpoint) { return this.rpc('push_unsubscribe', { p_endpoint: endpoint }); }
+  /** My phones with reminders: { id, platform, created_at, last_ok_at, key_version, endpoint_hash }. */
+  myPushDevices() { return this.rpc('my_push_devices').then((r) => r || []); }
+  /** My reminder picks for an event: minutes before ([] = off). */
+  setEventReminder(eventId, minutes) { return this.rpc('set_event_reminder', { p_event: eventId, p_minutes: minutes }); }
+  /** "Send me a test" to each of my phones (5 an hour). */
+  pushTest() { return this.rpc('push_test'); }
   /** The group's owner/R5: everyone may write (false), or only the owner and leaders (true). */
   setWhoCanWrite(conversationId, leadersOnly) {
     return this.rpc('set_who_can_write', { p_conversation: conversationId, p_leaders_only: !!leadersOnly });

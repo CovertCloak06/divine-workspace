@@ -233,7 +233,8 @@ siteSuite('events', (env) => {
     assert.equal(await page.locator('.ev-section button:has-text("＋ New event")').count(), 0);
     await page.click('.ev-section button:has-text("📅 Events (1)")');
     await page.waitForSelector(card('Bear Trap 1'));
-    assert.equal(await page.locator('.ev-card button').allTextContents().then((t) => t.join('|')), '📋 Copy for WoS|📅 Add to calendar');
+    assert.equal(await page.locator('.ev-card .ev-actions button').allTextContents().then((t) => t.join('|')), '📋 Copy for WoS|📅 Add to calendar');
+    assert.equal(await page.locator('.ev-card button').allTextContents().then((t) => t.filter((x) => !/^(\d+ min|When it starts)$/.test(x)).join('|')), '📋 Copy for WoS|📅 Add to calendar', '(besides the Remind me chips of the reminders step)');
     assert.equal(await page.locator('.chat-panel button:has-text("＋ New event"), .chat-panel button:has-text("✎"), .chat-panel button:has-text("🗑")').count(), 0);
     await page.click(`${card('Bear Trap 1')} button:has-text("📋 Copy for WoS")`);
     await toastIs(page, 'Copied — paste it in WoS');
@@ -251,7 +252,7 @@ siteSuite('events', (env) => {
     await openEvents(page);
     await page.click(`${card('Bear Trap 1')} button:has-text("📅 Add to calendar")`);
     await page.waitForSelector('.chat-sheet-wrap.open');
-    assert.deepEqual(await page.$$eval('.chat-sheet .chat-choice', (b) => b.map((x) => [x.textContent, x.getAttribute('aria-pressed')])), [['60 min', 'false'], ['30 min', 'false'], ['10 min', 'true']]);
+    assert.deepEqual(await page.$$eval('.chat-sheet .chat-choice', (b) => b.map((x) => [x.textContent, x.getAttribute('aria-pressed')])), [['60 min', 'false'], ['30 min', 'false'], ['10 min', 'true'], ['When it starts', 'false']]);
     assert.match(await page.textContent('.chat-sheet'), /Calendar copies don’t change when leaders change the time\./);
     const one = await download(page, '.chat-sheet button:has-text("Download calendar file")');
     assert.equal(one.name, 'frostline-bear-trap-1.ics');
@@ -648,11 +649,11 @@ siteSuite('events', (env) => {
     const rows = await tryAs(page, 'bob', 'group_events', { p_conversation: gid });
     assert.deepEqual(rows.ok.map((r) => r.title), ['Soon', 'Later', 'Over'], 'by next time, finished ones last');
     assert.equal(rows.ok[2].next_at, null);
-    assert.deepEqual(Object.keys(rows.ok[0]), ['id', 'kind', 'title', 'first_at', 'every_s', 'extra_s', 'duration_s', 'until_at', 'note', 'next_at', 'updated_at', 'updated_by_name']);
+    assert.deepEqual(Object.keys(rows.ok[0]), ['id', 'kind', 'title', 'first_at', 'every_s', 'extra_s', 'duration_s', 'until_at', 'note', 'next_at', 'updated_at', 'updated_by_name', 'my_minutes'], '(my_minutes: the reminders step)');
     assert.deepEqual(rows.ok.map((r) => r.updated_by_name), ['Alice', 'carol', null], 'a leader with no display name shows as her username');
     const mine = await tryAs(page, 'bob', 'my_events', {});
     assert.deepEqual(mine.ok.map((r) => r.title), ['Soon', 'Later'], 'the ended one-off is left out');
-    assert.deepEqual(Object.keys(mine.ok[0]), ['id', 'conversation_id', 'group_name', 'is_alliance', 'alliance_tag', 'kind', 'title', 'first_at', 'every_s', 'extra_s', 'duration_s', 'until_at', 'note', 'next_at']);
+    assert.deepEqual(Object.keys(mine.ok[0]), ['id', 'conversation_id', 'group_name', 'is_alliance', 'alliance_tag', 'kind', 'title', 'first_at', 'every_s', 'extra_s', 'duration_s', 'until_at', 'note', 'next_at', 'my_minutes']);
     // demoted: the name goes
     await backend(page, (g) => { const f = window.__fakeChat; f.as('alice').rpc('set_group_role', { p_conversation: g, p_user: f.idOf('carol'), p_role: 'member' }); }, gid);
     const after = await tryAs(page, 'bob', 'group_events', { p_conversation: gid });

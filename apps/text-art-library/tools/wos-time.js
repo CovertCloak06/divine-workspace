@@ -159,6 +159,12 @@ export const iconOf = (kind) => (PRESETS[kind] || PRESETS.other).icon;
 /** The repeat choices in the editor (seconds; null = only once). */
 export const REPEATS = [[86400, 'Every day'], [172800, 'Every 2 days'], [604800, 'Every week'], [1209600, 'Every 2 weeks'], [2419200, 'Every 4 weeks'], [null, 'Only once']];
 export const LASTS = [[600, '10 min'], [1800, '30 min'], [2400, '40 min'], [3600, '1 hour'], [7200, '2 hours'], [14400, '4 hours']];
+/** Phone reminders and calendar alarms: minutes before the start. 0 = "When it starts" — the
+ *  owner has not confirmed that choice yet: to drop it, take the 0 out of this one list (the
+ *  database accepts it either way). */
+export const REMIND_MINUTES = [60, 30, 10, 0];
+/** "60 min", or "When it starts" for 0. */
+export const remindLabel = (m) => (Number(m) === 0 ? 'When it starts' : `${m} min`);
 
 /* ------------------------------------------------------------ calendar file (.ics) */
 const esc = (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
