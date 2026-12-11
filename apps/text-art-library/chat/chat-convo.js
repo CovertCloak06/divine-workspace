@@ -244,6 +244,8 @@ export function conversationScreen(app, { id }) {
       canMark: () => canWrite(), onMissing: () => { updateNotice(); draw(); },
     }) : null),
     canOpenPiece: (pid) => typeof app.host.hasPiece === 'function' && app.host.hasPiece(pid),
+    artHidden: (m) => app.artHidden(m),   // wos135: 18+ art stays covered until the age check
+    askAge: () => app.askAge(),
     openInGallery: (pid) => { app.close(); app.host.openPiece(pid); },
     retry: (item) => app.outbox.retry(item.client_id),
     discard: async (item) => {
@@ -467,6 +469,15 @@ export function conversationScreen(app, { id }) {
   app.outbox.addEventListener('sent', onOutboxSent);
   app.outbox.addEventListener('change', onOutboxChange);
   unsubs.push(() => app.outbox.removeEventListener('sent', onOutboxSent), () => app.outbox.removeEventListener('change', onOutboxChange));
+  // wos135: the age check was confirmed (or 18+ art hidden again) — art cards follow at once
+  const onAge = () => {
+    if (!loaded) return;
+    const wasNear = nearBottom();
+    draw();
+    if (wasNear) toBottom();
+  };
+  window.addEventListener('frostline:age', onAge);
+  unsubs.push(() => window.removeEventListener('frostline:age', onAge));
 
   async function openArtDrawer() {
     const piece = await artDrawer(app);
@@ -575,6 +586,7 @@ export function conversationScreen(app, { id }) {
       case 'copy': await copyText(cur.body || ''); app.toast('Copied'); break;
       case 'copyCode': app.toast((await copyText(giftCodeOf(cur))) ? COPIED : COPY_FAILED); break;
       case 'copyArt': app.copyArtForWos(cur, null); break;
+      case 'askAge': app.askAge(); break;   // wos135: covered 18+ art — the birth-year check
       case 'pin': setPin(cur, true); break;
       case 'unpin': setPin(cur, false); break;
       case 'announce':

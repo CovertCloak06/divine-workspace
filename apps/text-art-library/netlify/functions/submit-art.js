@@ -3,12 +3,21 @@
 // DIRECT-PUBLISH user submissions with server-enforced ownership. Every visitor
 // device holds a secret random token (generated client-side); the server stores
 // only sha256(token) per piece. A created piece goes STRAIGHT into the public
-// library (no approval queue — Frostline is an adult gallery behind the 18+
-// gate). Update/delete require presenting the matching token — so users can
-// manage ONLY their own art. The admin password (Bearer) overrides ownership.
+// library (no approval queue). Update/delete require presenting the matching
+// token — so users can manage ONLY their own art. The admin password (Bearer)
+// overrides ownership.
+//
+// wos135 — 18+ only where it's needed. Each piece has an `adult` marker:
+//   adult: false  → All ages (only a curator/admin can set this)
+//   adult: true   → 18+ (a curator, or the submitter for their own art)
+//   no `adult`    → not sorted yet, which COUNTS AS 18+ (the app hides it from
+//                   visitors who have not confirmed their age)
+// Submissions are not reviewed, so they never start All ages: a submitter who
+// sends adult:false is refused (403). An owner edit that changes the art, title
+// or search words takes a curator's "All ages" away again (back to not sorted).
 //
 // Body shapes:
-//   { action:'create', ownerToken, piece:{id,title,tags,art,width,height} }
+//   { action:'create', ownerToken, piece:{id,title,tags,art,width,height,adult?} }
 //   { action:'update', ownerToken, piece:{...} }     // owner or admin
 //   { action:'delete', ownerToken, id }              // owner or admin
 //
@@ -34,9 +43,9 @@ const MAX_TAG_LEN = 24;
 const MAX_PIECES_PER_OWNER = 100;  // simple anti-spam cap on live pieces
 
 // Narrow PROHIBITED-content screen — hard legal red lines only (terms that
-// suggest minors in an adult gallery). With no review queue, a match is
-// REJECTED outright at submit time. This is NOT a maturity filter: adult
-// content is the point of the gallery; only clearly-prohibited terms match.
+// suggest minors alongside 18+ art). With no review queue, a match is
+// REJECTED outright at submit time. This is NOT a maturity filter (that is the
+// per-piece `adult` marker); only clearly-prohibited terms match.
 const BLOCK_TERMS = [
   'child', 'children', 'kid', 'kids', 'minor', 'minors', 'underage',
   'preteen', 'pre-teen', 'loli', 'lolita', 'shota', 'jailbait', 'toddler',
@@ -79,7 +88,24 @@ function validatePiece(p) {
       if (typeof t !== 'string' || !t.trim() || t.length > MAX_TAG_LEN) return 'Invalid tags';
     }
   }
+  if (p.adult != null && typeof p.adult !== 'boolean') return 'Invalid adult';
   return null;
+}
+
+// wos135: who may say what about `adult`. Only the admin (curator) may mark art
+// All ages; anyone may mark their own art 18+.
+const ALL_AGES_REFUSED = 'Only a curator can mark art All ages';
+const sameContent = (a, b) => a.title === b.title && a.art === b.art
+  && JSON.stringify(a.tags) === JSON.stringify(b.tags);
+/* The marker an owner/admin update stores. `sent` is what the request said
+ * (true / false / undefined), `prev` the stored record (or null). */
+function adultAfterUpdate(sent, prev, next, isAdmin) {
+  if (sent === true) return true;
+  if (sent === false && isAdmin) return false;
+  if (!prev || typeof prev.adult !== 'boolean') return undefined;      // still not sorted
+  if (prev.adult === true) return true;                                // 18+ stays 18+
+  // All ages survives an owner edit only when nothing a visitor sees changed
+  return isAdmin || sameContent(prev, next) ? false : undefined;
 }
 
 // The exact public piece shape — identical to admin-authored pieces. Nothing
@@ -127,6 +153,10 @@ export const handler = async (event) => {
       if (!isAdmin && !/^user-/.test(p.id)) {
         return json(400, { error: "Submission ids must start with 'user-'" });
       }
+      // wos135: new art is never All ages on a visitor's word (not reviewed).
+      const sentAdult = body.piece.adult;
+      if (sentAdult === false && !isAdmin) return json(403, { error: ALL_AGES_REFUSED });
+      const rec = typeof sentAdult === 'boolean' ? { ...p, adult: sentAdult } : p;
 
       if (isProhibited(p.title + '\n' + p.art + '\n' + p.tags.join(' '))) {
         return json(400, { error: 'This submission contains prohibited content and cannot be published' });
@@ -154,9 +184,10 @@ export const handler = async (event) => {
         }
       }
 
-      // DIRECT PUBLISH: the piece goes straight into the public library.
+      // DIRECT PUBLISH: the piece goes straight into the public library
+      // (wos135: as 18+ — not sorted, or marked 18+ by its submitter).
       await Promise.all([
-        store.set(`piece/${p.id}`, JSON.stringify(p)),
+        store.set(`piece/${p.id}`, JSON.stringify(rec)),
         store.set(`owner/${p.id}`, ownerHash || 'admin'),
         store.delete(`deleted/${p.id}`),
       ]);
@@ -171,6 +202,9 @@ export const handler = async (event) => {
       if (isProhibited(p.title + '\n' + p.art + '\n' + p.tags.join(' '))) {
         return json(400, { error: 'This update contains prohibited content and cannot be published' });
       }
+      // wos135: an owner can never mark art All ages (only a curator can).
+      const sentAdult = body.piece.adult;
+      if (sentAdult === false && !isAdmin) return json(403, { error: ALL_AGES_REFUSED });
 
       // OWNERSHIP GATE: only the owner of this id (or the admin) may touch it.
       // The owner record is the authority — if it doesn't exist, nothing was
@@ -192,15 +226,21 @@ export const handler = async (event) => {
       // submitter can never choose categories (sanitizePiece has no tabs).
       let prevVerified = false;
       let prevTabs = [];
+      let prev = null;
       try {
         const prevRaw = await store.get(`piece/${p.id}`);
         if (prevRaw !== null) {
-          const prev = JSON.parse(prevRaw);
+          prev = JSON.parse(prevRaw);
           prevVerified = !!prev.wosVerified;
           if (Array.isArray(prev.tabs)) prevTabs = prev.tabs.filter((t) => typeof t === 'string' && t).slice(0, 40);
         }
-      } catch { /* corrupt/missing previous record — treat as unverified, no tabs */ }
-      const record = { ...p, wosVerified: prevVerified, ...(prevTabs.length ? { tabs: prevTabs } : {}) };
+      } catch { prev = null; /* corrupt/missing previous record — treat as unverified, no tabs, not sorted */ }
+      // wos135: the 18+ marker (see adultAfterUpdate — never All ages on an owner's word)
+      const adult = adultAfterUpdate(sentAdult, prev && typeof prev === 'object' ? prev : null, p, isAdmin);
+      const record = {
+        ...p, wosVerified: prevVerified, ...(prevTabs.length ? { tabs: prevTabs } : {}),
+        ...(typeof adult === 'boolean' ? { adult } : {}),
+      };
       // NOTE: no tombstone clear here — only admin actions may undelete an id.
       await store.set(`piece/${p.id}`, JSON.stringify(record));
       return json(200, { ok: true, live: true });

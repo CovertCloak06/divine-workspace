@@ -14,6 +14,9 @@
  *   art           the art string (NBSP-spaced)
  *   wosVerified   (optional) true if confirmed working in WoS chat
  *   wosRisk       (optional) true if pre-flagged as potentially broken
+ *   adult         (optional, wos135) false = All ages, true = 18+. Missing = not sorted
+ *                 yet, which COUNTS AS 18+ (hidden until a device confirms the age check).
+ *                 Only the curator sets it; nothing here is pre-marked.
  *
  * Spaces below are U+00A0 (non-breaking) where alignment matters.
  */

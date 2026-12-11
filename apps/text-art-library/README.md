@@ -155,6 +155,73 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
+## 18+ art — only where it's needed (wos135)
+
+Frostline used to show a full-screen "Adults Only — 18+" birth-year check before anything painted
+(wos93). Now **nothing is gated on load**: the game tools, chat (sign-in and every screen), alliance
+join links (`#join=…`), event links (`#chat-events=…`), Send feedback and all-ages art open at once.
+Only 18+ art stays behind the same birth-year check.
+
+- **Each piece has its own marker, `adult`**, stored on the piece itself (`piece/<id>` in Blobs, and
+  in `art.js` when exported):
+  - `adult: false` — **All ages**. Only a curator (the unlocked editor) can set it.
+  - `adult: true` — **18+**. Set by the curator, or by a submitter for their own art.
+  - **no marker** — not sorted yet, which **counts as 18+**. Every piece from before wos135 and every
+    new submission starts here (submissions go live unreviewed, so they never start All ages).
+    Anything that is not exactly `true`/`false` also counts as 18+. **Nothing ships pre-marked** —
+    the owner decides.
+- **Who can change it, enforced on the server:** `save-art` (the curator's tools) needs the editor
+  password, like every other curator edit. `submit-art` refuses `adult: false` from a submitter
+  (403 "Only a curator can mark art All ages"), accepts `adult: true`, and refuses anything else
+  that is not true/false (400). When an owner edits their own piece, 18+ stays 18+; a curator's
+  All ages stays only if the art, title and search words are unchanged — otherwise it goes back to
+  not sorted (18+) until the curator looks again. The admin password can set either through
+  `submit-art` too. (The Cloudflare `functions/api/` copy has no `submit-art`; its `save-art` is
+  editor-only, so the same rule holds.)
+- **A device that has not confirmed its age** sees only All-ages art, plus one quiet row above the
+  gallery: **"🔞 18+ art is hidden — Show 18+ art"**. 18+ pieces are left out of every tab, search,
+  Favorites (and its count), My art, Drafts, the 🆕 New / 🔥 Popular rails and the chat's 🎨 art
+  drawer (which has the same quiet row). The picture view — a remembered picture, the chat's
+  "Open in gallery", the admin "View art" — shows a cover instead: **"🔞 This piece is 18+ — Show
+  18+ art"**, with no title, art, size, Copy or Send. Copy refuses (it opens the check). In chat, a
+  shared art card (messages, your own unsent ones, 📌 pins and 📣 announcements) whose piece is not
+  marked All ages — or that the gallery does not know — is drawn as **"🔞 18+ art — tap to confirm
+  your age"**: the art text, its title and its Copy button are not put on the page until confirmed,
+  and the message menu offers "Show 18+ art" instead of "Copy for WoS". Editor analytics hide the
+  preview too.
+- **The check** is the same card as before (`#content-gate`), rewritten: *"Some art here is for adults
+  only. To see it, enter your birth year — you must be 18 or older…"*. A self-declared birth year:
+  the **boundary year is refused** (someone born in this year − 18 may still be 17), and so is
+  anything that is not a 4-digit year up to this year. **"I'm under 18 — Close"** (or Esc) closes it
+  and keeps 18+ hidden — nobody is sent away from the site any more; after a refusal the check closes
+  by itself. Confirming is remembered **per device** under the same key as before,
+  **`localStorage['frostline:age18']`**, so anyone who confirmed under wos93 is not asked again (if
+  the browser blocks storage, it lasts until the page is closed). While it is open the rest of the
+  page is out of reach (`inert`), even over chat.
+- **☰ › Art › "Hide 18+ art on this device"** removes the confirmation (18+ art goes at once, also in
+  chat and in other open tabs). Before confirming, the same row reads **"Show 18+ art"**.
+- **Curator tools** (unlocked editor only; the curator confirms their age like everyone else):
+  - an **All ages / 18+** chip on every card, next to 🏷 tabs — one tap switches and saves at once
+    (green = All ages, red = 18+, dashed = not sorted yet);
+  - **"Who can see it"** in the save sheet: All ages / 18+ (new art starts not sorted). Visitors
+    get "🔞 Mark it 18+" instead, and a note that new art shows as 18+ until a curator marks it;
+  - **☰ › Editor tools › Sort art for all ages** (with a count of what is left): one piece at a
+    time, big **All ages / 🔞 18+ / Skip** buttons and **"123 left"**. Published art first, drafts
+    last; skipped pieces stay 18+ and come round again ("Go through the skipped ones").
+  - **⬇ Download Art (.js)** keeps the markers.
+- **Honest limits.** This is a self-declared birth year, exactly like before — not age
+  verification. 18+ pieces are still in the public data the site loads: `get-art` returns every
+  piece (with its marker) to anyone, and `art.js` bundles the seed art; hiding them is done by the
+  app. `get-art` reads every piece record itself, so it *could* easily leave 18+ pieces out unless
+  asked with a flag (e.g. `?adult=1` after the check) — not built in wos135: anyone can still add the
+  flag and `art.js` stays public, so it would only make casual downloads smaller, at the cost of a
+  second fetch after confirming and an offline cache split in two.
+- **Going live:** deploy the files (no database or Blobs change, nothing to migrate). Until the
+  curator sorts the art, a visitor who has not confirmed sees **no art** — just the quiet row (and
+  "Nothing here is marked all ages yet. ❄"); everyone who confirmed before sees everything as
+  today. Then sort: ☰ › Editor tools › **Sort art for all ages**.
+- Tests: `tests/gallery/age.test.mjs`.
+
 ## Chat (wos123 → wos134)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
@@ -173,9 +240,10 @@ the menu (☰), for everyone; the ☰ button shows a red count for unread messag
   members not yet in an alliance — paste an alliance join link), **Chat account** (name, password,
   sign out) and **Chat admin** (chat admins only).
 - **Art** — Favorites (grey count), Submit art, My art, Drafts (gallery editor), Share Frostline
-  (copies the site link). None of these ever needs a sign-in.
-- **Send Feedback**, then **Editor tools** (gallery editor only): Bug Inbox, Analytics, Character
-  Palette, Site Text, Change Password.
+  (copies the site link), and (wos135) Show 18+ art / Hide 18+ art on this device. None of these
+  ever needs a sign-in.
+- **Send Feedback**, then **Editor tools** (gallery editor only): Sort art for all ages (wos135),
+  Bug Inbox, Analytics, Character Palette, Site Text, Change Password.
 
 How it works: `chat/boot.js` (the only chat file visitors download) is the single writer of
 `<html data-chat="visitor|saved|waiting|member">` and of the chat rows. At page load it only knows
@@ -605,6 +673,10 @@ Browser tests run the real function files against an in-memory Blobs stand-in (n
 node --import ./tests/gallery/_helpers/register.mjs --test tests/gallery/*.test.mjs
 ```
 
+`tests/gallery/age.test.mjs` covers 18+ art (wos135: the gallery, the check, chat cards, the curator
+tools, and `submit-art` / `save-art` refusing what a visitor may not do). Every other browser test
+opens the app as a device that already confirmed the age check (`env.app({ age: true })`, the
+default); pass `age: false` for a visitor who never did.
 `tests/gallery/chat.test.mjs` (with `announce.test.mjs` for announcements and `menu.test.mjs` for the
 ☰ menu) drives the chat against a fake Supabase that lives in the test browser
 (`tests/gallery/_helpers/fake-supabase.js`, which mirrors the database functions and the shapes they

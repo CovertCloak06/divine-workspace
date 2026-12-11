@@ -133,8 +133,27 @@ function swipeToReply(row, bubble, fn) {
   bubble.addEventListener('pointercancel', () => { start = null; row.style.transform = ''; row.classList.remove('is-swiping'); });
 }
 
+/**
+ * wos135: 18+ art in chat. For a viewer who has not confirmed the gallery's age check, a card
+ * whose piece is not marked All ages is drawn as this cover: no title, no art and no copy
+ * button in the page. Tapping it opens the birth-year check (askAge → true once confirmed);
+ * then `show()` builds the real card in its place (an open conversation also redraws itself
+ * on the 'frostline:age' event).
+ */
+export function coveredArt(askAge, show) {
+  const btn = h('button', { class: 'cm-art-cover', type: 'button', text: '🔞 18+ art — tap to confirm your age' });
+  const wrap = h('div', { class: 'cm-art is-covered' }, btn);
+  btn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const ok = typeof askAge === 'function' ? await askAge() : false;
+    if (ok && wrap.isConnected && show) wrap.replaceWith(show());
+  });
+  return wrap;
+}
+
 /** The art block inside a message: title, the WoS bubble, Copy for WoS / Open in gallery. */
 function artBlock(m, ctx) {
+  if (ctx.artHidden && ctx.artHidden(m)) return coveredArt(ctx.askAge, () => artBlock(m, ctx));   // wos135
   const copyBtn = h('button', { class: 'chat-btn small cm-art-copy', type: 'button', text: '📋 Copy for WoS' });
   copyBtn.addEventListener('click', (e) => { e.stopPropagation(); ctx.copyArt(m, copyBtn); });
   const canOpen = m.art_id && ctx.canOpenPiece(m.art_id);
@@ -248,9 +267,11 @@ export function pendingEl(item, ctx) {
   }
   if (item.body) bubble.append(bodyText(item.body, ctx));
   if (item.art) {
-    bubble.append(h('div', { class: 'cm-art' },
+    const art = () => h('div', { class: 'cm-art' },
       h('div', { class: 'cm-art-title', text: `🎨 ${item.art.title || 'Art'}` }),
-      wosArt(item.art.art)));
+      wosArt(item.art.art));
+    // wos135: covered too while 18+ art is hidden on this device (e.g. hidden again after sending)
+    bubble.append(ctx.artHidden && ctx.artHidden({ art_id: item.art.id ?? null }) ? coveredArt(ctx.askAge, art) : art());
   }
   const meta = h('div', { class: 'cm-meta cm-pending-meta', role: item.state === 'failed' ? 'alert' : null },
     h('span', { text: item.state === 'failed' && item.error ? `Not sent: ${item.error}`

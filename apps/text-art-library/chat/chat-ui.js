@@ -750,8 +750,24 @@ export class ChatApp {
     this.toast('Copied');
   }
 
+  /** wos135: shared art stays covered — no title, no art, no copy — unless the gallery marked
+   *  its piece All ages or this device confirmed the 18+ check. Art the gallery does not know
+   *  (deleted, not loaded, no id) counts as 18+. */
+  artHidden(m) {
+    const host = this.host;
+    if (typeof host.adultOk === 'function' && host.adultOk()) return false;
+    const id = m?.art_id ?? m?.art?.id ?? null;
+    return !(id && typeof host.isAllAges === 'function' && host.isAllAges(id));
+  }
+
+  /** The gallery's birth-year check (resolves true once confirmed). */
+  askAge() {
+    return typeof this.host.askAge === 'function' ? this.host.askAge() : Promise.resolve(false);
+  }
+
   /** Copy shared art for the game (spaces become game-safe spaces) and say where to paste. */
   async copyArtForWos(m, btn) {
+    if (this.artHidden(m)) { this.askAge(); return; }   // wos135: 18+ art — the check first
     const text = m.art_text || m.art?.art || '';
     if (!text) return;
     if (btn && typeof this.host.copyArt === 'function') await this.host.copyArt(text, btn);
