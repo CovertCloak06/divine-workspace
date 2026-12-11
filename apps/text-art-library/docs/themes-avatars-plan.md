@@ -10,12 +10,20 @@ the stock WoS-style look, and pick their own avatar.
 | When | **After all of Wave 4** (events, reminders, calculator, polls, gift codes, activity chart) |
 | Avatars | **Built-in set first**: Frostline-drawn avatars (original icons and text-art faces, with a colour and a frame). No uploads, nothing to moderate. Photo upload can come later. No game art. |
 | Sync | **Synced for signed-in members**: a member's theme and avatar are saved to their chat account and follow them to every device. Visitors (no account) keep a per-device theme. |
+| How much each person can change | **Option A plus text size** (owner, 2026-12-11) — see below |
 
-## Open
+## Themes: option A plus text size
 
-- **How much each person can change**: A (ready-made themes + own accent and background
-  colour) or C (A plus every colour, card roundness, button thickness and text size).
-  Explained to the owner on 2026-12-11; waiting for the pick.
+- A "My look" screen in ☰ with about 6–8 ready-made looks: Frostline (today's WoS style,
+  the default), Frostfire, Aurora, Monochrome, plus new ones (e.g. Midnight, Light, and an
+  extra-readable high-contrast look).
+- Two colour pickers: **Accent** (buttons, top bar) and **Background**.
+- Text colour is chosen automatically so it stays readable; a pick that would make text
+  hard to read is nudged to the nearest readable colour.
+- **Text size**: smaller / normal / larger.
+- Live preview, and "Reset to Frostline default" always works.
+- Not now (option C, can be added later under "More options"): separate card / title bar /
+  search bar / bubble colours, card roundness, button thickness.
 
 ## What exists today (starting point)
 
