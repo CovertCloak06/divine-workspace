@@ -75,6 +75,15 @@ export class ChatApp {
     } catch (e) { return e?.code === 'PGRST202' ? [] : null; }
   }
 
+  /** Phone reminders: once per page load for each member, quietly check this phone is still
+   *  signed up (chat-push.js; it never asks the person anything). */
+  reconcilePush() {
+    const uid = this.me?.id;
+    if (!uid || this.me.pending || this.pushChecked === uid) return;
+    this.pushChecked = uid;
+    import('./chat-push.js').then((m) => m.reconcile(this)).catch(() => {});
+  }
+
   /* ---------- the Supabase connection ---------- */
   getApi() {
     if (this.api) return Promise.resolve(this.api);
@@ -219,6 +228,7 @@ export class ChatApp {
       if (!this.me || this.me.pending) return;     // a waiting account holds no live connection
       this.outbox.load(this.me.id);
       api.startLive();
+      this.reconcilePush();
       await this.refreshAll();
       this.schedulePolls();
     } catch {
@@ -248,6 +258,7 @@ export class ChatApp {
     }
     this.outbox.load(this.me.id);
     this.api.startLive();
+    this.reconcilePush();
     this.loaded = { convos: false, friends: false };
     this.errors = { convos: null, friends: null };
     this.reset(homeScreen);
@@ -706,7 +717,7 @@ export class ChatApp {
       if (error) throw error;
       await this.api.loadProfile();
     } catch {
-      await this.api.signOut();
+      await this.api.signOut({ forced: true });
       this.onSignedOut({ note: 'You were signed out. Sign in again to keep chatting.' });
     } finally {
       this.authFixing = false;

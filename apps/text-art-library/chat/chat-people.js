@@ -4,6 +4,7 @@ import { friendlyError, normUsername, USERNAME_RE } from './chat-api.js';
 import { h, clear, add, avatar, nameOf, shortTime, field, busy, copyText } from './chat-dom.js';
 import { conversationScreen } from './chat-convo.js';
 import { allianceTitle, joinUrl, joinMessage, groupLogSheet } from './chat-alliance.js';
+import { remindersSection } from './chat-reminders.js';
 
 function personMain(p, sub) {
   return h('span', { class: 'chat-person-main' },
@@ -233,6 +234,7 @@ export function settingsScreen(app) {
       h('h3', { class: 'chat-section-title', text: 'You' }),
       h('p', { class: 'chat-dim', text: `Username: @${me.username}` }),
       field('Name shown in chats', disp), saveName),
+    remindersSection(app),
     h('section', { class: 'chat-section' },
       h('h3', { class: 'chat-section-title', text: 'Password' }),
       field('New password', pw1, 'At least 8 characters.'), field('Type it again', pw2), pwErr, savePw),
@@ -263,7 +265,7 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
 
   let ticket = 0;
   /** Paint the pane only if this is still the newest request for the tab on screen. */
-  const paint = (t, ...nodes) => { if (t === ticket) clear(pane).append(...nodes); };
+  const paint = (t, ...nodes) => { if (t === ticket) clear(pane).append(...nodes.filter(Boolean)); };
   function draw() {
     const t = ++ticket;
     clear(tabs).append(tabBtn('invites', 'Invites'), tabBtn('alliances', 'Alliances'), tabBtn('members', 'Members'), tabBtn('reports', 'Reports'), tabBtn('room', 'Room'));
@@ -369,7 +371,15 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
         h('h3', { class: 'chat-section-title', text: 'Chat in numbers' }),
         h('p', { text: `${c.members} members · ${c.groups} groups · ${c.chats} chats in all · biggest group ${c.largest_group} people` }),
         h('p', { class: 'chat-dim', text: `${Number(c.messages_30d).toLocaleString()} messages in the last 30 days.` }),
-        h('p', { class: 'chat-dim', text: `Daily keep-awake check (stops the free plan pausing): last ${ping}.` })));
+        h('p', { class: 'chat-dim', text: `Daily keep-awake check (stops the free plan pausing): last ${ping}.` })),
+      // (a database before the reminders update has no such numbers)
+      c.push_devices === undefined || c.push_devices === null ? null : h('section', { class: 'chat-section rm-room' },
+        h('h3', { class: 'chat-section-title', text: 'Phone reminders' }),
+        h('p', { text: `${Number(c.push_devices)} ${Number(c.push_devices) === 1 ? 'phone has' : 'phones have'} reminders on.` }),
+        h('p', { class: 'chat-dim', text: `Last 7 days: ${Number(c.push_sent_7d).toLocaleString()} sent, ${Number(c.push_failed_7d).toLocaleString()} could not be delivered.` }),
+        Number(c.push_bad_token_24h) > 0
+          ? h('p', { class: 'chat-error', text: `${Number(c.push_bad_token_24h)} calls to the reminder sender with a wrong key in the last day. If this keeps growing, ask Claude to check it.` })
+          : null));
   }
 
   async function drawMembers(t) {

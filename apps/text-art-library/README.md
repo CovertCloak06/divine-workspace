@@ -155,7 +155,7 @@ You can ship with either or both backends in the folder — the client picks whi
 - **Favorites** is its own button at the bottom of the search panel (thumbs-up + "Favorites"), not a tab; likes are per device (`frostline:liked-art`).
 - Card footer (wos122): the Copy pill on top, centred; the thumbs-up in the bottom-left corner and the flag in the bottom-right corner. On phones the search bar takes the full width of the panel and the tabs are smaller.
 
-## Chat (wos123 → wos130)
+## Chat (wos123 → wos131)
 
 Invite-only messaging inside the gallery: friends, one-to-one chats, group chats, and sending a
 gallery piece to a friend ("💬 Send to a friend" in the picture view). **Chat** is the first item in
@@ -225,7 +225,9 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   member ranks and the group log), `20261210010000_chat_wave1_fixes.sql` (the Wave 1 review fixes),
   `20261210020000_chat_alliances.sql` (Wave 2 step 2: alliances, join links, waiting accounts,
   approvals), `20261210030000_chat_alliance_fixes.sql` (the step 2 review fixes) and
-  `20261211000000_chat_announcements.sql` (Wave 2 step 3: announcements, below). Apply them in order
+  `20261211000000_chat_announcements.sql` (Wave 2 step 3: announcements, below),
+  `20261213000000_chat_events.sql` (Wave 4 step 1: events) and `20261214000000_chat_reminders.sql`
+  (Wave 4 step 2: phone reminders — then deploy the `chat-push` Edge Function, below). Apply them in order
   (Supabase dashboard → SQL, or the CLI), each file as ONE request (the dashboard runs it as one
   transaction), **always before** deploying the browser code that needs them (the old browser code
   keeps working on the new database; the new code does not work on the old one). Then redeploy
@@ -321,6 +323,39 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     top; a row opens the chat Events screen and Back (the "‹ Game time" link, or the phone's Back) returns to
     the tool. The tool's code loads on the first tap (`tools/tools-boot.js` is the only part that loads with
     the gallery). Tests: `tools.test.mjs`, `events.test.mjs`, `wos-time.test.mjs`.
+- **Wave 4, step 2 — Phone reminders** (wos131, `20261214000000_chat_reminders.sql` + the Edge Function
+  `supabase/functions/chat-push`; screens in `chat/chat-reminders.js`, browser plumbing in `chat/chat-push.js`,
+  the notifications themselves in `sw.js`):
+  - **Per phone, opt-in.** Chat account → *Phone reminders* → "🔔 Turn on reminders on this phone" (the browser
+    asks only after that tap), "Send me a test" (5 an hour), "Turn off on this phone", and *Quiet hours (my time)*
+    (reminders still come, without a sound). The Events screen shows "🔕 Reminders are off on this phone — 🔔 Turn
+    on" until this phone is on. In an iPhone Safari tab the button is replaced by "Share → Add to Home Screen, then
+    open Frostline from its icon" (Web Push needs the Home Screen app, iOS 16.4+). Up to 5 phones per person: a 6th
+    turns off the one used least recently, and says so.
+  - **Per event, per person:** "Remind me" chips on each event card — 60 / 30 / 10 min and *When it starts* (0; the
+    owner has not confirmed that one yet: it is the single `0` in `REMIND_MINUTES` in `tools/wos-time.js`, and the
+    database accepts it either way). Nothing is ticked for you. "📅 Add to calendar" starts with your own picks.
+  - **How it is sent:** pg_cron runs `push_tick()` every minute → it queues what is due (once per phone, only for
+    current members, at most 12 reminder pushes an hour per person) → only then pg_net wakes `chat-push` → which
+    claims a batch (`push_claim`, leased 90 s), sends Web Push (web-push 3.6.7 encrypts; one signed VAPID token per
+    push service, reused 6 h), and reports back (`push_settle`: 404/410 removes the phone, 429/5xx try again after
+    Retry-After or 1/2/4/8 min). The phone writes the words itself from checked fields ("Bear Trap 1 · 19:00 UTC ·
+    20:00 your time" / "in 28 min"); a tap opens that group's Events (`#chat-events=…`, also read on page load).
+    Leaving, removal and bans drop that person's reminders for the group. Push addresses must be on one allow-list
+    (`chat_push_endpoint_ok`: Google FCM, Mozilla, Apple, Windows; Samsung Internet's host is still to be checked on
+    a real Galaxy phone). A daily job (`push_prune`) clears old queue rows, dead phones, rate-limit rows older than 2
+    days and old cron history. Admin → Room shows "Phone reminders" numbers.
+  - **The version self-heal** in `index.html` no longer unregisters a service worker that holds a reminder
+    subscription (it is only updated), and every signed-in open quietly re-checks this phone (re-subscribes when the
+    browser dropped or renewed it); signing out (every path goes through `ChatApi.signOut`) removes this phone.
+  - **Setting it up live** (in this order): pg_cron and pg_net (Database → Extensions, or let the migration create
+    them); apply the migration (it schedules `frostline-push-tick` and `frostline-prune` and makes the database's own
+    wake-up token in `chat_meta`); create the Edge Function secrets `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (a fresh
+    pair, never in the repo) and `VAPID_SUBJECT` = `https://frostline-art.netlify.app`; deploy `chat-push` with
+    **verify_jwt = false**; then the browser code. Phones read the public key from `chat-push` (GET). **New keys:**
+    set new secrets plus `VAPID_VERSION=2`, and `update chat_meta set value = '2' where key = 'vapid_version'`; every
+    phone signs up again by itself the next time Frostline opens. Tests: `reminders.test.mjs`,
+    `tests/chat-functions/push.test.mjs`, and the reminders block of `tests/chat-db/test.sql`.
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".

@@ -43,12 +43,13 @@ export function downloadText(name, text, type = 'text/calendar;charset=utf-8') {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-/** "Alarm before: 60 · 30 · 10 min" — three toggle chips. `chosen` (a Set of minutes,
- *  10 ticked to begin with) changes as the person taps. */
-export function alarmChips(chosen = new Set([10]), { chip = 'wt-chip', row: rowClass = 'wt-chips', label = 'wt-label' } = {}) {
+/** "Alarm before: 60 · 30 · 10 min" — toggle chips (options: the minutes offered; 0 reads
+ *  "When it starts"). `chosen` (a Set of minutes, 10 ticked to begin with, or the person's own
+ *  reminder picks) changes as the person taps. */
+export function alarmChips(chosen = new Set([10]), { chip = 'wt-chip', row: rowClass = 'wt-chips', label = 'wt-label', options = [60, 30, 10] } = {}) {
   const row = el('div', { class: rowClass, role: 'group', 'aria-label': 'Alarm before, in minutes' });
-  for (const m of [60, 30, 10]) {
-    const b = el('button', { class: chip, type: 'button', 'aria-pressed': String(chosen.has(m)), text: `${m} min` });
+  for (const m of options) {
+    const b = el('button', { class: chip, type: 'button', 'aria-pressed': String(chosen.has(m)), text: m === 0 ? 'When it starts' : `${m} min` });
     b.addEventListener('click', () => {
       if (chosen.has(m)) chosen.delete(m); else chosen.add(m);
       b.setAttribute('aria-pressed', String(chosen.has(m)));

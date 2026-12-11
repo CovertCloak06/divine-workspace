@@ -833,3 +833,13 @@ section.chat-writers { gap: 8px; }
 .ev-savehint { min-height: 1.2em; }
 .chat-choice[aria-pressed="true"] { background: var(--c-accent); border-color: var(--c-accent); color: #fff; }
 .chat-choice[disabled], .chat-btn[aria-disabled="true"] { opacity: 0.55; }
+
+/* wos131: phone reminders — the Chat account part, the Events banner and the "Remind me" chips */
+.rm-section [hidden] { display: none !important; }
+.rm-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 12px; border-radius: 12px; background: rgba(74, 159, 212, 0.15); border: 1px solid var(--c-line); font-size: 14px; }
+.rm-banner p { margin: 0; flex: 1 1 180px; overflow-wrap: anywhere; }
+.rm-remind { display: flex; flex-direction: column; gap: 4px; }
+.chat-choice.small { min-height: 34px; padding: 4px 10px; font-size: 13px; }
+.rm-quiet { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.rm-quiet-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.rm-quiet-row .chat-field { flex: 1 1 120px; min-width: 0; }
