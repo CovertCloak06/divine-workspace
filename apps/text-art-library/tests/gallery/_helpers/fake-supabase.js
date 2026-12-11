@@ -1453,11 +1453,22 @@
    * State: db.activity [{ conversation_id, user_id, day ('YYYY-MM-DD', a UTC day), mask (bit h = UTC hour h) }],
    * db.activityWrites (how many times mark_read wrote: the database writes only when the hour's bit is new),
    * db.activityHits (the limit). db.seedActivity(groupId, [[username or id, 'YYYY-MM-DD', [hours]], …]) plants
-   * rows as they are (also for people outside the group). Leaving, removal and bans delete that person's rows
-   * for the group (the trigger), mirrored by activitySync(); alliance_activity counts current members only. */
+   * rows as they are (also for people outside the group). db.joinedDaysAgo(groupId, days, [usernames] | null)
+   * moves joins back (null: everyone) — only members in for a week count, as in the database. Leaving, removal
+   * and bans delete that person's rows for the group (the trigger), deleting an account all of theirs; mirrored
+   * by activitySync(); alliance_activity counts current members in for a week only, over the 28 complete UTC days
+   * before today. */
   const noActivity = !!(seed.noActivity || noGifts);
   Object.assign(db, { activity: [], activityWrites: 0, activityHits: {} });
   const activityDay = (day, add) => new Date(Date.parse(`${day}T00:00:00Z`) + add * GIFT_DAY).toISOString().slice(0, 10);
+  // "settled": joined at least 7 days before the start of today (UTC) — a day line, like the database's
+  const settled = (m) => Date.parse(m.joined_at) <= Date.parse(`${activityDay(utcToday(), -7)}T00:00:00Z`);
+  const settledCount = (cid) => membersOf(cid).filter(settled).length;
+  db.joinedDaysAgo = (cid, days, names = null) => {
+    const ids = names && new Set(names.map((n) => profileByName(n)?.id || n));
+    const t = new Date(Date.now() - days * GIFT_DAY).toISOString();
+    for (const m of db.members) if (m.conversation_id === cid && (!ids || ids.has(m.user_id))) m.joined_at = t;
+  };
   const activitySync = () => { db.activity = db.activity.filter((a) => db.convos.has(a.conversation_id) && db.profiles.has(a.user_id)); };
   db.seedActivity = (cid, list) => {
     for (const [who, day, hours] of list) {
@@ -1468,7 +1479,8 @@
     }
   };
   if (!noActivity) {
-    // mark_read: its work unchanged, then (a member of an alliance of 10+) this UTC hour's bit, written only when new
+    // mark_read: its work unchanged, then (a member of an alliance of 10+ members in for a week) this UTC hour's
+    // bit, written only when new (the database decides that first, with plain reads, and never fails on it)
     const markReadBefore = RPC.mark_read;
     RPC.mark_read = (me, args) => {
       const out = markReadBefore(me, args);
@@ -1478,7 +1490,7 @@
         const day = now.toISOString().slice(0, 10);
         const bit = 1 << now.getUTCHours();
         const row = db.activity.find((a) => a.conversation_id === cid && a.user_id === me && a.day === day);
-        if (!(row && (row.mask & bit)) && membersOf(cid).length >= 10) {
+        if (!(row && (row.mask & bit)) && settledCount(cid) >= 10) {
           if (row) row.mask |= bit; else db.activity.push({ conversation_id: cid, user_id: me, day, mask: bit });
           db.activityWrites += 1;
         }
@@ -1503,14 +1515,15 @@
         const c = db.convos.get(p_conversation);
         if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
         if (!c.is_alliance) throw fail('This chart is only for alliances', '22023');
-        if (rankIn(p_conversation, me) < 4) throw fail('Only R5/R4 can see when members open Frostline', '42501');
-        if (membersOf(p_conversation).length < 10) throw fail('The chart is for alliances of 10 or more members', '22023');
+        if (rankIn(p_conversation, me) < 4) throw fail('Only R5/R4 can see when members read the chat', '42501');
+        if (settledCount(p_conversation) < 10) throw fail('The chart is for alliances of 10 or more members who joined at least a week ago', '22023');
         if (!hit(db.activityHits, me, 30, 3600000)) throw fail('Up to 30 looks an hour — try again later', '54000');
         const today = utcToday();
-        const first = activityDay(today, -27);                 // the 28 UTC days that end today
+        const first = activityDay(today, -28);                 // the 28 complete UTC days before today
+        const counted = new Set(membersOf(p_conversation).filter(settled).map((m) => m.user_id));
         const people = Array.from({ length: 168 }, () => new Set());
         for (const a of db.activity) {
-          if (a.conversation_id !== p_conversation || a.day < first || a.day > today || !isMember(p_conversation, a.user_id)) continue;
+          if (a.conversation_id !== p_conversation || a.day < first || a.day >= today || !counted.has(a.user_id)) continue;
           const dow = new Date(`${a.day}T00:00:00Z`).getUTCDay();
           for (let hr = 0; hr < 24; hr++) if (a.mask & (1 << hr)) people[dow * 24 + hr].add(a.user_id);
         }
@@ -1746,6 +1759,7 @@
         if (m.pinned_by === target) m.pinned_by = null;
         if (m.announced_by === target) m.announced_by = null;
       }
+      db.activity = db.activity.filter((a) => a.user_id !== target);     // (the activity rows' foreign key)
       db.profiles.delete(target);
       db.users.delete(target);
       return reply(200, { ok: true });

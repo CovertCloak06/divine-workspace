@@ -231,7 +231,7 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   (Wave 4 step 2: phone reminders), `20261214100000_chat_push_keys.sql` (the reminder keys kept in the
   database) — then deploy the `chat-push` Edge Function, below — `20261215000000_chat_polls.sql` (Wave 4
   step 4: polls and time votes), `20261216000000_chat_gift_codes.sql` (Wave 4 step 5: gift codes) and
-  `20261217000000_chat_activity.sql` (Wave 4 step 6: the leaders' "When members open Frostline" chart). Apply
+  `20261217000000_chat_activity.sql` (Wave 4 step 6: the leaders' "When members read the alliance chat" chart). Apply
   them in order
   (Supabase dashboard → SQL, or the CLI), each file as ONE request (the dashboard runs it as one
   transaction), **always before** deploying the browser code that needs them (the old browser code
@@ -497,53 +497,80 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   - **Going live** (in this order): apply `20261216000000_chat_gift_codes.sql` (one request); check,
     read-only, that members can call 78 functions and visitors 1 and that `gift_codes` / `gift_marks` have
     row level security on; smoke-test with `zz_smoke_*` accounts only; then deploy the browser code (wos133).
-- **Wave 4, step 6 — When members open Frostline** (wos134, `20261217000000_chat_activity.sql`; the button and
-  the chart sheet in `chat/chat-activity.js`):
-  - **Confirmed by the owner (2026-12-11):** it shows when members **open Frostline** — not when they play the
-    game; only **R5/R4** see it; only in **alliances with 10 or more members**; hours with **fewer than 5 people
-    are hidden**.
-  - **What is kept:** opening an alliance chat (`mark_read`, which already runs whenever a chat is opened) sets
-    one bit for the current UTC hour in a row per alliance, member and UTC day (`activity_hours`: a 24-bit mask
-    — no times, no counts, no messages). It reads first and writes only when that hour's bit is new: at most one
-    small write per member, alliance and hour. Ordinary groups, one-to-one chats and alliances under 10 members
-    keep nothing. No live signal. Everything `mark_read` did before is unchanged.
+- **Wave 4, step 6 — When members read the alliance chat** (wos134, `20261217000000_chat_activity.sql`; the
+  button and the chart sheet in `chat/chat-activity.js`):
+  - **Scope (confirmed by the owner 2026-12-11; the review made the wording exact and tightened who counts):** it
+    shows when members **read the alliance chat** — the app marks the chat read (`mark_read`) when it is opened
+    and while it is on screen — not when they play the game, and not the gallery, one-to-one chats or other
+    groups; only **R5/R4** see it; only in **alliances with 10 or more members who joined at least a week ago**;
+    hours with **fewer than 5 people are hidden**.
+  - **What is kept:** reading an alliance chat sets one bit for the current UTC hour in a row per alliance,
+    member and UTC day (`activity_hours`: a 24-bit mask — no times, no counts, no messages). `mark_read` decides
+    with plain reads first and writes only when that hour's bit is new: at most one small write per member,
+    alliance and hour. Ordinary groups, one-to-one chats and alliances under 10 members in for a week keep
+    nothing. No live signal. Everything `mark_read` did before is unchanged.
+  - **Never in the way of reading:** only when a write is due does `mark_read` lock anything extra, and then
+    the group's row (key share) **before** its member row — the order of the functions that hold the group's
+    row and then change member rows (joins, the heir rule when an owner leaves or is removed). The old order
+    (member row first) could deadlock with them and undo the whole read mark. The activity part also runs in
+    its own exception block: if its lock or its write fails for any reason, the chat is still marked read and
+    only that hour is not kept.
   - **Who sees it:** on the alliance's info page (ⓘ), right under Events, R5/R4 of an alliance with 10+ members
-    get **📈 When members open Frostline** ("Only R5/R4 see this."). Nobody else ever sees the button, and the
-    database refuses them anyway: "You are not in this chat", "This chart is only for alliances", "Only R5/R4
-    can see when members open Frostline", "The chart is for alliances of 10 or more members".
-  - **The chart:** a heat-map of a fixed window — the 28 UTC days that end today (today and the 27 before it, so
-    each weekday counts 4 days). There is no way to pick another window, so two answers cannot be compared to
-    single out one person. Each square is a UTC weekday and hour: the number of different *current* members who
-    opened Frostline then on any of those days. The database hides every square under 5 people and rounds the
-    rest to the nearest 5; the app shades them on one blue ramp (dark = few, light = many) and draws a hidden
-    square as an empty dashed box ("fewer than 5") — never as a shade, so it never reads as "nobody".
+    get **📈 When members read the alliance chat** ("Only R5/R4 see this."). The button shows from the chats list
+    alone — drawing the info page never asks the database; opening the sheet does. Nobody else ever sees the
+    button, and the database refuses them anyway: "You are not in this chat", "This chart is only for alliances",
+    "Only R5/R4 can see when members read the chat", "The chart is for alliances of 10 or more members who joined
+    at least a week ago".
+  - **The chart:** a heat-map of a fixed window — the **28 complete UTC days before today** (each weekday counts 4
+    days). Today is kept but only shown from tomorrow, so the chart changes once a day, at 00:00 UTC: a leader
+    looking every few minutes never sees a square change the moment one more member opens the chat. There is no
+    way to pick another window, so two answers cannot be compared to single out one person. Each square is a UTC
+    weekday and hour: the number of different *current* members who had the chat open then on any of those days
+    — counting only members who had been in the alliance **at least 7 days at the start of today (UTC)**, so new
+    or borrowed accounts cannot pad a square or probe one person, and that set too changes only at 00:00 UTC.
+    The database hides every square under 5 people and rounds the rest to the nearest 5; the app shades them on
+    one blue ramp (dark = few, light = many) and draws a hidden square as an empty dashed box ("fewer than 5") —
+    never as a shade, so it never reads as "nobody".
     **Layout:** one row per UTC hour with your own time next to it ("19:00 · 20:00", or "19:00 · 2:00 PM" on a
-    12-hour phone), one column per UTC day, Mon … Sun; the day names stay on top while it scrolls down. (The
-    chat panel is at most 460px wide, so 24 hour columns would leave no room for your own time; hours down and
-    days across fits a 320px phone with no sideways scrolling and reads best at 360px.)
-  - **Peak line:** "Most online: 19:00–21:00 UTC (20:00–22:00 your time)". Rule: each UTC hour's total over the
-    week (hidden squares count 0); hours with at least 80% of the busiest hour's total are top hours; top hours
-    next to each other merge into one span, also across midnight; the span with the most people is shown (a
-    tie: the longer, then the earlier). Every hour within 80%: "Most online: about the same all day".
-  - **Always on the chart:** "Based on when members open Frostline, not on the game". Tapping a square (or the
-    arrow keys and Enter — one tab stop, each square has its own label for screen readers) shows its weekday and
-    hour in UTC and your time and "about N people" or "fewer than 5". With every square hidden or no data yet:
+    12-hour phone), and "+1" / "−1" when that is on your next / previous day ("22:00 · 03:30 +1" in India,
+    "07:00 · 11:00 PM −1" in Los Angeles); one column per UTC day, Mon … Sun; the day names stay on top while it
+    scrolls down. (The chat panel is at most 460px wide, so 24 hour columns would leave no room for your own
+    time; hours down and days across fits a 320px phone with no sideways scrolling and reads best at 360px.)
+  - **Peak line:** "Busiest in the chat: 19:00–21:00 UTC (20:00–22:00 your time)". Rule: each UTC hour's total
+    over the week (hidden squares count 0); hours with at least 80% of the busiest hour's total are top hours;
+    top hours next to each other merge into one span, also across midnight; spans are ranked by their total
+    people (a tie: the longer, then the earlier UTC start). Every hour within 80%: "Busiest in the chat: about
+    the same all day".
+  - **Always on the chart:** "Counts members who opened or had this chat on screen — not game activity. Last 4
+    full weeks (UTC), one count per person per hour." Tapping a square (or the arrow keys and Enter — one tab
+    stop, each square has its own label for screen readers) shows its weekday and hour in UTC and your time and
+    "about N different members had the chat open" or "fewer than 5". With every square hidden or no data yet:
     "Not enough data yet. Check again in a few days."
-  - **Cost and limits:** the button reads the chart once (that is how it knows the database has it); the answer
-    is kept 10 minutes per group and also fills the sheet; signing out forgets it. 30 looks an hour per person.
-    Leaving, removal and bans delete that person's rows for that alliance (a trigger of its own —
-    `chat_after_member_removed` is not changed); the daily clean-up (`push_prune`, its earlier work unchanged)
-    deletes rows from before the window's first day. Your own time uses today's clock offset, so right after a
-    clock change the older weeks are shown one hour off in your time (UTC is always right). On a database without
-    the update, the button never shows. Tests: `activity.test.mjs` and the "Activity (Wave 4 step 6)" block of
-    `tests/chat-db/test.sql`.
+  - **What the sheet does with each answer:** a database without the chart (PGRST202): "This chart is not
+    available yet." and the button goes for the rest of the session; too few members in for a week (22023): the
+    database's words; the hourly limit (54000): "You’ve looked a lot this hour — try again later."; not R5/R4 any
+    more (42501): the sheet closes with the database's words and the button goes; anything else (no signal):
+    its words and "Try again".
+  - **Cost and limits:** the sheet reads the chart; the answer is kept 10 minutes per group (a failed reload keeps
+    the rows read before) and signing out forgets it. 30 looks an hour per person. Leaving, removal and bans
+    delete that person's rows for that alliance (a trigger of its own — `chat_after_member_removed` is not
+    changed); the daily clean-up (`push_prune`, its earlier work unchanged) deletes rows the window no longer
+    needs (before today − 28). Your own time uses one moment per hour — that hour on today's UTC day — for the
+    row and its squares alike, so they always agree; right after a clock change the older weeks are shown one
+    hour off in your time (UTC is always right). Tests: `activity.test.mjs` and the "Activity (Wave 4 step 6)"
+    block of `tests/chat-db/test.sql`.
+  - **Not done, on purpose:**
+    - Hiding near-full squares (more than members − 5 people): too costly for small alliances.
+    - Random noise per square: it makes the numbers less true; complete days and the week-in rule answer the same attacks.
+    - The test fake mirrors the delete trigger on the three member-removal calls (and deleting an account) only: enough.
   - **Going live** (in this order): apply
     `20261217000000_chat_activity.sql` (one request); check, read-only, that members can call 79 functions and
     visitors 1, that `activity_hours` has row level security on and no rights for `anon` / `authenticated`, that
     the trigger `chat_activity_member_removed` is on `conversation_members`, and that `push_prune` holds the
     `activity_hours` line; smoke-test with `zz_smoke_*` accounts only (a member opening a smoke alliance chat
     still works; `alliance_activity` refuses a smoke member, and refuses a smoke R5 of an alliance under 10 with
-    "The chart is for alliances of 10 or more members"); then deploy the browser code (wos134).
+    "The chart is for alliances of 10 or more members who joined at least a week ago"); then deploy the browser
+    code (wos134).
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".
