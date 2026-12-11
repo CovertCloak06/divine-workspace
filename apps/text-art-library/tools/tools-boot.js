@@ -7,8 +7,8 @@
 // closes it (one history entry, like chat). Opening a chat screen from a tool closes the
 // tool and hands chat the same history entry; chat's Back reopens the tool.
 
-const LOADERS = { time: () => import('./game-time.js') };
-const TITLES = { time: 'Game time & events' };
+const LOADERS = { time: () => import('./game-time.js'), calc: () => import('./speedup-calc.js') };
+const TITLES = { time: 'Game time & events', calc: 'Speedup calculator' };
 const VERSION = (/[?&]v=([\w-]+)/.exec(import.meta.url) || [])[1] || '';
 
 let overlay = null;
