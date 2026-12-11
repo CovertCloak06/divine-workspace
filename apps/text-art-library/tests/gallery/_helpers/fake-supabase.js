@@ -1447,6 +1447,78 @@
     });
   }
 
+  /* ---------- the activity chart (Wave 4 step 6: supabase/migrations/20261217000000_chat_activity.sql) ----------
+   * Seed noActivity: true — the database before this update: alliance_activity does not exist (PGRST202) and
+   * mark_read keeps no hour bits. Every older database (noGifts and older) has none either.
+   * State: db.activity [{ conversation_id, user_id, day ('YYYY-MM-DD', a UTC day), mask (bit h = UTC hour h) }],
+   * db.activityWrites (how many times mark_read wrote: the database writes only when the hour's bit is new),
+   * db.activityHits (the limit). db.seedActivity(groupId, [[username or id, 'YYYY-MM-DD', [hours]], …]) plants
+   * rows as they are (also for people outside the group). Leaving, removal and bans delete that person's rows
+   * for the group (the trigger), mirrored by activitySync(); alliance_activity counts current members only. */
+  const noActivity = !!(seed.noActivity || noGifts);
+  Object.assign(db, { activity: [], activityWrites: 0, activityHits: {} });
+  const activityDay = (day, add) => new Date(Date.parse(`${day}T00:00:00Z`) + add * GIFT_DAY).toISOString().slice(0, 10);
+  const activitySync = () => { db.activity = db.activity.filter((a) => db.convos.has(a.conversation_id) && db.profiles.has(a.user_id)); };
+  db.seedActivity = (cid, list) => {
+    for (const [who, day, hours] of list) {
+      const uid = profileByName(who)?.id || who;
+      const bits = hours.reduce((m, hr) => m | (1 << hr), 0);
+      const row = db.activity.find((a) => a.conversation_id === cid && a.user_id === uid && a.day === day);
+      if (row) row.mask |= bits; else db.activity.push({ conversation_id: cid, user_id: uid, day, mask: bits });
+    }
+  };
+  if (!noActivity) {
+    // mark_read: its work unchanged, then (a member of an alliance of 10+) this UTC hour's bit, written only when new
+    const markReadBefore = RPC.mark_read;
+    RPC.mark_read = (me, args) => {
+      const out = markReadBefore(me, args);
+      const cid = args.p_conversation;
+      if (isMember(cid, me) && db.convos.get(cid)?.is_alliance) {
+        const now = new Date();
+        const day = now.toISOString().slice(0, 10);
+        const bit = 1 << now.getUTCHours();
+        const row = db.activity.find((a) => a.conversation_id === cid && a.user_id === me && a.day === day);
+        if (!(row && (row.mask & bit)) && membersOf(cid).length >= 10) {
+          if (row) row.mask |= bit; else db.activity.push({ conversation_id: cid, user_id: me, day, mask: bit });
+          db.activityWrites += 1;
+        }
+      }
+      return out;
+    };
+    // leaving, removal and bans delete that person's rows for that group (the trigger)
+    for (const name of ['leave_conversation', 'remove_group_member', 'admin_remove_from_group']) {
+      const before = RPC[name];
+      RPC[name] = (me, args) => {
+        const gone = new Set(db.members.map((m) => `${m.conversation_id}|${m.user_id}`));
+        try { return before(me, args); } finally {
+          for (const m of db.members) gone.delete(`${m.conversation_id}|${m.user_id}`);
+          db.activity = db.activity.filter((a) => !gone.has(`${a.conversation_id}|${a.user_id}`));
+        }
+      };
+    }
+    Object.assign(RPC, {
+      alliance_activity(me, { p_conversation }) {
+        requireMember(me);
+        activitySync();
+        const c = db.convos.get(p_conversation);
+        if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+        if (!c.is_alliance) throw fail('This chart is only for alliances', '22023');
+        if (rankIn(p_conversation, me) < 4) throw fail('Only R5/R4 can see when members open Frostline', '42501');
+        if (membersOf(p_conversation).length < 10) throw fail('The chart is for alliances of 10 or more members', '22023');
+        if (!hit(db.activityHits, me, 30, 3600000)) throw fail('Up to 30 looks an hour — try again later', '54000');
+        const today = utcToday();
+        const first = activityDay(today, -27);                 // the 28 UTC days that end today
+        const people = Array.from({ length: 168 }, () => new Set());
+        for (const a of db.activity) {
+          if (a.conversation_id !== p_conversation || a.day < first || a.day > today || !isMember(p_conversation, a.user_id)) continue;
+          const dow = new Date(`${a.day}T00:00:00Z`).getUTCDay();
+          for (let hr = 0; hr < 24; hr++) if (a.mask & (1 << hr)) people[dow * 24 + hr].add(a.user_id);
+        }
+        return people.map((s, i) => ({ dow: Math.floor(i / 24), hour: i % 24, people: s.size < 5 ? null : Math.round(s.size / 5) * 5, hidden: s.size < 5 }));
+      },
+    });
+  }
+
   function runOrError(fn) {
     try { return { data: fn() ?? null, error: null }; } catch (e) { return { data: null, error: { message: e.message, code: e.code, details: null, hint: null } }; }
   }

@@ -950,3 +950,40 @@ button.pl-opt:focus-visible { outline: 2px solid var(--c-accent-2); outline-offs
 .drawer-row.drawer-row-quiet { color: rgba(207, 225, 245, 0.72); }
 .drawer-row-quiet .drawer-row-ico { background: rgba(157, 180, 204, 0.12); }
 .drawer-row-quiet .drawer-row-label .drawer-row-count { display: inline-block; vertical-align: 1px; margin-right: 2px; }
+
+/* ---------- the leaders' "When members open Frostline" chart (Wave 4 step 6) ----------
+ * Hours run down (UTC, then your own time, dimmer), the UTC days Mon … Sun run across. One blue ramp (dark
+ * = few, light = many: on this dark sheet the busiest hours stand out); a hidden cell (fewer than 5 people)
+ * is an empty dashed box, never a shade, so it never reads as "nobody". Fits a 320px phone: the label column
+ * takes what it needs and the 7 day columns share the rest. */
+.act-note { margin: 0; padding: 8px 10px; border-radius: 10px; background: rgba(74, 159, 212, 0.15); border: 1px solid var(--c-line); font-size: 13px; font-weight: 700; color: var(--c-ink); }
+.act-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.act-body > p { margin: 0; }
+.act-peak { font-weight: 800; color: #fff; overflow-wrap: anywhere; }
+.act-pick { min-height: 2.6em; font-size: 13px; font-weight: 700; color: #cfe2f5; overflow-wrap: anywhere; }
+.act-empty { padding: 18px 4px; text-align: center; color: var(--c-dim); font-weight: 700; }
+.act-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; font-weight: 700; color: var(--c-dim); }
+.act-key { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.act-swatch { display: inline-block; box-sizing: border-box; width: 14px; height: 12px; border-radius: 3px; }
+.act-grid {
+  display: grid; grid-template-columns: max-content repeat(7, minmax(0, 1fr)); gap: 2px; min-width: 0;
+  font: 700 11px/1.1 'Nunito', system-ui, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: 0;
+}
+.act-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+@supports not (grid-template-columns: subgrid) {
+  .act-row { grid-template-columns: 15ch repeat(7, minmax(0, 1fr)); gap: 2px; }
+}
+.act-head { position: sticky; top: -6px; z-index: 1; padding: 4px 0 2px; background: #13243d; }
+.act-corner, .act-hour { display: flex; align-items: center; justify-content: flex-end; gap: 3px; padding-right: 4px; white-space: nowrap; color: var(--c-ink); }
+.act-loc { color: var(--c-dim); font-weight: 600; }
+.act-day { align-self: end; min-width: 0; overflow: hidden; text-align: center; color: var(--c-dim); }
+@media (max-width: 359px) { .act-day { font-size: 10px; } }
+.act-cell { display: block; box-sizing: border-box; min-width: 0; height: 22px; border-radius: 4px; cursor: pointer; }
+.act-l1 { background: #1757ac; }
+.act-l2 { background: #257de0; }
+.act-l3 { background: #6aabf1; }
+.act-l4 { background: #b6d5f8; }
+.act-hide { background: transparent; border: 1px dashed rgba(157, 180, 204, 0.55); }
+.act-cell:focus { outline: none; }
+.act-cell:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: 1px; }
+.act-cell.is-on { outline: 2px solid #fff; outline-offset: 1px; }

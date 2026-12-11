@@ -353,6 +353,10 @@ export class ChatApi extends EventTarget {
   giftStatus(ids) { return this.rpc('gift_code_status', { p_ids: ids }).then((r) => r || []); }
   /** The codes of the last 14 days in all my groups (the ☰ "Gift codes" sheet). */
   myGiftCodes() { return this.rpc('my_gift_codes').then((r) => r || []); }
+  // ---- the activity chart (Wave 4 step 6) ----
+  /** R5/R4 of an alliance of 10+: all 168 cells of the last 4 weeks, { dow (UTC, 0 = Sunday), hour (UTC),
+   *  people (rounded to the nearest 5; null when hidden), hidden (fewer than 5 people) }. */
+  allianceActivity(conversationId) { return this.rpc('alliance_activity', { p_conversation: conversationId }).then((r) => r || []); }
   /** The group's owner/R5: everyone may write (false), or only the owner and leaders (true). */
   setWhoCanWrite(conversationId, leadersOnly) {
     return this.rpc('set_who_can_write', { p_conversation: conversationId, p_leaders_only: !!leadersOnly });

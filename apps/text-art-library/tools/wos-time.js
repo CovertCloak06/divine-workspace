@@ -254,3 +254,11 @@ export function wosLine(ev, nowMs) {
   const rep = ev.every_s ? `, ${repeatWords(ev).replace(/^Every/, 'every').replace(/^Only once$/, 'once')}` : '';
   return `${title}: ${fmtDay(s)}, ${fmtUtc(s)}${rep}`;
 }
+
+/* ------------------------------------------------------------ the activity chart (chat, Wave 4 step 6) */
+/** Your own clock time only, on your phone's own hour cycle — "20:00" or "8:00 PM" — with no day mark. */
+export const fmtClock = (t) => localClock(t);
+/** "Thu": your own weekday at the moment t. */
+export const dayLocal = (t) => DAYS[new Date(t).getDay()];
+/** "Thu" for a UTC weekday number (0 = Sunday … 6 = Saturday, as the app's UTC days). */
+export const dayName = (dow) => DAYS[((Number(dow) % 7) + 7) % 7];
