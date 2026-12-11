@@ -101,7 +101,8 @@
 
 /* the type of timer: four on one line */
 .sc-types { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; }
-.sc-types .wt-chip { min-width: 0; padding: 0 1px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-types.sc-two { grid-template-columns: repeat(2, minmax(0, 1fr)); }   /* set by the code when a word would be cut off */
+.sc-types .wt-chip { min-width: 0; padding: 0 1px; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* the results, the biggest first */
 .sc-out { gap: 10px; }
@@ -120,6 +121,7 @@
 .sc-buff { display: flex; flex-direction: column; gap: 8px; }
 .sc-about { margin: 0; font-size: 16px; font-weight: 800; color: #fff; overflow-wrap: anywhere; }
 @media (max-width: 340px) {
-  .sc-time .sc-in { width: 46px; }
+  .sc-time { gap: 6px 5px; }
+  .sc-time .sc-in { width: 44px; }
   .sc-field .sc-in { width: 92px; }
 }

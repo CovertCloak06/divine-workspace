@@ -19,18 +19,26 @@ const GENERAL_WEIGHT = 2;
 export const MAX = { count: 99999, troops: 9999999, perBatch: 999999, days: 999, field: 99999, percent: 10000 };
 
 /* ------------------------------------------------------------ reading what was typed */
-const negative = (v) => /^\s*-/.test(String(v ?? ''));
-/** A whole number as typed: digits only ("1,400" → 1400); empty, negative or nonsense → 0; capped. */
+/** A leading minus: "-", the Unicode minus "−", dashes and full-width minus signs. */
+const negative = (v) => /^\s*[-\u2212\u2010-\u2015\ufe63\uff0d]/.test(String(v ?? ''));
+/** The leading whole number, with thousands separators ("1,400", "1 400", "1'400"). */
+const LEADING = /^\s*\+?(\d{1,3}(?:[,'\u00a0\u202f ]\d{3})+(?!\d)|\d+)/;
+/**
+ * A whole number as typed: "1,400" or "1 400" → 1400; only the leading whole number counts
+ * ("1.5" → 1, "1e3" → 1); empty, negative or nonsense → 0; capped. A number (as stored) is
+ * read as a number: 1e21 → the cap.
+ */
 export function toCount(v, max = MAX.count) {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? Math.min(max, Math.floor(v)) : 0;
   if (negative(v)) return 0;
-  const digits = String(v ?? '').replace(/\D/g, '').replace(/^0+(?=\d)/, '');
-  if (!digits) return 0;
-  return digits.length > 15 ? max : Math.min(max, Number(digits));
+  const m = LEADING.exec(String(v ?? ''));
+  return m ? Math.min(max, Number(m[1].replace(/\D/g, ''))) : 0;
 }
-/** A percentage as typed: "12.5", "12,5" or "+30%" → a number; empty or negative → 0; capped. */
+/** A percentage as typed: "12.5", "12,5", ".5" or "+30%" → a number; empty or negative → 0; capped. */
 export function toPercent(v) {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? Math.min(MAX.percent, v) : 0;
   if (negative(v)) return 0;
-  const m = /\d+(?:[.,]\d+)?/.exec(String(v ?? ''));
+  const m = /\d*[.,]?\d+/.exec(String(v ?? ''));
   return m ? Math.min(MAX.percent, Number(m[0].replace(',', '.'))) : 0;
 }
 /** { d, h, m, s } as typed → whole seconds. Hours and minutes over 23/59 are fine ("90m"). */
@@ -46,7 +54,10 @@ export const toSec = (t = {}) => toCount(t?.d, MAX.days) * 86400 + toCount(t?.h,
 export function fmtDur(sec, { down = false } = {}) {
   const s = Number(sec);
   if (!(s > 0)) return '0m';
-  if (s < 60) { const w = down ? Math.floor(s) : Math.ceil(s); return w ? `${w}s` : '0m'; }
+  if (s < 60) {
+    const w = down ? Math.floor(s) : Math.ceil(s);
+    if (w < 60) return w ? `${w}s` : '0m';                        // (59.2 s rounds up to 1m)
+  }
   const m = down ? Math.floor(s / 60) : Math.ceil(s / 60);
   const d = Math.floor(m / 1440);
   const h = Math.floor((m % 1440) / 60);
@@ -82,10 +93,13 @@ export function itemsFor(inv, type) {
 export const totalSec = (stacks) => stacks.reduce((a, x) => a + x.size * x.count, 0);
 const cost = (stacks) => stacks.reduce((a, x) => a + x.size * x.count * (x.kind === 'general' ? GENERAL_WEIGHT : 1), 0);
 const pieces = (stacks) => stacks.reduce((a, x) => a + x.count, 0);
+/** [a, b, c] before [d, e, f], compared in order. */
+const better = (s, t) => { for (let i = 0; i < s.length; i++) if (s[i] !== t[i]) return s[i] < t[i]; return false; };
 
 /** One try: fill largest first while it fits (sizes up to `cap`; the queue's own kind
  *  first, then General unless fillGeneral is false), then the smallest item that covers the
- *  rest, then put back anything no longer needed (General first, biggest first). */
+ *  rest, then put back anything no longer needed — the biggest first, and at one size a
+ *  General item before a typed one, so General ones are kept. */
 function tryMix(need, items, cap, fillGeneral) {
   const st = items.map((x) => ({ ...x, use: 0 }));
   const bigFirst = (a, b) => b.size - a.size;
@@ -106,7 +120,7 @@ function tryMix(need, items, cap, fillGeneral) {
     r -= pick.size;
   }
   let over = -r;
-  for (const x of [...general, ...typed].sort(bigFirst)) {         // (a stable sort: General before typed)
+  for (const x of [...general, ...typed].sort(bigFirst)) {         // biggest first; a stable sort keeps General before typed at one size
     const n = Math.min(x.use, Math.floor(over / x.size));
     x.use -= n;
     over -= n * x.size;
@@ -118,7 +132,7 @@ function tryMix(need, items, cap, fillGeneral) {
  * Which speedups to use on `need` seconds: largest first while it fits, then the smallest
  * item that covers the rest; anything over the end is wasted. Several tries (starting from
  * each size, with and without General in the fill) and the best is kept: the least time
- * used, a General minute counting double, then the fewest items.
+ * used (a General minute counting double), then the least wasted, then the fewest items.
  * → { use: stacks, used, waste, short, all }. short: what the speedups cannot cover (then
  * they are all used and nothing is wasted).
  */
@@ -133,8 +147,8 @@ export function suggestMix(need, items) {
     for (const fillGeneral of [true, false]) {
       const use = tryMix(need, stacks, cap, fillGeneral);
       if (!use) continue;
-      const score = [cost(use), pieces(use)];
-      if (!best || score[0] < best.score[0] || (score[0] === best.score[0] && score[1] < best.score[1])) best = { use, score };
+      const score = [cost(use), totalSec(use) - need, pieces(use)];
+      if (!best || better(score, best.score)) best = { use, score };
     }
   }
   const used = totalSec(best.use);
@@ -205,13 +219,21 @@ export function withBuff(sec, now, extra) {
 /** The Training tab again with a buff: per batch, in all, and still to wait (same speedups). */
 export function trainingWithBuff({ batchSec, perBatch, want, have, now, extra }) {
   if (!(batchSec > 0) || !(perBatch > 0) || !(want > 0) || !(Number(extra) > 0)) return null;
-  const batch = withBuff(batchSec, now, extra);
-  const total = Math.ceil((want * batch) / perBatch);
+  const b = Math.max(0, Number(now) || 0);
+  const x = Math.max(0, Number(extra) || 0);
+  const batch = withBuff(batchSec, b, x);
+  // in one step, so an exact total is not pushed up a second by rounding on the way
+  const total = Math.ceil((want * batchSec * (100 + b)) / (perBatch * (100 + b + x)));
   return { batch, total, wait: Math.max(0, total - (have || 0)) };
 }
 
 /* ------------------------------------------------------------ remembered numbers */
-const keep = (v, re = /[^\d ,.]/g, len = 12) => (typeof v === 'string' || typeof v === 'number' ? String(v).replace(re, '').slice(0, len) : '');
+/** A remembered box: a number as plain digits (never "1e+21"); text only up to the first
+ *  character a number box would not hold (so "1e3" stays 1, as it was read). */
+const keep = (v, len = 12) => {
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? String(Math.round(Math.min(v, 1e9) * 1000) / 1000).slice(0, len) : '';
+  return typeof v === 'string' ? /^[\s\d,.'+\u00a0\u202f]*/.exec(v)[0].slice(0, len) : '';
+};
 const time = (t, withSec) => {
   const o = { d: keep(t?.d), h: keep(t?.h), m: keep(t?.m) };
   if (withSec) o.s = keep(t?.s);
@@ -237,8 +259,8 @@ export function cleanState(raw) {
   s.left = time(raw.left, true);
   s.per = keep(raw.per);
   s.want = keep(raw.want);
-  s.now = keep(raw.now, /[^\d.,]/g, 8);
-  s.extra = keep(raw.extra, /[^\d.,]/g, 8);
+  s.now = keep(raw.now, 8);
+  s.extra = keep(raw.extra, 8);
   for (const kind of KINDS) {
     const k = raw.inv?.[kind];
     if (!k || typeof k !== 'object') continue;
