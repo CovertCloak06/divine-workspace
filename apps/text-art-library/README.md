@@ -323,6 +323,13 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     top; a row opens the chat Events screen and Back (the "‹ Game time" link, or the phone's Back) returns to
     the tool. The tool's code loads on the first tap (`tools/tools-boot.js` is the only part that loads with
     the gallery). Tests: `tools.test.mjs`, `events.test.mjs`, `wos-time.test.mjs`.
+  - **☰ → Game tools → 🧮 Speedup calculator** (Wave 4 step 3, ships with wos131; no account, no database):
+    a Training tab (batch time, troops per batch, troops wanted, Training + General speedups as steppers →
+    still to wait, troops your speedups can finish, items left over, a suggested item mix and any waste, and an
+    approximate "what if I add a buff") and a Speedups tab (Building / Research / Training / Healing, time left →
+    left after speedups, or "Enough — X wasted"). The last numbers are kept on the phone. Maths in
+    `tools/calc.js` (pure functions), screen in `tools/speedup-calc.js` + `.css`. Tests: `calc.test.mjs`,
+    `speedup-calc.test.mjs`.
 - **Wave 4, step 2 — Phone reminders** (wos131, `20261214000000_chat_reminders.sql` + the Edge Function
   `supabase/functions/chat-push`; screens in `chat/chat-reminders.js`, browser plumbing in `chat/chat-push.js`,
   the notifications themselves in `sw.js`):
