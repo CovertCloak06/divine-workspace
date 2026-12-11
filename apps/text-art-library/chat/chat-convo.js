@@ -15,7 +15,7 @@ import { createTopBar, boardSheet, seenSheet } from './chat-board.js';
 import { conversationInfoScreen } from './chat-convo-info.js';
 import { pollCard, pollsMissing } from './chat-poll.js';
 import { pollEditScreen } from './chat-poll-edit.js';
-import { giftCard, giftsMissing, guessCode } from './chat-gift.js';
+import { giftCard, giftsMissing, guessCode, giftCodeOf, COPIED, COPY_FAILED } from './chat-gift.js';
 import { giftEditSheet } from './chat-gift-edit.js';
 
 export { conversationInfoScreen, addMembersScreen } from './chat-convo-info.js';
@@ -571,6 +571,7 @@ export function conversationScreen(app, { id }) {
       case 'react': react(cur, res.emoji); break;
       case 'reply': startReply(cur); break;
       case 'copy': await copyText(cur.body || ''); app.toast('Copied'); break;
+      case 'copyCode': app.toast((await copyText(giftCodeOf(cur))) ? COPIED : COPY_FAILED); break;
       case 'copyArt': app.copyArtForWos(cur, null); break;
       case 'pin': setPin(cur, true); break;
       case 'unpin': setPin(cur, false); break;
@@ -586,7 +587,10 @@ export function conversationScreen(app, { id }) {
         const poll = cur.card_kind === 'poll';
         const ask = mine ? (poll ? 'Delete this poll for everyone? Its votes go too.' : 'Delete this message for everyone?')
           : `Delete this ${poll ? 'poll' : 'message'} from ${nameFor(cur)} for everyone? A copy stays in the group log.`;
-        if (!(await app.confirm(ask, { ok: 'Delete', danger: true }))) return;
+        // a gift code: the code and everyone's marks go with the message
+        const giftAsk = cur.card_kind !== 'gift' ? null : mine ? "Delete this gift code for everyone? Everyone's ✓/✗ marks go too."
+          : `Delete this gift code from ${nameFor(cur)} for everyone? Everyone's ✓/✗ marks go too. A copy stays in the group log.`;
+        if (!(await app.confirm(giftAsk || ask, { ok: 'Delete', danger: true }))) return;
         try {
           await api.deleteMessage(cur.id);
           patch(cur.id, () => ({ deleted_at: new Date().toISOString(), body: null, art_text: null, art_title: null, art_id: null, pinned_at: null, reactions: [], mentions: null, card_kind: null, card_id: null }));

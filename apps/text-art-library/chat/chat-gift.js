@@ -18,6 +18,9 @@ import { whenLine, DAY } from '../tools/wos-time.js';
 
 /** The game's own gift-code page (iPhone players redeem there with their Player ID). */
 export const OFFICIAL_URL = 'https://wos-giftcode.centurygame.com/';
+/** What a copy of the code says — and, when the phone would not let it copy, how to copy it by hand. */
+export const COPIED = 'Code copied — paste it in the game';
+export const COPY_FAILED = 'Could not copy — long-press the code to copy it';
 /** A gift code as the database keeps it. */
 export const CODE_RE = /^[A-Za-z0-9]{4,24}$/;
 export const REASONS = [['expired', 'Expired'], ['not_found', 'Not found'], ['limit', 'Limit reached'], ['had_it', 'Already had it']];
@@ -63,12 +66,20 @@ export const cleanCode = (v) => String(v ?? '').replace(/[​-‍⁠﻿]/g, '').
 
 /**
  * The code a message most likely carries, for "Share a gift code": among the words (punctuation around
- * them dropped) that fit the code pattern, the first with a digit, else the first all-capitals one of 5+
- * letters, else the first that fits at all — or ''.
+ * them dropped) that fit the code pattern, the first with both letters and digits ("HAPPY2026"), else the
+ * first all-capitals word of 5+ letters ("WOSXMAS") — else nothing: a plain number ("2000") or an ordinary
+ * word ("code", "frostfest") is never filled in.
  */
 export function guessCode(text) {
   const words = String(text || '').split(/\s+/).map((w) => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '')).filter((w) => CODE_RE.test(w));
-  return words.find((w) => /\d/.test(w)) || words.find((w) => w.length >= 5 && w === w.toUpperCase()) || words[0] || '';
+  return words.find((w) => /\d/.test(w) && /[A-Za-z]/.test(w)) || words.find((w) => /^[A-Z]{5,}$/.test(w)) || '';
+}
+
+/** The code of a gift-code message: from its card when read, else from its text ("🎁 CODE — note"). */
+export function giftCodeOf(m) {
+  const r = m?.card_id ? store.get(Number(m.card_id))?.row : null;
+  if (r?.code) return r.code;
+  return /^🎁 ([A-Za-z0-9]{4,24})(?:\s|$)/.exec(String(m?.body || ''))?.[1] || '';
 }
 
 /** The end of the code's last day (it works until 23:59 UTC that day), in ms — or null. */
@@ -176,7 +187,8 @@ function repaint(ids) {
   }
 }
 /** While cards are on screen: the advice follows the clock ("Ended" at midnight UTC, "May have expired"),
- *  and each card reads its numbers again once they are a minute old. */
+ *  and each card reads its numbers again once they are a minute old. (paint leaves a card whose look did
+ *  not change as it is.) */
 function startTicker() {
   if (ticker) return;
   ticker = setInterval(() => {
@@ -204,10 +216,31 @@ export function giftCard(app, m, opts) {
   return card.el;
 }
 
+/** Everything a card's drawing depends on, as one string (the clock only through what it changes on the
+ *  card: ended, past its end day, the advice). */
+function lookOf(card, now) {
+  const e = entry(card.id);
+  const r = e.row;
+  return JSON.stringify([missing, e.gone, e.busy, e.error ? friendlyError(e.error) : null, card.m.body || '', !!card.opts.canMark(),
+    r, r ? isEnded(r, now) : null, r?.ends_on ? now > endMoment(r.ends_on) : null, r ? giftAdvice(r, now) : null]);
+}
+/** After a redraw, the keyboard goes back to the button it was on — or to the one that took its place. */
+const SAME_PLACE = { hidden: 'show', show: 'hidden' };
+function refocus(el, k) {
+  if (!k) return;
+  (el.querySelector(`[data-k="${k}"]`) || (SAME_PLACE[k] ? el.querySelector(`[data-k="${SAME_PLACE[k]}"]`) : null))?.focus({ preventScroll: true });
+}
+
 function paint(card) {
   const { el, m, app, opts, id } = card;
   const e = entry(id);
   const sheet = !!opts.inSheet;
+  const now = Date.now();
+  // drawn again only when something on it changes: a redraw would end a text selection or a long-press
+  // on the code (the minute's ticker and reads with the same numbers leave the card as it is)
+  const look = lookOf(card, now);
+  if (look === card.look) return;
+  card.look = look;
   // keep the keyboard where it was when the card draws itself again
   const focusKey = el.contains(document.activeElement) ? document.activeElement.dataset.k : null;
   clear(el);
@@ -215,9 +248,11 @@ function paint(card) {
   el.classList.toggle('is-plain', plain);
   el.classList.remove('is-hidden', 'is-ended');
   if (plain) { el.append(h('div', { class: 'cm-text', text: m.body || '' })); return; }
+  // (while a tap is being saved the buttons are aria-disabled, not disabled: a disabled button cannot
+  // keep the keyboard, so the focus would be lost)
   const btn = (text, k, fn, cls = '', extra = {}) => h('button', {
-    class: `chat-btn small ${cls}`.trim(), type: 'button', text, dataset: { k }, disabled: e.busy,
-    onclick: (ev) => { ev.stopPropagation(); fn(ev.currentTarget); }, ...extra,
+    class: `chat-btn small ${cls}`.trim(), type: 'button', text, dataset: { k }, 'aria-disabled': e.busy ? 'true' : null,
+    onclick: (ev) => { ev.stopPropagation(); if (!e.busy) fn(ev.currentTarget); }, ...extra,
   });
   const r = e.row;
   if (!r) {
@@ -228,7 +263,6 @@ function paint(card) {
     } else el.append(h('p', { class: 'chat-dim gf-loading', text: 'Loading the code…' }));
     return;
   }
-  const now = Date.now();
   const ended = isEnded(r, now);
   const can = opts.canMark();
   const mine = r.mine || null;
@@ -240,14 +274,14 @@ function paint(card) {
     el.append(h('div', { class: 'gf-hidden-row' },
       h('span', { class: 'gf-hidden-text' }, '🎁 ', h('span', { class: 'gf-code-mini', text: r.code }), ' · hidden'),
       can ? btn('Show', 'show', () => setMark(app, id, 'none')) : null));
-    if (focusKey) el.querySelector(`[data-k="${focusKey}"]`)?.focus({ preventScroll: true });
+    refocus(el, focusKey);
     return;
   }
 
   el.append(h('div', { class: 'gf-head', text: '🎁 Gift code' }));
   el.append(h('div', { class: 'gf-code-row' },
     h('span', { class: 'gf-code', translate: 'no', text: r.code }),
-    btn('📋 Copy code', 'copy', async () => { await copyText(r.code); app.toast('Code copied — paste it in the game'); }, 'gf-copy')));
+    btn('📋 Copy code', 'copy', async () => { app.toast((await copyText(r.code)) ? COPIED : COPY_FAILED); }, 'gf-copy')));
   if (r.note) el.append(h('p', { class: 'gf-note' }, h('bdi', { text: r.note })));
   if (r.ends_on) {
     const end = endMoment(r.ends_on);
@@ -274,8 +308,8 @@ function paint(card) {
           const on = r.mine_reason === v;
           return h('button', {
             class: `chat-choice small${on ? ' is-on' : ''}`, type: 'button', role: 'radio', 'aria-checked': String(on),
-            dataset: { k: `r-${v}`, reason: v }, text: words, disabled: e.busy,
-            onclick: (ev) => { ev.stopPropagation(); setMark(app, id, 'failed', on ? null : v); },
+            dataset: { k: `r-${v}`, reason: v }, text: words, 'aria-disabled': e.busy ? 'true' : null,
+            onclick: (ev) => { ev.stopPropagation(); if (!e.busy) setMark(app, id, 'failed', on ? null : v); },
           });
         })));
     }
@@ -292,7 +326,7 @@ function paint(card) {
   if (can && r.can_end && !ended) {
     el.append(h('div', { class: 'gf-actions' }, btn('Mark as ended', 'end', () => endCode(card))));
   }
-  if (focusKey) el.querySelector(`[data-k="${focusKey}"]`)?.focus({ preventScroll: true });
+  refocus(el, focusKey);
 }
 
 /** My tap: shown at once, saved, then the card's numbers are read again right away (my own tap does not

@@ -159,6 +159,9 @@ export function createComposer(app, opts) {
     requestAnimationFrame(autosize);
   }
 
+  /** Three or more round buttons showing: on a narrow phone they shrink a little (chat.css, is-crowded). */
+  const crowd = () => form.classList.toggle('is-crowded', [artBtn, pollBtn, giftBtn].filter((b) => !b.hidden).length >= 3);
+
   return {
     el,
     input,
@@ -166,8 +169,8 @@ export function createComposer(app, opts) {
     saveDraft,
     set hidden(v) { el.hidden = !!v; },
     get hidden() { return el.hidden; },
-    refreshArt() { artBtn.hidden = !opts.canArt(); },
-    refreshPoll() { pollBtn.hidden = !(opts.canPoll && opts.canPoll()); },
-    refreshGift() { giftBtn.hidden = !(opts.canGift && opts.canGift()); },
+    refreshArt() { artBtn.hidden = !opts.canArt(); crowd(); },
+    refreshPoll() { pollBtn.hidden = !(opts.canPoll && opts.canPoll()); crowd(); },
+    refreshGift() { giftBtn.hidden = !(opts.canGift && opts.canGift()); crowd(); },
   };
 }

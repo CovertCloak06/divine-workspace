@@ -203,12 +203,14 @@ siteSuite('gifts', (env) => {
     await page.waitForSelector('.chat-sheet-wrap.open .chat-sheet-list');
     assert.equal(await page.locator('.chat-sheet-item:has(span:text-is("Share a gift code"))').count(), 0, 'not on a gift card itself');
     await page.keyboard.press('Escape');
-    // the guess, word by word
+    // the guess, word by word: letters with digits first, then an all-capitals word of 5+ letters, else
+    // nothing (never a plain number or an ordinary word)
     const guesses = await page.evaluate(async () => {
       const { guessCode } = await import('/chat/chat-gift.js');
-      return ['code: "Frost2025"', 'Code WOSMAGIC now', 'here frost', 'no', 'a-b-c-d ABCD', 'x'.repeat(25)].map(guessCode);
+      return ['code: "Frost2025"', 'Code WOSMAGIC now', 'here frost', 'no', 'a-b-c-d ABCD', 'x'.repeat(25),
+        'I have 2000 gems, code is HAPPY2026', 'Posted 1200 UTC: ABCD1234', 'new code frostfest', 'use WOSXMAS now', '2000 1200 9999', 'THE CODE: Abcd'].map(guessCode);
     });
-    assert.deepEqual(guesses, ['Frost2025', 'WOSMAGIC', 'here', '', 'ABCD', '']);
+    assert.deepEqual(guesses, ['Frost2025', 'WOSMAGIC', '', '', '', '', 'HAPPY2026', 'ABCD1234', '', 'WOSXMAS', '', '']);
     assert.deepEqual(errors, []);
   });
 
@@ -556,9 +558,183 @@ siteSuite('gifts', (env) => {
     assert.deepEqual(errors, []);
   });
 
-  test('no sideways scrolling on a 320px phone: the message box with four buttons, cards (a long note, reasons open, a hidden one), the editor and the Gift codes sheet', async () => {
+  test('the menu of a gift card: "Copy code" copies just the code (in place of "Copy text"); Delete says the code and everyone\'s marks go too', async () => {
+    const { page, errors } = await giftApp(env);
+    const gid = await makeAlliance(page);
+    const own = await share(page, gid, 'MyCode2026', 'alice', { p_note: 'before Friday' });
+    const bobs = await share(page, gid, 'BOBCODE1', 'bob');
+    await mark(page, 'carol', own, 'got');
+    const plain = await backend(page, (g) => window.__fakeChat.as('alice').rpc('send_message', { p_conversation: g, p_body: 'just words' }), gid);
+    await openConvo(page);
+    await page.waitForSelector(inCard(bobs, '.gf-code'));
+    const msgOf = (i) => backend(page, (x) => window.__fakeChat.giftCodes.find((g) => g.id === x).message_id, i);
+    const menuFor = async (sel) => {
+      await page.click(sel);
+      await page.waitForSelector('.chat-sheet-wrap.open .chat-sheet-list');
+      return page.$$eval('.chat-sheet-item span:last-child', (els) => els.map((e) => e.textContent));
+    };
+    const dialogIs = (t) => page.waitForFunction((x) => document.querySelector('.chat-dialog-msg')?.textContent === x, t);
+    const ownMsg = await msgOf(own);
+    const items = await menuFor(`.cm-msg[data-id="${ownMsg}"] .gf-head`);
+    assert.ok(items.includes('Copy code') && !items.includes('Copy text'), `"Copy code" in place of "Copy text" (${items.join(', ')})`);
+    await page.click('.chat-sheet-item:has(span:text-is("Copy code"))');
+    await toastIs(page, 'Code copied — paste it in the game');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'MyCode2026', 'just the code: no 🎁, no note');
+    await menuFor(`.cm-msg[data-id="${ownMsg}"] .gf-head`);
+    await page.click('.chat-sheet-item:has(span:text-is("Delete for everyone"))');
+    await dialogIs("Delete this gift code for everyone? Everyone's ✓/✗ marks go too.");
+    await page.click('.chat-dialog-buttons button:text-is("Cancel")');
+    await page.waitForFunction(() => !document.querySelector('.chat-dialog-msg')?.offsetParent);
+    assert.ok(await codeRow(page, own), '(cancelled: the code stays)');
+    // a leader deleting someone else's code
+    await menuFor(`.cm-msg[data-id="${await msgOf(bobs)}"] .gf-head`);
+    await page.click('.chat-sheet-item:has(span:text-is("Delete (as leader)"))');
+    await dialogIs("Delete this gift code from Bob W for everyone? Everyone's ✓/✗ marks go too. A copy stays in the group log.");
+    await page.click('.chat-dialog-buttons button:text-is("Delete")');
+    await page.waitForFunction((i) => !window.__fakeChat.giftCodes.some((g) => g.id === i), bobs);
+    // an ordinary message keeps "Copy text" and its own words
+    const plainItems = await menuFor(`.cm-msg[data-id="${plain}"] .cm-bubble`);
+    assert.ok(plainItems.includes('Copy text') && !plainItems.includes('Copy code'));
+    await page.click('.chat-sheet-item:has(span:text-is("Delete for everyone"))');
+    await dialogIs('Delete this message for everyone?');
+    await page.click('.chat-dialog-buttons button:text-is("Cancel")');
+    assert.deepEqual(errors, []);
+  });
+
+  test('a copy the phone would not make says so, and how to copy the code by hand', async () => {
+    const { page, errors } = await giftApp(env);
+    const gid = await makeAlliance(page);
+    const id = await share(page, gid, 'NOCOPY01', 'carol');
+    await openConvo(page);
+    await page.waitForSelector(cardBtn(id, 'copy'));
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error('not allowed'));
+      document.execCommand = () => false;
+    });
+    await page.click(cardBtn(id, 'copy'));
+    await toastIs(page, 'Could not copy — long-press the code to copy it');
+    const mid = await backend(page, (i) => window.__fakeChat.giftCodes.find((g) => g.id === i).message_id, id);
+    await page.click(`.cm-msg[data-id="${mid}"] .gf-head`);
+    await page.waitForSelector('.chat-sheet-wrap.open .chat-sheet-list');
+    await page.click('.chat-sheet-item:has(span:text-is("Copy code"))');
+    await toastIs(page, 'Could not copy — long-press the code to copy it');
+    assert.deepEqual(errors, []);
+  });
+
+  test('the keyboard stays on the button I pressed while my tap is saved and after (or moves to the one that takes its place)', async () => {
+    const { page, errors } = await giftApp(env);
+    const gid = await makeAlliance(page);
+    const id = await share(page, gid, 'FOCUS001', 'carol');
+    await openConvo(page);
+    await page.waitForSelector(cardBtn(id, 'got'));
+    const focused = () => page.evaluate((s) => { const a = document.activeElement; return a?.closest(s) ? a.dataset.k : `outside the card: ${a?.tagName}`; }, cardSel(id));
+    const readAgain = async (n) => {
+      await page.waitForFunction((x) => window.__fakeChat.calls.filter((c) => c.name === 'gift_code_status').length > x, n);
+      await page.waitForTimeout(250);
+    };
+    let n = await reads(page);
+    await page.focus(cardBtn(id, 'got'));
+    await page.keyboard.press('Enter');
+    await stateIs(page, id, '✓ Redeemed');
+    await adviceIs(page, id, ['✓ Worked for 1']);                     // (drawn from the read after my tap)
+    await readAgain(n);
+    assert.equal(await focused(), 'got', 'still on ✓ Redeemed after the busy and the final redraw');
+    n = await reads(page);
+    await page.keyboard.press('Enter');                                // again: taken back
+    await stateIs(page, id, 'Not done yet');
+    await adviceIs(page, id, ['New, nobody checked yet']);
+    await readAgain(n);
+    assert.equal(await focused(), 'got');
+    n = await reads(page);
+    await page.focus(cardBtn(id, 'failed'));
+    await page.keyboard.press('Space');
+    await page.waitForSelector(inCard(id, '.gf-reasons'));
+    await readAgain(n);
+    assert.equal(await focused(), 'failed');
+    n = await reads(page);
+    await page.focus(inCard(id, '.gf-reasons button[data-reason="limit"]'));
+    await page.keyboard.press('Enter');
+    await stateIs(page, id, "✗ Didn't work · Limit reached");
+    await readAgain(n);
+    assert.equal(await focused(), 'r-limit', 'a reason too');
+    // Hide folds the card: the keyboard goes to Show; Show unfolds it: back to "Hide this code"
+    n = await reads(page);
+    await page.focus(cardBtn(id, 'hidden'));
+    await page.keyboard.press('Enter');
+    await page.waitForSelector(inCard(id, '.gf-hidden-row'));
+    await readAgain(n);
+    assert.equal(await focused(), 'show');
+    n = await reads(page);
+    await page.keyboard.press('Enter');
+    await stateIs(page, id, 'Not done yet');
+    await readAgain(n);
+    assert.equal(await focused(), 'hidden');
+    assert.deepEqual(errors, []);
+  });
+
+  test('a card is drawn again only when something on it changes: the minute\'s tick and a read with the same numbers keep its nodes, so a selection or long-press on the code survives', async () => {
+    const { page, errors } = await giftApp(env, { gap: 1000 });
+    const gid = await makeAlliance(page);
+    const id = await share(page, gid, 'KEEP2026', 'carol');
+    await openConvo(page);
+    await page.waitForSelector(inCard(id, '.gf-code'));
+    await page.evaluate((s) => { const c = document.querySelector(s); c.__same = true; getSelection().selectAllChildren(c); }, inCard(id, '.gf-code'));
+    const n0 = await reads(page);
+    // two more reads (the minute shortened to a second), each with ticks around it
+    await page.waitForFunction((n) => window.__fakeChat.calls.filter((c) => c.name === 'gift_code_status').length >= n + 2, n0, { timeout: 10000 });
+    await page.waitForTimeout(1200);
+    const same = () => page.evaluate((s) => document.querySelector(s)?.__same === true, inCard(id, '.gf-code'));
+    assert.equal(await same(), true, 'the same node after ticks and reads with nothing new');
+    assert.equal(await page.evaluate(() => getSelection().toString()), 'KEEP2026', 'the selection is still there');
+    // something that changes the card draws it again
+    await mark(page, 'bob', id, 'got');
+    await adviceIs(page, id, ['✓ Worked for 1']);
+    assert.equal(await same(), false, '(a real change is drawn)');
+    assert.deepEqual(errors, []);
+  });
+
+  test('my own codes never wait for me: not in the ☰ count, not "to redeem" in the Gift codes sheet; codes to redeem come first and the 100 never cut one off', async () => {
+    const { page, errors } = await giftApp(env, { gap: 300 });
+    const gid = await makeAlliance(page);
+    await share(page, gid, 'MINE0001', 'alice');
+    await share(page, gid, 'THEIRS01', 'carol');
+    await share(page, gid, 'MINE0002', 'alice');
+    const pendingFor = (who) => backend(page, ({ g, w }) => window.__fakeChat.as(w).rpc('my_conversations', {}).find((c) => c.id === g).gift_pending, { g: gid, w: who });
+    assert.equal(await pendingFor('alice'), 1, 'only carol\'s code waits for me');
+    assert.equal(await pendingFor('carol'), 2, '(and only my two wait for carol)');
+    await page.click('#hamburger');
+    await page.waitForSelector('#themes-drawer.open');
+    await page.waitForSelector(`${giftRow}:not([hidden])`);
+    assert.equal(await page.textContent(`${giftRow} .drawer-row-label`), '1 code to redeem');
+    await page.click(giftRow);
+    await page.waitForSelector('.chat-sheet-wrap.open .gf-item .gf-code');
+    assert.equal(await page.textContent('.gf-sheet-count'), '1 to redeem');
+    assert.deepEqual(await page.$$eval('.gf-item .gf-code', (els) => els.map((e) => e.textContent)), ['THEIRS01', 'MINE0002', 'MINE0001'], 'the one to redeem first, then mine');
+    await page.keyboard.press('Escape');
+    // a hundred newer codes of my own do not push the one to redeem out of the list of 100
+    await backend(page, (g) => {
+      const f = window.__fakeChat;
+      const top = Math.max(...f.giftCodes.map((x) => Date.parse(x.posted_at)));   // (newer than every code so far)
+      for (let i = 0; i < 100; i++) {
+        f.giftCodes.push({ id: f.nextGiftId++, conversation_id: g, message_id: null, code: `BULK${String(i).padStart(4, '0')}`, ends_on: null, ended_at: null,
+          note: null, posted_by: f.idOf('alice'), posted_at: new Date(top + 1000 + i).toISOString() });
+      }
+    }, gid);
+    const list = (await tryAs(page, 'alice', 'my_gift_codes', {})).ok;
+    assert.equal(list.length, 100);
+    assert.deepEqual([list[0].code, list[0].pending, list.filter((r) => r.pending).length], ['THEIRS01', true, 1], 'the code to redeem comes first and is not cut off');
+    assert.deepEqual(list.slice(1, 3).map((r) => r.code), ['BULK0099', 'BULK0098'], '… then the newest');
+    assert.deepEqual(errors, []);
+  });
+
+  test('no sideways scrolling on a 320px phone: the message box with four buttons (smaller only when 🎨 📊 🎁 all show), cards (a long note, reasons open, a hidden one), the editor and the Gift codes sheet', async () => {
     const { page, errors } = await giftApp(env, { width: 320, height: 640 });
     const gid = await makeAlliance(page);
+    await backend(page, () => {
+      const f = window.__fakeChat;
+      const dm = f.as('alice').rpc('start_dm', { p_user: f.idOf('bob') });
+      f.as('bob').rpc('send_message', { p_conversation: dm, p_body: 'hi' });
+    });
     const long = await share(page, gid, 'W'.repeat(24), 'carol', { p_note: 'N'.repeat(140), p_ends_on: '2027-02-08' });
     const failing = await share(page, gid, 'ABCDEFGHIJKL1234', 'bob');
     const hidden = await share(page, gid, 'HIDDEN0000000000000001', 'bob');
@@ -572,6 +748,7 @@ siteSuite('gifts', (env) => {
     const box = await page.$eval('.cm-composer', (f) => ({ over: f.scrollWidth - f.clientWidth, input: f.querySelector('.cm-input').getBoundingClientRect().width }));
     assert.equal(box.over, 0, 'the message box fits');
     assert.ok(box.input >= 70, `the text box keeps some room (${box.input}px)`);
+    assert.deepEqual(await page.$$eval('.cm-composer .cm-art-btn', (bs) => bs.map((b) => b.getBoundingClientRect().width)), [40, 40, 40], '🎨 📊 🎁: three round buttons, a little smaller');
     assert.deepEqual(await noSideways(page), { body: 0, doc: 0 }, 'chat with cards');
     assert.equal(await page.$eval(inCard(long, '.gf-code'), (e) => e.getBoundingClientRect().right <= document.documentElement.clientWidth), true);
     await page.click('.cm-gift-btn');
@@ -587,6 +764,22 @@ siteSuite('gifts', (env) => {
     await page.click(giftRow);
     await page.waitForSelector('.chat-sheet-wrap.open .gf-item .gf-code');
     assert.equal(await page.evaluate(() => { const s = document.querySelector('.chat-sheet'); return s.scrollWidth - s.clientWidth; }), 0, 'the Gift codes sheet');
+    // 🎨 alone (a one-to-one chat) keeps its 44px; a member's 🎨 🎁 too
+    await page.keyboard.press('Escape');
+    await page.click('.chat-row:has(.chat-row-name:text-is("Bob W"))');
+    await page.waitForSelector('.chat-panel[data-screen=conversation] .cm-composer .cm-input');
+    const look = () => page.$eval('.cm-composer', (f) => ({
+      shown: [...f.querySelectorAll('.cm-art-btn')].filter((b) => !b.hidden).map((b) => b.getBoundingClientRect().width), over: f.scrollWidth - f.clientWidth }));
+    assert.deepEqual(await look(), { shown: [44], over: 0 }, '🎨 alone stays 44px');
+    assert.deepEqual(await noSideways(page), { body: 0, doc: 0 });
+    const bob = await giftApp(env, { as: 'bob', width: 320, height: 640 });
+    await makeAlliance(bob.page);
+    await openConvo(bob.page);
+    await bob.page.waitForSelector('.cm-gift-btn:not([hidden])');
+    assert.deepEqual(await bob.page.$eval('.cm-composer', (f) => ({
+      shown: [...f.querySelectorAll('.cm-art-btn')].filter((b) => !b.hidden).map((b) => b.getBoundingClientRect().width), over: f.scrollWidth - f.clientWidth })),
+    { shown: [44, 44], over: 0 }, 'a member\'s 🎨 🎁 stay 44px');
+    assert.deepEqual(bob.errors, []);
     assert.deepEqual(errors, []);
   });
 
@@ -617,8 +810,14 @@ siteSuite('gifts', (env) => {
     const fr = await backend(page, () => ({ ...window.__fakeChat.giftCodes.at(-1), body: window.__fakeChat.messages.at(-1).body }));
     assert.deepEqual([fr.code, fr.note, fr.body], ['Frost2025', 'keep it', '🎁 Frost2025 — keep it']);
     await refused(sg('dave', { p_code: 'Frost2025' }), 'This code was already shared here', '23505', 'the same code in the group within 14 days');
-    assert.equal(typeof (await sg('dave', { p_code: 'FROST2025' })).ok, 'number', 'codes are kept as typed: other capitals are another code');
+    await refused(sg('dave', { p_code: 'FROST2025' }), 'This code was already shared here', '23505', 'other capitals are the same code (lower(code))');
+    await refused(sg('dave', { p_code: 'frost2025' }), 'This code was already shared here', '23505');
     assert.equal(typeof (await sg('dave', { p_code: 'Frost2025', p_conversation: g2 })).ok, 'number', 'another group is fine');
+    const abc = await share(page, gid, 'ABCD1234', 'finn');
+    await refused(sg('bob', { p_code: 'abcd1234' }), 'This code was already shared here', '23505', 'ABCD1234, then abcd1234: refused');
+    assert.equal((await codeRow(page, abc)).code, 'ABCD1234', 'the stored code keeps its capitals');
+    await mark(page, 'finn', abc, 'ended');
+    await refused(sg('bob', { p_code: 'Abcd1234' }), 'This code was already shared here', '23505', '"ended" does not free it');
     await backend(page, (i) => { window.__fakeChat.giftCodes.find((g) => g.id === i).posted_at = new Date(Date.now() - 14 * 86400000 - 60000).toISOString(); }, fr.id);
     assert.equal(typeof (await sg('dave', { p_code: 'Frost2025' })).ok, 'number', 'after 14 days again');
     // 10 a day per person
@@ -636,7 +835,8 @@ siteSuite('gifts', (env) => {
     await refused(mk('bob', 'failed', 'nope'), 'Pick one of the reasons', '22023');
     await refused(mk('bob', 'got', null, 999), 'That gift code is gone', '22023');
     const other = await share(page, g2, 'OTHER001', 'dave');
-    await refused(mk('erin', 'got', null, other), 'You are not in this chat', '42501');
+    await refused(mk('erin', 'got', null, other), 'That gift code is gone', '22023', 'another group\'s code: the same answer as a missing one (no telling which ids exist)');
+    await refused(mk('erin', 'ended', null, other), 'That gift code is gone', '22023');
     await refused(mk('bob', 'ended'), 'Only the poster or R5/R4 can mark a code as ended', '42501');
     assert.deepEqual(await mk('bob', 'none'), { ok: null }, 'taking back nothing is fine (and free)');
     await backend(page, () => { const f = window.__fakeChat; f.giftHits.mark[f.idOf('dave')] = Array.from({ length: 120 }, () => Date.now()); });
@@ -650,6 +850,9 @@ siteSuite('gifts', (env) => {
     assert.deepEqual(Object.keys(st.ok[0]), ['code_id', 'code', 'ends_on', 'ended', 'posted_at', 'got', 'failed_expired', 'failed_not_found', 'failed_limit', 'mine', 'mine_reason',
       'note', 'failed_other', 'failed_had_it', 'failed_since_got', 'can_end', 'seq'], 'the columns, in the database\'s order');
     await refused(tryAs(page, 'bob', 'gift_code_status', { p_ids: Array.from({ length: 101 }, (_, i) => i + 1) }), 'Up to 100 codes at a time', '22023');
+    await refused(tryAs(page, 'bob', 'gift_code_status', { p_ids: Array.from({ length: 201 }, () => id) }), 'Up to 100 codes at a time', '22023', 'over 200 ids in all: refused before de-duplicating');
+    await refused(tryAs(page, 'bob', 'gift_code_status', { p_ids: [[id, id]] }), 'Up to 100 codes at a time', '22023', 'a nested array');
+    assert.equal((await tryAs(page, 'bob', 'gift_code_status', { p_ids: Array.from({ length: 200 }, () => id) })).ok.length, 1, '200 copies of one code: fine, once');
     // leaving drops my marks in that group (not elsewhere); deleting the message deletes the code
     await mk('dave', 'hidden');
     await backend(page, () => { const f = window.__fakeChat; f.giftHits.mark[f.idOf('dave')] = []; });

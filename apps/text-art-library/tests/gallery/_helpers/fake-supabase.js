@@ -1319,11 +1319,11 @@
     'can_end', 'pending'];
   const cols = (row, names) => Object.fromEntries(names.map((k) => [k, row[k]]));
   /** my_conversations.gift_pending: posted here after I joined, under 14 days old, not ended, not marked by
-   *  me, not from someone I blocked — at most 9. */
+   *  me, not posted by me, not from someone I blocked — at most 9. */
   const giftPending = (me, cid) => {
     const mem = db.members.find((m) => m.conversation_id === cid && m.user_id === me);
     if (!mem) return 0;
-    return Math.min(9, db.giftCodes.filter((g) => g.conversation_id === cid && g.posted_at > mem.joined_at
+    return Math.min(9, db.giftCodes.filter((g) => g.conversation_id === cid && g.posted_at > mem.joined_at && g.posted_by !== me
       && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY && !giftEnded(g)
       && !db.giftMarks.some((k) => k.code_id === g.id && k.user_id === me) && !iBlockedThem(me, g.posted_by)).length);
   };
@@ -1356,7 +1356,8 @@
         }
         const note = pollText(p_note);
         if (note && [...note].length > 140) throw fail('Notes can be up to 140 characters', '22001');
-        if (db.giftCodes.some((g) => g.conversation_id === p_conversation && g.code === code && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY)) {
+        // the same code without regard to capitals (lower(code)); the code itself is kept as typed
+        if (db.giftCodes.some((g) => g.conversation_id === p_conversation && g.code.toLowerCase() === code.toLowerCase() && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY)) {
           throw fail('This code was already shared here', '23505');
         }
         if (!hit(db.giftHits.share, me, 10, GIFT_DAY)) throw fail('Up to 10 gift codes a day — try again tomorrow', '54000');
@@ -1376,8 +1377,8 @@
         requireMember(me);
         giftSync();
         const g = giftOf(p_code);
-        if (!g) throw fail('That gift code is gone', '22023');
-        if (!isMember(g.conversation_id, me)) throw fail('You are not in this chat', '42501');
+        // a missing code and another group's code: the same answer (no telling which ids exist)
+        if (!g || !isMember(g.conversation_id, me)) throw fail('That gift code is gone', '22023');
         if (!['got', 'failed', 'hidden', 'none', 'ended'].includes(p_status)) throw fail('Pick what happened with the code', '22023');
         const reason = p_reason ?? null;
         if (reason !== null && p_status !== 'failed') throw fail('A reason only goes with “Didn\'t work”', '22023');
@@ -1402,6 +1403,8 @@
         return null;                                                     // (no live signal)
       },
       gift_code_status(me, { p_ids = null }) {
+        // the size first, before anything else (cardinality > 200, or a nested array)
+        if ((p_ids || []).flat(Infinity).length > 200 || (p_ids || []).some(Array.isArray)) throw fail('Up to 100 codes at a time', '22023');
         requireMember(me);
         giftSync();
         const ids = [...new Set((p_ids || []).filter((x) => x !== null && x !== undefined))];
@@ -1412,16 +1415,18 @@
       my_gift_codes(me) {
         requireMember(me);
         giftSync();
+        // codes still to redeem (pending) first, so the cap of 100 never cuts one off; then newest first
         return db.giftCodes.filter((g) => isMember(g.conversation_id, me) && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY && !iBlockedThem(me, g.posted_by))
-          .sort((a, b) => b.posted_at.localeCompare(a.posted_at) || b.id - a.id).slice(0, 100)
           .map((g) => {
             const r = giftRow(g, me);
             const c = db.convos.get(g.conversation_id);
             const mem = db.members.find((m) => m.conversation_id === g.conversation_id && m.user_id === me);
             const p = g.posted_by ? db.profiles.get(g.posted_by) : null;
             return cols({ ...r, group_name: c.name, is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag || null,
-              posted_by_name: p ? (p.display_name || p.username) : null, pending: g.posted_at > mem.joined_at && !r.ended && r.mine === null }, LIST_COLS);
-          });
+              posted_by_name: p ? (p.display_name || p.username) : null,
+              pending: g.posted_at > mem.joined_at && !r.ended && r.mine === null && g.posted_by !== me }, LIST_COLS);
+          })
+          .sort((a, b) => Number(b.pending) - Number(a.pending) || b.posted_at.localeCompare(a.posted_at) || b.code_id - a.code_id).slice(0, 100);
       },
     });
   }

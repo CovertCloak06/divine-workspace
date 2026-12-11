@@ -1,7 +1,7 @@
 -- Frostline chat — Wave 4, step 5: gift-code cards with a per-person state (wos133).
 --
---   * Who shares a code: any member of a group — alliances and ordinary groups (the plan's recommended
---     answer to the owner question; the owner confirms it before go-live). Gift codes are only for groups.
+--   * Who shares a code: any member of a group — alliances and ordinary groups (confirmed by the owner).
+--     Gift codes are only for groups.
 --     In a leaders-only chat only the owner/R5 and leaders/R4 write, so only they share there (and the
 --     card is an announcement, like everything they write there).
 --   * A code is one chat message (its text is "🎁 " and the code, plus " — " and the note when there is
@@ -22,18 +22,25 @@
 --     and on messages): chat_after_member_removed and chat_soft_delete are NOT made again here. The daily
 --     clean-up (push_prune, its earlier work unchanged) deletes codes older than 60 days; their messages
 --     then show as plain text.
---   * Lock order on every path that touches both: the message row first, then the code row (a message
---     delete locks the message and then its trigger deletes the code; 'ended' locks the message before
---     it stamps the code). One order, so the two can never deadlock.
+--   * Lock order on every path that touches both: the message row first, then the chat's change-number
+--     lock, then the code row (a message delete locks the message, its change-number trigger takes the
+--     chat's lock, then its gift trigger deletes the code; 'ended' takes the same three in the same
+--     order). Sharing takes the chat's change-number lock before the group's row, as sending a message
+--     does (the group's row first could deadlock with a message being sent). One order, so none of them
+--     can deadlock.
 --   * Limits: 10 codes shared a day per person; the same code in the same group within 14 days is refused
---     ("This code was already shared here"; compared exactly, as codes are kept as typed); 120 taps an hour
---     per person (an unchanged tap costs nothing).
---   * gift_code_status(ids) reads up to 100 codes at once (duplicates ignored); codes of groups I am not in
---     (and codes that are gone) are simply not returned.
+--     ("This code was already shared here"; compared without regard to capitals — lower(code) — under the
+--     group's lock, while the code itself is kept, shown and copied exactly as typed; only deleting its
+--     message frees it, "ended" does not); 120 taps an hour per person (an unchanged tap costs nothing).
+--   * gift_code_status(ids) reads up to 100 codes at once (duplicates ignored; more than 200 ids, or a
+--     nested array, is refused before anything else is done); codes of groups I am not in (and codes that
+--     are gone) are simply not returned. mark_gift_code answers "That gift code is gone" for both, so it
+--     never tells whether a code exists in someone else's group.
 --   * my_conversations gains a trailing gift_pending (capped at 9): codes posted in that group after I
---     joined, under 14 days old, not ended, not marked by me, not from someone I blocked. Dropped and made
---     again (grant restated). my_gift_codes() lists the last 14 days of codes in all my groups for the
---     ☰ "Gift codes" sheet, with the same per-code numbers and whether each counts in gift_pending.
+--     joined, under 14 days old, not ended, not marked by me, not posted by me, not from someone I blocked.
+--     Dropped and made again (grant restated). my_gift_codes() lists the last 14 days of codes in all my
+--     groups for the ☰ "Gift codes" sheet (codes still to redeem first, so the cap of 100 never cuts one
+--     off), with the same per-code numbers and whether each counts in gift_pending.
 --   * Member functions: 74 → 78 (share_gift_code, mark_gift_code, gift_code_status, my_gift_codes).
 --     The push token is not rotated and push_tick is not changed.
 --
@@ -162,8 +169,8 @@ declare
   v_gift bigint;
   v_msg bigint;
 begin
-  -- (the group's row is locked: two people sharing the same code at the same moment go one at a time)
-  select * into cv from public.conversations c where c.id = p_conversation for no key update;
+  -- who may: a plain look first (nothing is locked for someone outside the group)
+  select * into cv from public.conversations c where c.id = p_conversation;
   if not found or not public.is_member(p_conversation) then
     raise exception 'You are not in this chat' using errcode = '42501';
   end if;
@@ -186,8 +193,24 @@ begin
   if char_length(coalesce(v_note, '')) > 140 then
     raise exception 'Notes can be up to 140 characters' using errcode = '22001';
   end if;
+
+  -- then the locks, in the order sending a message takes them: the chat's change-number lock, then the
+  -- group's row (the other order could deadlock with a message being sent at the same moment). Two
+  -- people sharing the same code at the same moment go one at a time. Looked at again once they are
+  -- held (someone removed meanwhile, or a chat made leaders-only meanwhile, is refused).
+  perform pg_advisory_xact_lock(hashtext('chat:seq:' || p_conversation::text));
+  select * into cv from public.conversations c where c.id = p_conversation for no key update;
+  if not found or not public.is_member(p_conversation) then
+    raise exception 'You are not in this chat' using errcode = '42501';
+  end if;
+  if cv.leaders_only and public.group_rank(p_conversation, me) < 4 then
+    raise exception '%', case when cv.is_alliance then 'Only R5/R4 can write here'
+                              else 'Only the owner and leaders can write here' end using errcode = '42501';
+  end if;
+  -- the same code without regard to capitals (ABCD1234 and abcd1234 count as one code), under the
+  -- locks taken above; the code itself is still kept exactly as typed
   if exists (select 1 from public.gift_codes g
-              where g.conversation_id = p_conversation and g.code = v_code
+              where g.conversation_id = p_conversation and lower(g.code) = lower(v_code)
                 and g.posted_at > now() - interval '14 days') then
     raise exception 'This code was already shared here' using errcode = '23505';
   end if;
@@ -222,11 +245,10 @@ declare
   v_old public.gift_marks%rowtype;
 begin
   select * into g from public.gift_codes x where x.id = p_code;
-  if not found then
+  -- a code that does not exist and a code of a group I am not in get the same answer: nobody learns
+  -- which ids exist in other groups (gift_code_status leaves both out the same way)
+  if not found or not public.is_member(g.conversation_id) then
     raise exception 'That gift code is gone' using errcode = '22023';
-  end if;
-  if not public.is_member(g.conversation_id) then
-    raise exception 'You are not in this chat' using errcode = '42501';
   end if;
   if p_status is null or p_status not in ('got', 'failed', 'hidden', 'none', 'ended') then
     raise exception 'Pick what happened with the code' using errcode = '22023';
@@ -244,9 +266,11 @@ begin
                                 then 'Only the poster or R5/R4 can mark a code as ended'
                                 else 'Only the poster, the owner or leaders can mark a code as ended' end using errcode = '42501';
     end if;
-    -- the message row first, then the code (the order a message delete takes: it locks the message,
-    -- then its trigger deletes the code); a second 'ended' waits here and then finds it ended
+    -- the message row first, then the chat's change-number lock, then the code — the order a message
+    -- delete takes them (it locks the message, its change-number trigger takes the chat's lock, then its
+    -- gift trigger deletes the code); a second 'ended' waits here and then finds it ended
     perform 1 from public.messages m where m.id = g.message_id for no key update;
+    perform pg_advisory_xact_lock(hashtext('chat:seq:' || g.conversation_id::text));
     update public.gift_codes x set ended_at = now() where x.id = g.id and x.ended_at is null;
     if found then
       -- once: every phone in the chat re-reads this card
@@ -268,15 +292,21 @@ begin
   if p_status = 'none' then
     delete from public.gift_marks k where k.code_id = g.id and k.user_id = me;
   else
-    insert into public.gift_marks (code_id, user_id, status, reason) values (g.id, me, p_status, p_reason)
-    on conflict on constraint gift_marks_pkey do update
-      set status = excluded.status, reason = excluded.reason, marked_at = now();
+    begin
+      insert into public.gift_marks (code_id, user_id, status, reason) values (g.id, me, p_status, p_reason)
+      on conflict on constraint gift_marks_pkey do update
+        set status = excluded.status, reason = excluded.reason, marked_at = now();
+    exception when foreign_key_violation then
+      -- the code was deleted (its message deleted, or cleaned up) between the read above and now
+      raise exception 'That gift code is gone' using errcode = '22023';
+    end;
   end if;
   -- (no live signal: nobody else's screen changes at once)
 end;
 $$;
 
--- The cards' numbers for up to 100 codes (duplicates and nulls ignored). Only codes of groups I am in
+-- The cards' numbers for up to 100 codes (duplicates and nulls ignored; over 200 ids in all, or a nested
+-- array, is refused at once). Only codes of groups I am in
 -- come back; a code that is gone (its message deleted, or cleaned up) is simply not in the answer.
 -- The plan's columns first (code_id … mine_reason), then the note, the other failure counts, the
 -- advice input failed_since_got, can_end (I may mark it ended) and seq (its message's change number when
@@ -287,9 +317,15 @@ returns table (code_id bigint, code text, ends_on date, ended boolean, posted_at
                note text, failed_other int, failed_had_it int, failed_since_got int, can_end boolean, seq bigint)
 language plpgsql stable security definer set search_path = '' as $$
 declare
-  me uuid := public.require_member_id();
+  me uuid;
   v_ids bigint[];
 begin
+  -- the size first, before any work: a huge array would cost seconds to de-duplicate (the app sends at
+  -- most 100 different ids; 200 leaves room for repeats; a nested array is never right)
+  if cardinality(coalesce(p_ids, '{}')) > 200 or array_ndims(p_ids) > 1 then
+    raise exception 'Up to 100 codes at a time' using errcode = '22023';
+  end if;
+  me := public.require_member_id();
   select coalesce(array_agg(distinct x), '{}') into v_ids from unnest(coalesce(p_ids, '{}'::bigint[])) x where x is not null;
   if cardinality(v_ids) > 100 then
     raise exception 'Up to 100 codes at a time' using errcode = '22023';
@@ -308,9 +344,10 @@ begin
 end;
 $$;
 
--- The ☰ "Gift codes" sheet: the codes of the last 14 days in all my groups (newest first, at most 100;
--- not from people I blocked), with the group, who shared it, the same numbers as gift_code_status, and
--- pending: it counts in my_conversations.gift_pending (posted after I joined, not ended, not marked by me).
+-- The ☰ "Gift codes" sheet: the codes of the last 14 days in all my groups (at most 100, codes still to
+-- redeem first so the cap never cuts one off, then newest first; not from people I blocked), with the
+-- group, who shared it, the same numbers as gift_code_status, and pending: it counts in
+-- my_conversations.gift_pending (posted after I joined, not ended, not marked by me, not posted by me).
 create function public.my_gift_codes()
 returns table (code_id bigint, conversation_id uuid, group_name text, is_alliance boolean, alliance_tag text,
                message_id bigint, code text, ends_on date, ended boolean, posted_at timestamptz, note text,
@@ -325,19 +362,25 @@ begin
     select r.code_id, r.conversation_id, c.name, c.is_alliance, c.alliance_tag, r.message_id, r.code, r.ends_on,
            r.ended, r.posted_at, r.note, coalesce(p.display_name, p.username),
            r.got, r.failed_expired, r.failed_not_found, r.failed_limit, r.failed_other, r.failed_had_it,
-           r.failed_since_got, r.mine, r.mine_reason, r.can_end,
-           r.posted_at > cm.joined_at and not r.ended and r.mine is null
+           r.failed_since_got, r.mine, r.mine_reason, r.can_end, pd.pending
       from public.chat_gift_rows(me, array(
              select g.id from public.gift_codes g
                join public.conversation_members x on x.conversation_id = g.conversation_id and x.user_id = me
               where g.posted_at > now() - interval '14 days'
                 and not exists (select 1 from public.blocks b where b.blocker = me and b.blocked = g.posted_by)
-              order by g.posted_at desc, g.id desc
+              -- codes still to redeem (pending, below) first: the cap of 100 never cuts one off
+              order by (g.posted_at > x.joined_at and g.posted_by is distinct from me
+                        and not public.chat_gift_ended(g.ended_at, g.ends_on)
+                        and not exists (select 1 from public.gift_marks k where k.code_id = g.id and k.user_id = me)) desc,
+                       g.posted_at desc, g.id desc
               limit 100)) r
       join public.conversations c on c.id = r.conversation_id
       join public.conversation_members cm on cm.conversation_id = r.conversation_id and cm.user_id = me
       left join public.profiles p on p.id = r.posted_by
-     order by r.posted_at desc, r.code_id desc;
+      cross join lateral (
+        select r.posted_at > cm.joined_at and not r.ended and r.mine is null
+               and r.posted_by is distinct from me as pending) pd
+     order by pd.pending desc, r.posted_at desc, r.code_id desc;
 end;
 $$;
 
@@ -385,10 +428,12 @@ language sql stable security definer set search_path = '' as $$
          (select max(x.announced_at) from public.messages x
            where x.conversation_id = c.id and x.announced_at is not null and x.deleted_at is null),
          -- gift codes waiting for me: posted here after I joined, under 14 days old, not ended, not
-         -- marked by me (Redeemed, Didn't work or hidden), not from someone I blocked — at most 9 counted
+         -- marked by me (Redeemed, Didn't work or hidden), not posted by me, not from someone I blocked —
+         -- at most 9 counted
          (select count(*)::int from (
             select 1 from public.gift_codes g
              where g.conversation_id = c.id and g.posted_at > me.joined_at
+               and g.posted_by is distinct from auth.uid()
                and g.posted_at > now() - interval '14 days'
                and not public.chat_gift_ended(g.ended_at, g.ends_on)
                and not exists (select 1 from public.gift_marks k where k.code_id = g.id and k.user_id = auth.uid())

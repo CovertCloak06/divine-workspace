@@ -430,21 +430,32 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   `chat/chat-gift.js`, the editor in `chat/chat-gift-edit.js`):
   - **Who:** any member of a group — alliances and ordinary groups — taps **🎁** next to 📊 in the message box,
     or **Share a gift code** in the menu of one of their own messages (the editor is then filled in with the
-    code that message most likely carries: the first word that fits the code pattern and has a digit, else
-    the first all-capitals one of 5+ letters, else the first that fits). Not in one-to-one chats. In a
-    leaders-only chat only the owner/R5 and leaders/R4 write, so only they share there (as an announcement).
-    *This "every member" answer is the plan's recommendation; the owner confirms it before go-live.*
+    code that message most likely carries: the first word that fits the code pattern and has both letters
+    and digits, else the first all-capitals word of 5+ letters, else nothing — never a plain number like
+    "2000" or an ordinary word like "code"). Not in one-to-one chats. In a leaders-only chat only the
+    owner/R5 and leaders/R4 write, so only they share there (as an announcement).
+    *Confirmed by the owner:* any member may share a code; the poster or R5/R4 (the owner and leaders of an
+    ordinary group) may mark it ended; in leaders-only chats only R5/R4 can share. A poster who has since
+    been demoted can still mark their own code ended (accepted as it is).
   - **The code:** 4 to 24 letters and numbers (`^[A-Za-z0-9]{4,24}$`), kept exactly as typed (white space
     around it is dropped). Optional: **Ends on** (a UTC day, today up to 60 days ahead; the code works until
     23:59 UTC that day, shown in UTC and your time) and a **note** of up to 140 characters (invisible and
     direction-changing characters taken out, as in polls). The chat message's text is "🎁 CODE — note", so
     the chats list and older apps show it as text.
-  - **The card:** the code in a monospace pill, **📋 Copy code**, **Open the official page**
-    (wos-giftcode.centurygame.com, a new tab), how to redeem (Android: Avatar → Settings → Gift Code; iPhone:
-    use the website with your Player ID), the note in `<bdi>`, the end date. **My own state:** *Not done yet*
+  - **The card:** the code in a monospace pill, **📋 Copy code** (if the phone will not copy, it says so and
+    tells you to long-press the code to copy it), **Open the official page**
+    (`https://wos-giftcode.centurygame.com/`, confirmed by the owner as the official page; a new tab), how
+    to redeem (Android: Avatar → Settings → Gift Code; iPhone: use the website with your Player ID), the note
+    in `<bdi>`, the end date. **My own state:** *Not done yet*
     (grey) → **✓ Redeemed**, **✗ Didn't work** (then Expired / Not found / Limit reached / Already had it),
     or **Hide this code** (the card folds to one line with **Show**). Tapping the pressed button again
     takes it back. The poster and R5/R4 (the owner and leaders of an ordinary group) get **Mark as ended**.
+    While a tap is saved the keyboard stays on the button you pressed (or the one that takes its place), and
+    a card is only drawn again when something on it changes, so a selection or long-press on the code is
+    not cut short by the once-a-minute update. The message menu of a gift card offers **Copy code** (just
+    the code) instead of Copy text; deleting it asks "Delete this gift code for everyone? Everyone's ✓/✗
+    marks go too." On a phone under 360px wide the round buttons of the message box shrink to 40px only
+    when 🎨 📊 🎁 all show; 🎨 alone keeps its 44px.
   - **Advice on the card** (advice only — the code is never hidden or greyed out because of it): *New,
     nobody checked yet*; *✓ Worked for N*; *Some people say it did not work (N)* — only when 3 or more
     people said so after the last "Redeemed" ("Already had it" is not a failure); *Check the spelling* after 2
@@ -452,9 +463,10 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     expired* after 14 days.
   - **☰ "🎁 N codes to redeem"** (from the chats list's new `gift_pending`): codes posted in your groups
     after you joined, under 14 days old, not ended, that you have not marked (Redeemed, Didn't work or
-    hidden), not from someone you blocked — counted up to 9 per group ("9+"). Tapping it opens the **Gift
-    codes** sheet over Chats: every code of the last 14 days in your groups (codes to redeem first), each
-    with Copy and the same buttons, so you can redeem everything without scrolling chats.
+    hidden), not shared by you, not from someone you blocked — counted up to 9 per group ("9+"). Tapping it
+    opens the **Gift codes** sheet over Chats: every code of the last 14 days in your groups (at most 100;
+    codes to redeem first — the database lists them first too, so the 100 never cuts one off), each with Copy
+    and the same buttons, so you can redeem everything without scrolling chats.
   - **Live updates and cost:** a tap sends **no** live signal. Each card reads its numbers in one batched call
     for all cards on screen, at most once a minute per card (and at once after your own tap); "Mark as
     ended" renumbers the message once, so every phone re-reads that card. Leaving, removal and bans drop
@@ -462,15 +474,19 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     of their own — `chat_after_member_removed` and `chat_soft_delete` are not changed). The daily clean-up
     (`push_prune`) deletes codes older than 60 days; their messages then show as plain text.
   - **Limits:** 10 codes shared a day per person; the same code in the same group within 14 days is refused
-    ("This code was already shared here"; codes are compared exactly as typed, so other capitals are another
-    code); 120 taps an hour per person (an unchanged tap is free); up to 100 codes per status read.
+    ("This code was already shared here"; *confirmed by the owner:* compared without regard to capitals —
+    `lower(code)` — so `ABCD1234` blocks `abcd1234`, while the code itself is kept, shown and copied exactly
+    as typed). A leader (or the poster) frees a blocked code by deleting its message; marking it **ended
+    does not** free it.
+    120 taps an hour per person (an unchanged tap is free); up to 100 codes per status read (over 200 ids in
+    all, or a nested array, is refused before any work). Marking a code that does not exist and a code of a
+    group you are not in get the same answer ("That gift code is gone"), so nobody can probe for codes.
   - On a database without the update, 🎁 and "Share a gift code" hide themselves and gift messages show as
     their text. Signing out forgets every code, mark and card on the phone. Tests: `gifts.test.mjs` and the
     "Gift codes (Wave 4 step 5)" block of `tests/chat-db/test.sql`.
-  - **Going live** (in this order): get the owner's OK on "every member may share"; apply
-    `20261216000000_chat_gift_codes.sql` (one request); check, read-only, that members can call 78 functions
-    and visitors 1 and that `gift_codes` / `gift_marks` have row level security on; smoke-test with
-    `zz_smoke_*` accounts only; then deploy the browser code (wos133).
+  - **Going live** (in this order): apply `20261216000000_chat_gift_codes.sql` (one request); check,
+    read-only, that members can call 78 functions and visitors 1 and that `gift_codes` / `gift_marks` have
+    row level security on; smoke-test with `zz_smoke_*` accounts only; then deploy the browser code (wos133).
 - **One Frostline account, step by step (never a forced switch).** The account only ever *adds*
   things; nothing that works today without it will ever need it.
   1. *Now (wos127):* one menu hub — the Chat card shows "Signed in as NAME", the one place that means "you".
