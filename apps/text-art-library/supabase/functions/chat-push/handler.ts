@@ -76,8 +76,14 @@ const TOPIC = /^[A-Za-z0-9_-]{1,32}$/;
 const PUBLIC_KEY = /^B[A-Za-z0-9_-]{86}$/;     // an uncompressed P-256 point (0x04 ‖ x ‖ y), base64url
 const PRIVATE_KEY = /^[A-Za-z0-9_-]{43}$/;
 const MINUTES = new Set([0, 10, 30, 60]);
-// control, invisible and direction-changing characters (as the database strips them)
-const STRIP = /[\u0000-\u001F\u007F­͏؜ᅟᅠ឴឵᠎​-‏‪-‮⁠-⁤⁦-⁯⠀ㅤ︀-️﻿ﾠ]|\uDB40[\uDC00-\uDC7F]/g;
+// control, invisible and direction-changing characters (as the database strips them). Built from
+// code points so this file holds no escape codes or invisible characters (the deploy tool rewrites them).
+const STRIP_RANGES: Array<[number, number]> = [
+  [0x00, 0x1f], [0x7f, 0x7f], [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160], [0x17b4, 0x17b5],
+  [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0x2800, 0x2800],
+  [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xe0000, 0xe007f],
+];
+const STRIP = new RegExp('[' + STRIP_RANGES.map(([a, b]) => String.fromCodePoint(a) + (b > a ? '-' + String.fromCodePoint(b) : '')).join('') + ']', 'gu');
 
 const CORS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',

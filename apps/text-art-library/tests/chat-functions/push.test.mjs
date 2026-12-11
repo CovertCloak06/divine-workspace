@@ -289,6 +289,22 @@ test('the payload holds only checked fields: no URL, no free text, the title cle
   assert.equal(safePayload(payload({ min: 0 })) !== null, true, '"when it starts" (0) is fine');
 });
 
+test('cleanTitle takes out every character the database takes out (both ends of each range), and keeps the rest', () => {
+  // the same list as the regex in supabase/migrations/20261214000000_chat_reminders.sql (push_claim)
+  const ranges = [[0x01, 0x1f], [0x7f, 0x7f], [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160],
+    [0x17b4, 0x17b5], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f],
+    [0x2800, 0x2800], [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xe0000, 0xe007f]];
+  for (const [a, b] of ranges) {
+    for (const cp of new Set([a, b])) {
+      const ch = String.fromCodePoint(cp);
+      // (white-space characters — tab, line breaks, U+FEFF — become one plain space; the rest vanish)
+      assert.equal(cleanTitle(`Be${ch}ar`), /\s/.test(ch) ? 'Be ar' : 'Bear', `U+${cp.toString(16)}`);
+    }
+  }
+  assert.equal(cleanTitle('Bear\u{E0041}\u{E007F} Trap'), 'Bear Trap', 'tag characters (outside the basic plane)');
+  assert.equal(cleanTitle('Crazy Joe 🐻 ✓ é ü 日本'), 'Crazy Joe 🐻 ✓ é ü 日本', 'ordinary letters, accents and emoji stay');
+});
+
 test('a full batch wakes the sender again after settling; never more than 10 sends at once', async () => {
   const w = world({ rows: Array.from({ length: BATCH }, (_, i) => row(i + 1)) });
   await handle(post(), ENV, w.deps);
