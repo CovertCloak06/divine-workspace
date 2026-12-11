@@ -327,6 +327,174 @@ siteSuite('speedup calculator', (env) => {
     assert.deepEqual(errors, []);
   });
 
+  test('keyboard: the type picker is one Tab stop; arrows, Home and End pick a type; Home and End work on the tabs too', async () => {
+    const { page, errors } = await calcApp(env);
+    await openCalc(page);
+    const chips = () => page.$$eval('#sc-panel-speed .sc-type', (cs) => cs.map((c) => `${c.textContent}:${c.getAttribute('aria-checked')}:${c.tabIndex}`));
+    // set from the start, before the Speedups tab is ever shown
+    assert.deepEqual(await chips(), ['Building:true:0', 'Research:false:-1', 'Training:false:-1', 'Healing:false:-1']);
+    const active = () => page.evaluate(() => document.activeElement.id || document.activeElement.textContent || document.activeElement.getAttribute('aria-label'));
+    await page.focus('#sc-tab-train');
+    await page.keyboard.press('End');
+    assert.equal(await page.getAttribute('#sc-tab-speed', 'aria-selected'), 'true');
+    assert.equal(await active(), 'sc-tab-speed');
+    await page.keyboard.press('Home');
+    assert.equal(await page.getAttribute('#sc-tab-train', 'aria-selected'), 'true');
+    assert.equal(await active(), 'sc-tab-train');
+    await page.keyboard.press('End');
+    // Tab from the tabs lands on the picked type only
+    await page.keyboard.press('Tab');
+    assert.equal(await active(), 'Building');
+    const steps = [['ArrowRight', 'Research'], ['ArrowDown', 'Training'], ['ArrowLeft', 'Research'], ['ArrowUp', 'Building'],
+      ['ArrowLeft', 'Healing'], ['ArrowRight', 'Building'], ['End', 'Healing'], ['Home', 'Building'], ['End', 'Healing']];
+    for (const [key, type] of steps) {
+      await page.keyboard.press(key);
+      assert.equal(await active(), type, `${key} → ${type}`);
+      assert.deepEqual(await chips(), ['Building', 'Research', 'Training', 'Healing'].map((t) => (t === type ? `${t}:true:0` : `${t}:false:-1`)),
+        `${key}: only ${type} is picked and in the Tab order`);
+    }
+    assert.deepEqual(await page.$$eval('#sc-panel-speed .sc-col', (cs) => cs.map((c) => c.textContent)), ['Healing', 'General']);
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Tab');
+    assert.equal(await active(), 'Time left on the timer: days', 'the next Tab leaves the picker (not the other three types)');
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await active(), 'Building');
+    await page.keyboard.press('End');
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('frostline:speedup-calc')).type), 'healing');
+    assert.deepEqual(errors, []);
+  });
+
+  test('the four types are never cut off: one line at 360px, two rows of two when they do not fit (320px)', async () => {
+    const { page, errors } = await calcApp(env);
+    await openCalc(page);
+    await page.click('#sc-tab-speed');
+    // (after a resize the page gets its resize event on the next frame)
+    const fit = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      .then(() => page.$$eval('#sc-panel-speed .sc-type', (cs) => cs.map((c) => {
+      const r = document.createRange();
+      r.selectNodeContents(c);
+      const st = getComputedStyle(c);
+      const room = c.clientWidth - parseFloat(st.paddingLeft) - parseFloat(st.paddingRight);
+      return { text: c.textContent, cut: r.getBoundingClientRect().width > room + 0.5 || c.scrollWidth > c.clientWidth, top: Math.round(c.getBoundingClientRect().top) };
+    })));
+    let f = await fit();
+    assert.deepEqual(f.filter((c) => c.cut), [], '360px: nothing cut off');
+    assert.equal(new Set(f.map((c) => c.top)).size, 1, '360px: one line');
+    await page.setViewportSize({ width: 320, height: 640 });
+    f = await fit();
+    assert.deepEqual(f.filter((c) => c.cut), [], `320px: nothing cut off: ${JSON.stringify(f)}`);
+    const rows = [...new Set(f.map((c) => c.top))];
+    assert.ok(rows.length === 1 || (rows.length === 2 && f.filter((c) => c.top === rows[0]).length === 2), `one line or two rows of two: ${JSON.stringify(f)}`);
+    await page.setViewportSize({ width: 412, height: 800 });
+    f = await fit();
+    assert.equal(new Set(f.map((c) => c.top)).size, 1, 'back on one line when there is room');
+    assert.deepEqual(await overflow(page), { body: 0, doc: 0 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('a screen reader hears the result once typing pauses, not at every key', async () => {
+    const { page, errors } = await calcApp(env);
+    await openCalc(page);
+    const live = await page.$$eval('#tool-overlay .tool-body [aria-live]', (ls) => ls.map((l) => [l.getAttribute('role'), l.getAttribute('aria-live'), l.className]));
+    assert.deepEqual(live, [['status', 'polite', 'wt-sr']], 'one quiet live region; the numbers on screen are not live themselves');
+    const said = () => page.textContent('#tool-overlay .tool-body [aria-live]');
+    assert.equal(await said(), 'Type the time the camp shows for one batch and the troops in it.', 'what is there on opening');
+    await page.fill(box('Time for one batch: hours'), '1');
+    await page.fill(box('Time for one batch: minutes'), '40');
+    await page.fill(box('Troops in one batch'), '400');
+    await page.waitForFunction(() => document.querySelector('#tool-overlay .tool-body [aria-live]').textContent === 'Type how many troops you want. Your speedups can finish: 0 troops.');
+    // from here on, time moves only when the test says (an installed clock runs until it is paused)
+    await page.clock.install();
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
+    await page.evaluate(() => {
+      window.__said = 0;
+      new MutationObserver(() => { window.__said += 1; }).observe(document.querySelector('#tool-overlay .tool-body [aria-live]'), { childList: true, characterData: true, subtree: true });
+    });
+    await page.type(box('Troops you want'), '2000');
+    assert.equal(await page.textContent('#sc-panel-train .sc-big .sc-v'), '8h 20m', 'the screen itself follows every key');
+    await page.clock.runFor(399);
+    assert.equal(await page.evaluate(() => window.__said), 0, 'nothing read out while typing');
+    await page.clock.runFor(2);
+    assert.equal(await page.evaluate(() => window.__said), 1, 'read out once');
+    assert.equal(await said(), 'Still to wait: 8h 20m. Your speedups can finish: 0 troops. Speedups left over: None.');
+    // the same result again is not read out twice
+    await page.click(more('General 1m speedups'));
+    await page.click(fewer('General 1m speedups'));
+    await page.clock.runFor(1000);
+    assert.equal(await page.evaluate(() => window.__said), 1);
+    await page.click(more('General 8h speedups'));
+    await page.clock.runFor(401);
+    assert.equal(await said(), 'Still to wait: 20m. Your speedups can finish: 1,920 troops. Speedups left over: None.');
+    assert.deepEqual(errors, []);
+  });
+
+  test('huge numbers (99,999 × 8h, 9,999,999 troops, the biggest times) stay plain text and fit the screen', async () => {
+    const { page, errors } = await calcApp(env);
+    await openCalc(page);
+    for (const [u, v] of [['days', '999'], ['hours', '99999'], ['minutes', '99999'], ['seconds', '99999']]) await page.fill(box(`Time for one batch: ${u}`), v);
+    await page.fill(box('Troops in one batch'), '999999');
+    await page.fill(box('Troops you want'), '9,999,999');
+    for (const k of ['Training 1m', 'Training 5m', 'Training 1h', 'General 1m', 'General 5m', 'General 1h', 'General 3h', 'General 8h']) await page.fill(box(`${k} speedups`), '99999');
+    await page.click('#sc-panel-train .sc-link:has-text("Other sizes")');
+    await page.fill(box('Other General size: days'), '999');
+    await page.fill(box('How many other General speedups'), '99999');
+    await page.click('#sc-panel-train .sc-link:has-text("buff")');
+    await page.fill(box('Your training speed now, in percent'), '10000');
+    await page.fill(box('Buff to add, in percent'), '99999');
+    // a pasted 400-digit number (maxlength does not stop every way in): read as the cap
+    await page.$eval(box('General 1m speedups'), (i) => {
+      i.value = '9'.repeat(400);
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+      i.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    assert.equal(await page.inputValue(box('General 1m speedups')), '99999', 'tidied to the cap');
+    const plain = /NaN|Infinity|\de[+-]?\d|undefined|null/;
+    const text = await page.textContent('#sc-panel-train');
+    assert.doesNotMatch(text, plain, text);
+    const r = await results(page, 'train');
+    assert.equal(r.hint, null);
+    assert.equal(r.big.length, 3);
+    assert.match(await page.textContent('.sc-about'), /^About \S/);
+    assert.deepEqual(await overflow(page), { body: 0, doc: 0 }, 'long numbers wrap, no sideways scroll');
+    await page.click('#sc-tab-speed');
+    for (const [u, v] of [['days', '999'], ['hours', '99999'], ['minutes', '99999'], ['seconds', '99999']]) await page.fill(box(`Time left on the timer: ${u}`), v);
+    assert.doesNotMatch(await page.textContent('#sc-panel-speed'), plain);
+    assert.equal((await results(page, 'speed')).big.length, 1);
+    assert.deepEqual(await overflow(page), { body: 0, doc: 0 });
+    assert.deepEqual(errors, []);
+  });
+
+  test('Back pressed while the tool is still loading closes it; the code that arrives late does not open it again', async () => {
+    const { page, errors } = await calcApp(env);
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let asked = 0;
+    await page.route('**/tools/speedup-calc.js*', async (route) => { asked += 1; await gate; await route.continue(); });
+    const depth = () => page.evaluate(() => history.length);
+    const d0 = await depth();
+    await page.click('#hamburger');
+    await page.waitForSelector('#themes-drawer.open');
+    await page.click('#drawer-calc-btn');
+    await page.waitForSelector('#tool-overlay.open .tool-wait');
+    assert.equal(await page.textContent('.tool-wait'), 'Loading…');
+    assert.equal(await depth(), d0 + 1);
+    await page.evaluate(() => history.back());
+    await closed(page);
+    assert.equal(asked, 1);
+    release();
+    await page.waitForFunction(() => performance.getEntriesByType('resource').some((e) => /speedup-calc\.js/.test(e.name) && e.responseEnd > 0));
+    await page.waitForTimeout(300);
+    assert.equal(await page.isVisible('#tool-overlay'), false, 'still closed');
+    assert.equal(await page.locator('#tool-overlay .sc-tabs').count(), 0, 'nothing drawn into it');
+    assert.match(await page.evaluate(() => location.href), /index\.html/, 'still on the gallery');
+    assert.equal(await depth(), d0 + 1, 'no extra history entry');
+    await openCalc(page);
+    assert.equal(await page.textContent('#tool-title'), 'Speedup calculator');
+    await page.evaluate(() => history.back());
+    await closed(page);
+    assert.deepEqual(errors, []);
+  });
+
   test('360px with the phone keyboard open: every box can be reached, number keyboards, no sideways scroll (also 320px)', async () => {
     const { page, errors } = await calcApp(env);
     await openCalc(page);
