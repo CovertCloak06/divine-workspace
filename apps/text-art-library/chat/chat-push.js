@@ -9,7 +9,7 @@ import { PUSH_FN, PUSH_OPT_KEY } from './chat-api.js';
 
 const OPT_KEY = PUSH_OPT_KEY;             // this browser opted in: { uid, hash, key, version }
 const KEY_CACHE = 'frostline:push-key';   // the public key: { publicKey, version, at }
-const KEY_TTL = 3600000;                  // kept an hour (chat-push serves it with max-age=3600)
+const KEY_TTL = 300000;                   // kept 5 minutes (chat-push serves it with max-age=300)
 const QUIET_KEY = 'frostline:quiet';      // quiet hours: { from, to } (the phone's own hours)
 const DB_NAME = 'frostline-push';         // shared with sw.js
 const PUBLIC_KEY = /^[A-Za-z0-9_-]{87}$/;

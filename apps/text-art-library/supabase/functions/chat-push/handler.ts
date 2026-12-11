@@ -406,7 +406,7 @@ async function publicKey(env: Env, deps: Deps): Promise<Response> {
   if (!base) return unavailable();
   try {
     const k = await vapidKeys(base, key, deps, KEYS_REUSE_GET_MS);
-    return json(200, { publicKey: k.publicKey, version: k.version }, { ...CORS, 'Cache-Control': 'public, max-age=3600' });
+    return json(200, { publicKey: k.publicKey, version: k.version }, { ...CORS, 'Cache-Control': 'public, max-age=300' });
   } catch (e) {
     (deps.log ?? ((m: string) => console.log(m)))(`chat-push: the reminder keys are not available (${e instanceof Error ? e.message : 'error'})`);
     return unavailable();

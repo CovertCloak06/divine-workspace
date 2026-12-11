@@ -378,13 +378,15 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
     'select')` and `has_table_privilege('authenticated', 'net.http_request_queue', 'select')` (and the same for `anon`)
     are all false — pg_net keeps request headers, the token among them, in those tables for a while; deploy
     `chat-push` with **verify_jwt = false** (no secrets to create; `VAPID_SUBJECT` is optional, the site address by
-    default); then the browser code. Phones read the public key from `chat-push` (GET; cached an hour, asked for
+    default); then the browser code. Phones read the public key from `chat-push` (GET; cached 5 minutes, asked for
     fresh on every open; a 503 — the database out of reach — reads "Reminders are not ready yet" on the phone).
   - **Applying the migration again** makes a new wake-up token: a run that is in flight is then refused when it
     reports back (counted as a wrong token), and a warm `chat-push` keeps trusting the old token for up to 5
     minutes. Apply it while the queue is idle (`select count(*) from public.push_queue where status in ('queued',
     'sending')` is 0).
-  - **New keys:** `update chat_meta set value = '2' where key = 'vapid_version'` — that is all. `chat-push` makes the
+  - **New keys:** `update chat_meta set value = '2' where key = 'vapid_version'` — that is all. Never edit or delete
+    rows in `push_vapid_keys` (a deleted row is remade under the same version, and phones signed up with the old pair
+    would be refused): always move to a new version instead. `chat-push` makes the
     version 2 pair the next time it needs one (it reads the version again at least every 5 minutes, and at once when
     a phone on the new version comes up), the tick, the test button and the sender only use phones on the current
     version, and every phone signs up again by itself the next time Frostline opens. Tests: `reminders.test.mjs`,

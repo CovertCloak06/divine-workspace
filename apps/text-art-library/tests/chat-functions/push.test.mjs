@@ -157,7 +157,7 @@ test('GET hands out the stored public key and its version (and only that) for ph
   const res = await handle(new Request('https://fn.local/chat-push'), ENV, w.deps);
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
-  assert.match(res.headers.get('Cache-Control'), /max-age=3600/);
+  assert.match(res.headers.get('Cache-Control'), /max-age=300\b/);
   const body = await res.json();
   assert.deepEqual(body, { publicKey: KEYS.publicKey, version: 1 });
   assert.ok(!JSON.stringify(body).includes(KEYS.privateKey), 'never the private key');
