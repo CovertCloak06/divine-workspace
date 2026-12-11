@@ -1464,8 +1464,8 @@ select t.ok(pg_get_function_result(p) like '%client_id uuid, announced_at timest
   from unnest(array['public.get_messages(uuid,bigint,integer)', 'public.get_message_changes(uuid,bigint,integer)',
                     'public.get_pins(uuid)', 'public.get_announcements(uuid)', 'public.chat_decorate(bigint[])']::regprocedure[]) p;
 select t.ok(pg_get_function_result('public.my_conversations()'::regprocedure)
-              like '%pending_requests integer, leaders_only boolean, new_announcements integer, last_announced_at timestamp with time zone)',
-            'the chats list ends with leaders_only, new_announcements, last_announced_at');
+              like '%pending_requests integer, leaders_only boolean, new_announcements integer, last_announced_at timestamp with time zone, gift_pending integer)',
+            'the chats list has leaders_only, new_announcements, last_announced_at (then the gift step''s gift_pending)');
 select t.ok(pg_get_function_result('public.announcement_seen(bigint)'::regprocedure)
               = 'TABLE(user_id uuid, username text, display_name text, role text, seen boolean)'
             and pg_get_function_result('public.announcement_seen(bigint)'::regprocedure) not like '%timestamp%',
@@ -1887,8 +1887,8 @@ select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_fu
 select t.ok(not has_function_privilege('authenticated', 'public.chat_decorate(bigint[])', 'execute'), 'members cannot call chat_decorate');
 select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete(bigint)', 'execute'), 'members cannot call chat_soft_delete');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
-              and has_function_privilege('authenticated', p.oid, 'execute')) = 74,
-            'members can call exactly 74 functions (60 before the events step + 4 for events + 5 for reminders + 5 for polls): no stale grant list');
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 78,
+            'members can call exactly 78 functions (60 before the events step + 4 for events + 5 for reminders + 5 for polls + 4 for gift codes): no stale grant list');
 
 -- sending is not reading: a new announcement stays new until you open the chat, and
 -- "Seen by" does not count you (art shared from the gallery, an outbox message sent later)
@@ -3464,7 +3464,7 @@ select t.ok((select string_agg(attname, ',' order by attnum) from pg_attribute
             'messages end with card_kind, card_id');
 select t.ok((select not convalidated from pg_constraint where conname = 'messages_card_kind_check'),
             'the card check is NOT VALID (no table scan, no long lock) …');
-select t.raises($$insert into public.messages (conversation_id, sender_id, body, card_kind) select c.id, null, 'x', 'gift' from public.conversations c limit 1$$,
+select t.raises($$insert into public.messages (conversation_id, sender_id, body, card_kind) select c.id, null, 'x', 'quiz' from public.conversations c limit 1$$,
                 'messages_card_kind_check', '… and still refuses an unknown card on new rows');
 select t.ok((select count(*) = 6 from pg_indexes where schemaname = 'public' and indexname in
               ('polls_conversation_idx', 'polls_open_idx', 'polls_signal_idx', 'polls_message_idx', 'polls_created_by_idx', 'poll_votes_user_idx')),
@@ -4217,5 +4217,785 @@ select t.ok((select bool_and(relrowsecurity) from pg_class where relnamespace = 
 select t.ok((select count(*) from pg_proc where pronamespace = 'public'::regnamespace and prosecdef
               and not coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false)) = 0,
             'every security definer function pins an empty search_path');
+
+
+-- Gift codes (Wave 4 step 5) ------------------------------------------------------------------------
+-- supabase/migrations/20261216000000_chat_gift_codes.sql: share_gift_code, mark_gift_code,
+-- gift_code_status, my_gift_codes, my_conversations.gift_pending, and the clean-ups.
+\echo '# wave 4, step 5: gift codes'
+\set gf5  '00000000-0000-4000-8000-0000000006a1'
+\set gf4  '00000000-0000-4000-8000-0000000006a2'
+\set gfm  '00000000-0000-4000-8000-0000000006a3'
+\set gfm2 '00000000-0000-4000-8000-0000000006a4'
+\set gfx  '00000000-0000-4000-8000-0000000006a5'
+\set gfw  '00000000-0000-4000-8000-0000000006a6'
+\set gfb  '00000000-0000-4000-8000-0000000006a7'
+\set gfl  '00000000-0000-4000-8000-0000000006a8'
+insert into public.invites (code) values ('GIFT0A01'), ('GIFT0B01'), ('GIFT0C01'), ('GIFT0D01'), ('GIFT0E01'), ('GIFT0F01'), ('GIFT0G01'), ('GIFT0H01');
+set role supabase_auth_admin;
+select t.signup(:'gf5', 'g_owner', 'GIFT0A01', 'Gus');
+select t.signup(:'gf4', 'g_lead', 'GIFT0B01', 'Fay');
+select t.signup(:'gfm', 'g_mem', 'GIFT0C01', 'Mo');
+select t.signup(:'gfm2', 'g_mem2', 'GIFT0D01');                    -- no display name: the sign-in name is shown
+select t.signup(:'gfx', 'g_out', 'GIFT0E01', 'Xia');
+select t.signup(:'gfw', 'g_wait', 'GIFT0F01', 'Wyn');
+select t.signup(:'gfb', 'g_ban', 'GIFT0G01', 'Bo');
+select t.signup(:'gfl', 'g_late', 'GIFT0H01', 'Lee');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'gf5'::uuid, f), greatest(:'gf5'::uuid, f), :'gf5', 'accepted'
+  from unnest(array[:'gf4'::uuid, :'gfm'::uuid, :'gfm2'::uuid, :'gfb'::uuid, :'gfl'::uuid]) f;
+
+-- helpers: share a code as whoever is signed in, the code of a message, my gift_pending in a chat
+create function t.gs(p_conv uuid, p_code text default 'WOS2024', p_ends date default null, p_note text default null)
+returns bigint language sql as $$
+  select public.share_gift_code(p_conv, p_code, p_ends, p_note);
+$$;
+create function t.gid(p_msg bigint) returns bigint language sql security definer set search_path = '' as $$
+  select m.card_id from public.messages m where m.id = p_msg;
+$$;
+create function t.gp(p_conv uuid) returns int language sql as $$
+  select c.gift_pending from public.my_conversations() c where c.id = p_conv;
+$$;
+grant execute on function t.gs(uuid, text, date, text), t.gid(bigint), t.gp(uuid) to authenticated;
+
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.create_group('Gift alliance', array[:'gf4'::uuid, :'gfm'::uuid, :'gfm2'::uuid, :'gfb'::uuid]) as ga \gset
+select public.create_group('Gift plain', array[:'gf4'::uuid, :'gfm'::uuid]) as gpl \gset
+select public.set_group_role(:'ga', :'gf4', 'leader');
+select public.set_group_role(:'gpl', :'gf4', 'leader');
+select public.start_dm(:'gfm') as gdm \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'GFT' where id = :'ga';
+update public.profiles set pending = true where id = :'gfw';
+select (now() at time zone 'UTC')::date as gtoday \gset
+
+-- shapes ----------------------------------------------------------------------------------------------
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.gift_codes'::regclass and attnum > 0 and not attisdropped)
+              = 'id bigint, conversation_id uuid, message_id bigint, code text, ends_on date, ended_at timestamp with time zone, note text, posted_by uuid, posted_at timestamp with time zone',
+            'gift_codes has the planned columns, in order');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.gift_marks'::regclass and attnum > 0 and not attisdropped)
+              = 'code_id bigint, user_id uuid, status text, reason text, marked_at timestamp with time zone',
+            'gift_marks has the planned columns, in order');
+select t.ok(pg_get_function_result('public.gift_code_status(bigint[])'::regprocedure)
+              = 'TABLE(code_id bigint, code text, ends_on date, ended boolean, posted_at timestamp with time zone, got integer, failed_expired integer, failed_not_found integer, failed_limit integer, mine text, mine_reason text, note text, failed_other integer, failed_had_it integer, failed_since_got integer, can_end boolean, seq bigint)',
+            'gift_code_status: the planned columns, then the note, the advice inputs, can_end and seq');
+select t.ok(pg_get_function_result('public.my_gift_codes()'::regprocedure)
+              = 'TABLE(code_id bigint, conversation_id uuid, group_name text, is_alliance boolean, alliance_tag text, message_id bigint, code text, ends_on date, ended boolean, posted_at timestamp with time zone, note text, posted_by_name text, got integer, failed_expired integer, failed_not_found integer, failed_limit integer, failed_other integer, failed_had_it integer, failed_since_got integer, mine text, mine_reason text, can_end boolean, pending boolean)',
+            'my_gift_codes: the code, its group, the same numbers, and pending');
+select t.ok(pg_get_function_result('public.share_gift_code(uuid,text,date,text)'::regprocedure) = 'bigint'
+            and pg_get_function_result('public.mark_gift_code(bigint,text,text)'::regprocedure) = 'void',
+            'share_gift_code returns the message id; mark_gift_code nothing');
+select t.ok(pg_get_function_result('public.my_conversations()'::regprocedure) like '%, last_announced_at timestamp with time zone, gift_pending integer)',
+            'the chats list ends with gift_pending');
+select t.ok((select not convalidated and pg_get_constraintdef(oid) like '%poll%gift%' from pg_constraint where conname = 'messages_card_kind_check'),
+            'the card check allows poll and gift and is still NOT VALID (no table scan, no long lock) …');
+select t.raises($$insert into public.messages (conversation_id, sender_id, body, card_kind) select c.id, null, 'x', 'quiz' from public.conversations c limit 1$$,
+                'messages_card_kind_check', '… and still refuses an unknown card on new rows');
+select t.ok((select count(*) = 4 from pg_indexes where schemaname = 'public' and indexname in
+              ('gift_codes_conversation_idx', 'gift_codes_message_idx', 'gift_codes_posted_by_idx', 'gift_marks_user_idx')),
+            'the gift-code indexes exist');
+
+-- who may share one -----------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'ga', 'WoS2024xMas') as gm1 \gset
+select t.gid(:gm1) as g1 \gset
+reset role;
+select t.ok((select m.card_kind = 'gift' and m.card_id = :g1 and m.body = '🎁 WoS2024xMas' and m.sender_id = :'gf5'::uuid and m.announced_at is null
+             from public.messages m where m.id = :gm1),
+            'the R5 shares a code: one chat message with a gift card, its text "🎁 " and the code (kept exactly as typed)');
+select t.ok((select g.message_id = :gm1 and g.code = 'WoS2024xMas' and g.posted_by = :'gf5'::uuid and g.conversation_id = :'ga'::uuid
+                    and g.ends_on is null and g.note is null and g.ended_at is null
+             from public.gift_codes g where g.id = :g1), 'the code row points back at its message');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select last_preview = '🎁 WoS2024xMas' from public.my_conversations() where id = :'ga'::uuid), 'the chats list shows it as its text');
+select t.ok((select card_kind = 'gift' and card_id = :g1 from public.get_messages(:'ga') where id = :gm1), 'get_messages carries the card');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'MEMBER01')) = 'no error', 'any member of an alliance shares one');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'MEMBER01')) = 'no error', 'and any member of an ordinary group');
+select t.ok(t.err(format('select t.gs(%L)', :'gdm')) = 'Gift codes are only for groups|22023', 'not in a one-to-one chat');
+reset role;
+select xmax::text as gx0 from public.conversations where id = :'ga' \gset
+select set_config('request.jwt.claim.sub', :'gfx', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L)', :'ga')) = 'You are not in this chat|42501', 'an outsider cannot share one');
+select t.ok(t.err(format('select t.gs(%L)', gen_random_uuid())) = 'You are not in this chat|42501', 'nor in a chat that does not exist');
+reset role;
+-- (a lock taken and then dropped by the error still leaves its transaction id in the row's xmax)
+select t.ok((select xmax::text = :'gx0' from public.conversations where id = :'ga'),
+            'the outsider''s try took no lock on the group''s row: membership is checked before the lock');
+-- lock order (the coordinator's deadlock check): sharing takes the chat's change-number lock BEFORE the
+-- group's row, as send_message does (it inserts the message, whose trigger takes the change-number lock,
+-- then updates the group's row); 'ended' takes the code's message row, then the change-number lock, then
+-- the code row, as a message delete does. Read from the function text here; shown with a second
+-- connection below when the server has dblink.
+select t.ok((select position('chat:seq' in d) > 0 and position('chat:seq' in d) < position('for no key update' in d)
+             from pg_get_functiondef('public.share_gift_code(uuid,text,date,text)'::regprocedure) d),
+            'share_gift_code: the change-number lock comes before the group''s row lock');
+select t.ok((select position('for no key update' in d) > 0 and position('for no key update' in d) < position('chat:seq' in d)
+                    and position('chat:seq' in d) < position('update public.gift_codes' in d)
+             from pg_get_functiondef('public.mark_gift_code(bigint,text,text)'::regprocedure) d),
+            'mark_gift_code ''ended'': the message row, then the change-number lock, then the code row');
+select exists (select 1 from pg_available_extensions where name = 'dblink') as gdbl \gset
+\if :gdbl
+create schema t_dbl;
+create extension dblink schema t_dbl;
+-- a second connection signed in as p_uid; its backend pid (null when it cannot connect)
+create function t.dbl_open(p_name text, p_uid uuid) returns int language plpgsql as $$
+declare v_pid int;
+begin
+  perform t_dbl.dblink_connect(p_name, format('dbname=%s port=%s host=%s user=%s', current_database(), current_setting('port'),
+                                              split_part(current_setting('unix_socket_directories'), ',', 1), current_user));
+  perform t_dbl.dblink_exec(p_name, format('set request.jwt.claim.sub = %L', p_uid));
+  perform t_dbl.dblink_exec(p_name, 'set role authenticated');
+  select x.pid into v_pid from t_dbl.dblink(p_name, 'select pg_backend_pid()') as x(pid int);
+  return v_pid;
+exception when others then
+  raise notice 'no second connection: %', sqlerrm;
+  return null;
+end $$;
+-- true once that connection is waiting for a lock (up to 10 s)
+create function t.dbl_waits(p_pid int) returns boolean language plpgsql as $$
+begin
+  for i in 1..1000 loop
+    if exists (select 1 from pg_locks where pid = p_pid and not granted) then return true; end if;
+    perform pg_sleep(0.01);
+  end loop;
+  return false;
+end $$;
+select coalesce(t.dbl_open('gsh', :'gf5'), 0) as gshpid \gset
+select (:gshpid > 0) as gdblok \gset
+\if :gdblok
+-- sharing: the other connection waits for the change-number lock while holding nothing else
+begin;
+select pg_advisory_xact_lock(hashtext('chat:seq:' || :'ga'));
+select t_dbl.dblink_send_query('gsh', format('select public.share_gift_code(%L, %L)', :'ga', 'LOCKORD1'));
+select t.ok(t.dbl_waits(:gshpid), '(a share waits while the chat''s change-number lock is held elsewhere …)');
+select t.ok(t.err(format('select 1 from public.conversations where id = %L for no key update nowait', :'ga')) = 'no error',
+            '… without having locked the group''s row first: a message being sent (change-number lock, then the row) cannot deadlock with it');
+commit;
+select r.id as glomsg from t_dbl.dblink_get_result('gsh') as r(id bigint) \gset
+select count(*) from t_dbl.dblink_get_result('gsh') as r(id bigint);
+select t.gid(:glomsg) as glo \gset
+select t.ok((select code = 'LOCKORD1' from public.gift_codes where id = :glo), '(and then the code is shared)');
+-- 'ended': the message row, then the change-number lock — the code row is still free while it waits
+begin;
+select pg_advisory_xact_lock(hashtext('chat:seq:' || :'ga'));
+select t_dbl.dblink_send_query('gsh', format('select public.mark_gift_code(%s, %L)', :glo, 'ended'));
+select t.ok(t.dbl_waits(:gshpid), '(ending a code waits while the chat''s change-number lock is held elsewhere …)');
+select t.ok(t.err(format('select 1 from public.messages where id = %s for no key update nowait', :glomsg)) like '%|55P03',
+            '… holding its message row …');
+select t.ok(t.err(format('select 1 from public.gift_codes where id = %s for no key update nowait', :glo)) = 'no error',
+            '… but not yet the code row: message row, change-number lock, code row — a message delete''s order');
+commit;
+select count(*) from t_dbl.dblink_get_result('gsh') as r(x text);
+select count(*) from t_dbl.dblink_get_result('gsh') as r(x text);
+select t.ok((select ended_at is not null from public.gift_codes where id = :glo), '(and then the code is ended)');
+select t_dbl.dblink_disconnect('gsh');
+\else
+\echo '(lock order with a second connection skipped: dblink could not connect)'
+\endif
+drop function t.dbl_open(text, uuid), t.dbl_waits(int);
+drop extension dblink;
+drop schema t_dbl;
+\else
+\echo '(lock order with a second connection skipped: no dblink on this server)'
+\endif
+select set_config('request.jwt.claim.sub', :'gfw', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L)', :'ga')) like 'Waiting for an R5/R4%', 'a waiting account is refused');
+reset role;
+set role anon;
+select t.raises(format('select public.share_gift_code(%L, ''ABCD'')', :'ga'), 'permission denied', 'signed-out visitors cannot share codes');
+select t.raises(format('select public.mark_gift_code(%s, ''got'')', :g1), 'permission denied', 'or mark them');
+select t.raises(format('select * from public.gift_code_status(array[%s]::bigint[])', :g1), 'permission denied', 'or read them');
+select t.raises('select * from public.my_gift_codes()', 'permission denied', 'or list them');
+reset role;
+-- a leaders-only chat: only the owner/R5 and leaders/R4 write there — and their code is an announcement
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.set_who_can_write(:'ga', true);
+select public.set_who_can_write(:'gpl', true);
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'QUIET001')) = 'Only R5/R4 can write here|42501', 'a member of a leaders-only alliance: refused (R5/R4 wording)');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'QUIET001')) = 'Only the owner and leaders can write here|42501', 'and of a leaders-only ordinary group (owner/leaders wording)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gs(:'ga', 'LEADONLY1') as gmq \gset
+reset role;
+select t.ok((select announced_at is not null and announced_by = :'gf4'::uuid from public.messages where id = :gmq), 'an R4''s code in a leaders-only chat is an announcement');
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.set_who_can_write(:'ga', false);
+select public.set_who_can_write(:'gpl', false);
+reset role;
+
+-- what is checked --------------------------------------------------------------------------------------
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', c)) = 'Type the gift code|22023', 'no code: ' || coalesce(quote_literal(c), 'null'))
+  from unnest(array['', '   ', E'\t\n', null]) c;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', c)) = 'A gift code is 4 to 24 letters and numbers (no spaces)|22023', 'refused code: ' || replace(quote_literal(c), chr(10), '\n'))
+  from unnest(array['abc', repeat('A', 25), 'AB CD', 'ABCD!', 'ÄBCD1', 'WOS-2024', 'AB' || chr(8203) || 'CD', '１２３４', 'abc' || chr(10) || 'def']) c;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'Ab12')) = 'no error' and t.err(format('select t.gs(%L, %L)', :'gpl', repeat('Z', 24))) = 'no error',
+            '4 and 24 characters are fine');
+select t.gs(:'gpl', E'  Frost2025 \n') as gmt \gset
+reset role;
+select t.ok((select code = 'Frost2025' and body = '🎁 Frost2025' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmt),
+            'white space around the code is dropped; nothing else changes');
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0001', (:'gtoday'::date - 1)::text)) = 'Pick an end date from today to 60 days ahead|22023', 'an end date yesterday (UTC)');
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0002', (:'gtoday'::date + 61)::text)) = 'Pick an end date from today to 60 days ahead|22023', 'an end date 61 days ahead');
+reset role;
+-- (today and +60 are UTC days, whatever the session's time zone: one far east, one far west, so the
+-- local day differs from the UTC day in at least one of them at any hour)
+set timezone = 'Pacific/Kiritimati';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0003', :'gtoday')) = 'no error'
+            and t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0004', (:'gtoday'::date + 60)::text)) = 'no error', 'today and 60 days ahead (UTC) are fine, far east');
+reset role;
+set timezone = 'Pacific/Pago_Pago';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0005', :'gtoday')) = 'no error'
+            and t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0006', (:'gtoday'::date + 60)::text)) = 'no error', '… and far west');
+reset role;
+reset timezone;
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, null, %L)', :'gpl', 'NOTE0001', repeat('n', 141))) = 'Notes can be up to 140 characters|22001', 'a 141-character note');
+select t.ok(t.err(format('select t.gs(%L, %L, null, %L)', :'gpl', 'NOTE0002', repeat('n', 140) || chr(8203))) = 'no error', '140 is fine (invisible characters do not count)');
+select t.gs(:'gpl', 'NOTE0003', null, ' Use  before' || chr(8238) || ' Friday ' || chr(8203)) as gmn \gset
+select t.gs(:'gpl', 'NOTE0004', :'gtoday', chr(8203) || chr(8238) || '  ') as gmn2 \gset
+reset role;
+select t.ok((select g.note = 'Use before Friday' and m.body = '🎁 NOTE0003 — Use before Friday' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmn),
+            'the note is cleaned like poll text and follows the code in the message text');
+select t.ok((select g.note is null and g.ends_on = :'gtoday'::date and m.body = '🎁 NOTE0004' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmn2),
+            'a note of only invisible characters is no note');
+
+-- the same code in the same group within 14 days ---------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WoS2024xMas')) = 'This code was already shared here|23505', 'someone else shares the same code in the group: refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', ' WoS2024xMas ')) = 'This code was already shared here|23505', '(white space around it does not make it new)');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'WoS2024xMas')) = 'no error', 'the same code in another group is fine');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WOS2024XMAS')) = 'This code was already shared here|23505', 'other capitals are the same code (compared as lower(code)): refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'wos2024xmas')) = 'This code was already shared here|23505', '(all small letters too)');
+select t.gs(:'ga', 'ABCD1234') as gmc1 \gset
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'abcd1234')) = 'This code was already shared here|23505', 'ABCD1234, then abcd1234: refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'abcd1234')) = 'no error', '(in another group it is fine)');
+reset role;
+select t.ok((select g.code = 'ABCD1234' and m.body = '🎁 ABCD1234' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmc1),
+            'the stored code keeps its capitals exactly as typed');
+select t.ok((select count(*) = 1 from public.gift_codes where conversation_id = :'ga' and lower(code) = 'abcd1234'), '(and the refused one was not stored)');
+select t.ok((select code = 'abcd1234' from public.gift_codes where conversation_id = :'gpl' and lower(code) = 'abcd1234'), '(the other group''s keeps its small letters)');
+-- "ended" does not free a code (only deleting its message does: see below)
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(t.gid(t.gs(:'ga', 'EndFree1')), 'ended');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'ENDFREE1')) = 'This code was already shared here|23505', 'a code marked ended still blocks the same code for 14 days');
+reset role;
+update public.gift_codes set posted_at = now() - interval '14 days 1 minute' where id = :g1;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WoS2024xMas')) = 'no error', 'after 14 days it can be shared again');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WoS2024xMas')) = 'This code was already shared here|23505', '(and then not again for 14 days)');
+reset role;
+update public.gift_codes set posted_at = now() where id = :g1;
+
+-- limits: 10 codes a day per person ------------------------------------------------------------------------
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok((select bool_and(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT0' || lpad(i::text, 2, '0'))) = 'no error') from generate_series(1, 9) i), 'nine codes');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT001')) = 'This code was already shared here|23505', 'a refused one …');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT010')) = 'no error', '… does not count: the 10th');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT011')) = 'Up to 10 gift codes a day — try again tomorrow|54000', 'an 11th in a day is refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT005')) = 'This code was already shared here|23505', '(the other checks still come first)');
+reset role;
+select t.ok((select count(*) = 10 from public.action_log where action = 'gift' and user_id = :'gfm2'::uuid), 'exactly the ten shared ones were counted');
+delete from public.gift_codes where code like 'LIMIT0%';
+
+-- marking: my own state, no signal ----------------------------------------------------------------------------
+delete from public.action_log where action = 'gift_mark';
+select seq as gs0 from public.messages where id = :gm1 \gset
+select seq as gcs0, coalesce(msg_seq, 0) as gms0 from public.chat_signals where conversation_id = :'ga' \gset
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'no error', 'a member marks the code Redeemed');
+select t.ok((select got = 1 and mine = 'got' and mine_reason is null and failed_expired + failed_not_found + failed_limit + failed_other + failed_had_it = 0
+                    and failed_since_got = 0 and not ended and not can_end and code = 'WoS2024xMas' and note is null and seq = :gs0
+             from public.gift_code_status(array[:g1]::bigint[])), 'the numbers: worked for 1, mine is Redeemed; a member may not end it');
+select public.mark_gift_code(:g1, 'failed', 'expired');
+select t.ok((select got = 0 and failed_expired = 1 and mine = 'failed' and mine_reason = 'expired' from public.gift_code_status(array[:g1]::bigint[])),
+            'changed to Didn''t work · Expired');
+select public.mark_gift_code(:g1, 'failed', 'not_found');
+select t.ok((select failed_expired = 0 and failed_not_found = 1 and mine_reason = 'not_found' from public.gift_code_status(array[:g1]::bigint[])), 'another reason');
+select public.mark_gift_code(:g1, 'failed', 'limit');
+select t.ok((select failed_not_found = 0 and failed_limit = 1 and mine_reason = 'limit' from public.gift_code_status(array[:g1]::bigint[])), 'Limit reached');
+select public.mark_gift_code(:g1, 'failed');
+select t.ok((select failed_limit = 0 and failed_other = 1 and mine = 'failed' and mine_reason is null from public.gift_code_status(array[:g1]::bigint[])), 'Didn''t work with no reason');
+select public.mark_gift_code(:g1, 'failed', 'had_it');
+select t.ok((select failed_other = 0 and failed_had_it = 1 and failed_since_got = 0 and mine_reason = 'had_it' from public.gift_code_status(array[:g1]::bigint[])),
+            'Already had it: counted apart, never as the code failing');
+select public.mark_gift_code(:g1, 'hidden');
+select t.ok((select mine = 'hidden' and failed_had_it = 0 and got = 0 from public.gift_code_status(array[:g1]::bigint[])), 'hidden');
+select public.mark_gift_code(:g1, 'none');
+select t.ok((select mine is null and mine_reason is null from public.gift_code_status(array[:g1]::bigint[])), '"none" takes my mark back (Not done yet)');
+reset role;
+select t.ok((select count(*) = 0 from public.gift_marks where code_id = :g1 and user_id = :'gfm'::uuid), '(the row is gone)');
+select t.ok((select seq = :gs0 from public.messages where id = :gm1), 'no tap renumbered the message: no live signal');
+select t.ok((select seq = :gcs0 and coalesce(msg_seq, 0) = :gms0 from public.chat_signals where conversation_id = :'ga'), 'and the chat''s signal did not move');
+select count(*) as gal1 from public.action_log where action = 'gift_mark' and user_id = :'gfm'::uuid \gset
+select t.ok(:gal1 = 8, 'each of the eight changes counted once');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(:g1, 'none');
+select public.mark_gift_code(:g1, 'got');
+select public.mark_gift_code(:g1, 'got');
+reset role;
+select t.ok((select count(*) = :gal1 + 1 from public.action_log where action = 'gift_mark' and user_id = :'gfm'::uuid),
+            'an unchanged mark (and "none" with nothing marked) costs nothing');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, %L)', :g1, s)) = 'Pick what happened with the code|22023', 'a status refused: ' || coalesce(s, 'null'))
+  from unnest(array['nope', 'GOT', '', null]) s;
+select t.ok(t.err(format('select public.mark_gift_code(%s, %L, %L)', :g1, s, 'expired')) = 'A reason only goes with “Didn''t work”|22023', 'no reason with ' || s)
+  from unnest(array['got', 'hidden', 'none', 'ended']) s;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''failed'', %L)', :g1, r)) = 'Pick one of the reasons|22023', 'a reason refused: ' || r)
+  from unnest(array['nope', 'Expired', '']) r;
+select t.ok(t.err('select public.mark_gift_code(999999999, ''got'')') = 'That gift code is gone|22023', 'a code that does not exist');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'That gift code is gone|22023', 'an outsider cannot mark it');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :g1)) = 'That gift code is gone|22023', 'or end it');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = t.err('select public.mark_gift_code(999999999, ''got'')')
+            and t.err(format('select public.mark_gift_code(%s, ''hidden'')', :g1)) = t.err('select public.mark_gift_code(999999999, ''hidden'')'),
+            'another group''s code and a code that does not exist get the very same words and code: no telling which ids exist');
+reset role;
+-- the code is deleted between mark_gift_code's read and its insert (its message deleted at that moment):
+-- the friendly words, not a raw foreign-key error
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gid(t.gs(:'ga', 'RACE0001')) as grc \gset
+reset role;
+create function t.gift_vanish() returns trigger language plpgsql as $$
+begin
+  delete from public.gift_codes g where g.id = new.code_id;
+  return new;
+end $$;
+create trigger t_gift_vanish before insert on public.gift_marks for each row execute function t.gift_vanish();
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :grc)) = 'That gift code is gone|22023',
+            'a code deleted between the read and the insert: "That gift code is gone", not a raw foreign-key error');
+reset role;
+drop trigger t_gift_vanish on public.gift_marks;
+drop function t.gift_vanish();
+select t.ok(exists (select 1 from public.gift_codes where id = :grc) and not exists (select 1 from public.gift_marks where code_id = :grc),
+            '(the refused tap changed nothing)');
+-- 120 taps an hour
+insert into public.action_log (user_id, action) select :'gfm2', 'gift_mark' from generate_series(1, 120);
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'Up to 120 taps on gift codes an hour — try again later|54000', 'the 121st tap in an hour is refused');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''none'')', :g1)) = 'no error', '(taking back a mark I never made is no tap)');
+reset role;
+delete from public.action_log where action = 'gift_mark';
+
+-- "ended": the poster, R5/R4 in an alliance, the owner/leaders in an ordinary group ------------------------------
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.gs(:'ga', 'ENDA0001') as gme1 \gset
+select t.gid(:gme1) as ge1 \gset
+select t.gs(:'ga', 'ENDA0002') as gme2 \gset
+select t.gid(:gme2) as ge2 \gset
+select t.gs(:'gpl', 'ENDP0001') as gme3 \gset
+select t.gid(:gme3) as ge3 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'gpl', 'ENDP0002') as gme4 \gset
+select t.gid(:gme4) as ge4 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge1)) = 'Only the poster or R5/R4 can mark a code as ended|42501', 'another member of an alliance: R5/R4 wording');
+select t.ok((select not can_end from public.gift_code_status(array[:ge1]::bigint[])), '(and the card says so: can_end is false)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge4)) = 'Only the poster, the owner or leaders can mark a code as ended|42501', 'a member of an ordinary group: owner/leaders wording');
+select t.ok((select array_agg(can_end order by code_id) = '{t,t,t,f}' from public.gift_code_status(array[:ge1, :ge2, :ge3, :ge4]::bigint[])),
+            'the poster may end their own codes (in both kinds of group), not someone else''s');
+reset role;
+select seq as ges0 from public.messages where id = :gme1 \gset
+select coalesce(msg_seq, 0) as gems0 from public.chat_signals where conversation_id = :'ga' \gset
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge1)) = 'no error', 'the poster (a member) ends their own code');
+reset role;
+select t.ok((select ended_at is not null from public.gift_codes where id = :ge1), 'it is ended');
+select t.ok((select seq > :ges0 from public.messages where id = :gme1), 'and its message is renumbered (every phone re-reads that card) …');
+select t.ok((select coalesce(msg_seq, 0) = :gems0 from public.chat_signals where conversation_id = :'ga'), '… without touching the chats list (msg_seq stays)');
+select seq as ges1 from public.messages where id = :gme1 \gset
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge1)) = 'no error', 'ending it again is fine …');
+select t.ok((select ended and can_end from public.gift_code_status(array[:ge1]::bigint[])), '(the R5 sees it ended, and may end codes)');
+reset role;
+select t.ok((select seq = :ges1 from public.messages where id = :gme1), '… and renumbers nothing: once only');
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge2)) = 'no error', 'an R4 ends a member''s code');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge4)) = 'no error', 'a leader of an ordinary group ends the owner''s code');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge3)) = 'no error', 'the owner of an ordinary group ends a member''s code');
+select t.ok((select bool_and(ended) from public.gift_code_status(array[:ge1, :ge2, :ge3, :ge4]::bigint[])), 'all four ended');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :ge2)) = 'no error', 'people can still mark an ended code (it may have worked for them)');
+reset role;
+-- ended by its end date: the code still works on its last UTC day
+update public.gift_codes set ends_on = :'gtoday'::date where id = :g1;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select not ended and ends_on = :'gtoday'::date from public.gift_code_status(array[:g1]::bigint[])), 'an end date of today (UTC): not ended yet');
+reset role;
+update public.gift_codes set ends_on = :'gtoday'::date - 1 where id = :g1;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select ended from public.gift_code_status(array[:g1]::bigint[])), 'an end date that has passed: ended (worked out from the date)');
+reset role;
+update public.gift_codes set ends_on = null where id = :g1;
+
+-- the advice numbers: failures after the last "Redeemed" ---------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'ga', 'ADVICE01') as gma \gset
+select t.gid(:gma) as ga1 \gset
+reset role;
+insert into public.gift_marks (code_id, user_id, status, reason, marked_at) values
+  (:ga1, :'gf4', 'failed', 'not_found', now() - interval '50 minutes'),
+  (:ga1, :'gfm', 'failed', 'expired', now() - interval '40 minutes'),
+  (:ga1, :'gfm2', 'failed', 'had_it', now() - interval '30 minutes'),
+  (:ga1, :'gfb', 'failed', null, now() - interval '20 minutes');
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok((select got = 0 and failed_since_got = 3 and failed_not_found = 1 and failed_expired = 1 and failed_had_it = 1 and failed_other = 1
+             from public.gift_code_status(array[:ga1]::bigint[])), 'three failures and nobody redeemed it ("Already had it" is no failure)');
+select public.mark_gift_code(:ga1, 'got');
+select t.ok((select got = 1 and failed_since_got = 0 from public.gift_code_status(array[:ga1]::bigint[])), 'someone redeemed it after them: no failures since');
+reset role;
+update public.gift_marks set marked_at = now() + interval '1 minute' where code_id = :ga1 and user_id = :'gfb';
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok((select failed_since_got = 1 from public.gift_code_status(array[:ga1]::bigint[])), 'a failure after that counts again');
+reset role;
+
+-- reading: members only, up to 100, duplicates ignored ----------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gs(:'gpl', 'OTHER001') as gmo \gset
+select t.gid(:gmo) as go1 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok((select array_agg(code_id order by code_id) = array[:g1, :ga1]::bigint[] from public.gift_code_status(array[:go1, :g1, :ga1, :g1, null, 999999999]::bigint[])),
+            'only codes of my groups come back, once each (another group''s, a missing one and nulls are left out)');
+select t.ok((select count(*) = 0 from public.gift_code_status(null)) and (select count(*) = 0 from public.gift_code_status('{}')), 'nothing asked, nothing back');
+select t.ok(t.err('select * from public.gift_code_status((select array_agg(i) from generate_series(1, 101) i)::bigint[])') = 'Up to 100 codes at a time|22023', '101 codes at a time are refused');
+select t.ok(t.err(format('select * from public.gift_code_status(array_fill(%s::bigint, array[201]))', :g1)) = 'Up to 100 codes at a time|22023',
+            'over 200 ids in all are refused before de-duplicating (201 copies of one code)');
+select t.ok(t.err('select * from public.gift_code_status(array_fill(1::bigint, array[2000000]))') = 'Up to 100 codes at a time|22023',
+            '(two million copies: refused at once, not de-duplicated first)');
+select t.ok(t.err(format('select * from public.gift_code_status(array[[%s, %s]]::bigint[])', :g1, :ga1)) = 'Up to 100 codes at a time|22023',
+            'a nested array is refused');
+select t.ok((select count(*) = 1 from public.gift_code_status(array_fill(:g1::bigint, array[200]))), '(200 copies of one code are fine: it comes back once)');
+select t.ok(t.err('select * from public.gift_code_status((select array_agg(i) from generate_series(1, 100) i)::bigint[] || (select array_agg(i) from generate_series(1, 100) i)::bigint[])') = 'no error',
+            '100 (each twice) are fine');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfx', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.gift_code_status(array[:g1, :ga1, :go1]::bigint[])), 'an outsider gets nothing back');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfw', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.gift_code_status(array[%s]::bigint[])', :g1)) like 'Waiting for an R5/R4%', 'a waiting account is refused');
+select t.ok(t.err('select * from public.my_gift_codes()') like 'Waiting for an R5/R4%', '(the list too)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select seq = (select m.seq from public.messages m where m.id = :gm1) from public.gift_code_status(array[:g1]::bigint[])), 'seq is the message''s change number');
+reset role;
+
+-- gift_pending: the ☰ count ------------------------------------------------------------------------------------
+-- (a fresh alliance: Gus shares; Lee joins later; codes before Lee joined never count for Lee)
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.create_group('Gift count', array[:'gfm'::uuid, :'gfm2'::uuid]) as gc \gset
+select t.gs(:'gc', 'BEFORE01') as gcb \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'CNT' where id = :'gc';
+update public.gift_codes set posted_at = now() - interval '1 hour' where message_id = :gcb;
+insert into public.conversation_members (conversation_id, user_id, joined_at) values (:'gc', :'gfl', now() - interval '30 minutes');
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 0, 'a code shared before I joined does not count');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'gc', 'COUNT001') as gc1 \gset
+select t.gs(:'gc', 'COUNT002') as gc2 \gset
+select t.gs(:'gc', 'COUNT003', null, 'Old one') as gc3 \gset
+select t.gs(:'gc', 'COUNT004') as gc4 \gset
+select t.gs(:'gc', 'COUNT005', :'gtoday') as gc5 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 5, 'five codes shared since I joined');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 0, 'the codes I shared myself never wait for me');
+select t.ok((select count(*) = 6 and bool_and(not pending) from public.my_gift_codes() where conversation_id = :'gc'::uuid),
+            '(and are not "to redeem" in my list either)');
+reset role;
+update public.gift_codes set posted_at = now() - interval '14 days 1 minute' where message_id = :gc3;
+update public.gift_codes set ended_at = now() where message_id = :gc4;
+update public.gift_codes set ends_on = :'gtoday'::date - 1 where message_id = :gc5;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 2, 'not one over 14 days old, one marked ended, or one past its end date');
+select public.mark_gift_code(t.gid(:gc1), 'got');
+select t.ok(t.gp(:'gc') = 1, 'Redeemed takes it off');
+select public.mark_gift_code(t.gid(:gc2), 'failed', 'expired');
+select t.ok(t.gp(:'gc') = 0, 'so does Didn''t work');
+select public.mark_gift_code(t.gid(:gc2), 'hidden');
+select t.ok(t.gp(:'gc') = 0, 'and hidden');
+select public.mark_gift_code(t.gid(:gc2), 'none');
+select t.ok(t.gp(:'gc') = 1, '"none" puts it back');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 2, 'someone else''s marks do not change my count');
+select t.ok(t.gp(:'gdm') = 0, 'a one-to-one chat counts nothing');
+reset role;
+-- capped at 9
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.gs(:'gc', 'MANY' || lpad(i::text, 4, '0')) from generate_series(1, 10) i;
+select t.ok(t.gp(:'gc') = 2, '(my own ten codes do not count for me: only Gus''s two)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 9, 'eleven waiting: the count stops at 9 (the app shows "9+")');
+reset role;
+-- not from someone I blocked
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select public.block_user(:'gfm2');
+select t.ok(t.gp(:'gc') = 1, 'codes from someone I blocked do not count');
+select t.ok((select count(*) = 0 from public.my_gift_codes() where code like 'MANY%'), 'and are not in my list');
+select public.unblock_user(:'gfm2');
+select t.ok(t.gp(:'gc') = 9, '(unblocked: back)');
+reset role;
+
+-- my_gift_codes: the ☰ sheet ---------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+-- (the order the function returns, taken with ordinality: a bare array_agg beside an ordered one may be
+-- fed rows already sorted for the other)
+select t.ok((select array_agg(f.code order by f.ordinality) = array_agg(f.code order by not f.pending, f.posted_at desc, f.code_id desc)
+               from public.my_gift_codes() with ordinality f),
+            'codes still to redeem first, then newest first');
+select t.ok((select array_agg(f.code order by f.ordinality) <> array_agg(f.code order by f.posted_at desc, f.code_id desc)
+               from public.my_gift_codes() with ordinality f),
+            '(which is not simply newest first here: COUNT002 is older than COUNT004/005 and comes before them)');
+select t.ok((select count(*) = 15 from public.my_gift_codes()), 'the codes of the last 14 days in my group: BEFORE01, COUNT001/002/004/005 and ten more (not the old one)');
+select t.ok((select bool_and(group_name = 'Gift count' and is_alliance and alliance_tag = 'CNT' and conversation_id = :'gc'::uuid) from public.my_gift_codes()), 'each with its group');
+select t.ok((select string_agg(code || ':' || pending::text || ':' || coalesce(mine, '-') || ':' || ended::text, ',' order by code) from public.my_gift_codes() where code not like 'MANY%')
+              = 'BEFORE01:false:-:false,COUNT001:false:got:false,COUNT002:true:-:false,COUNT004:false:-:true,COUNT005:false:-:true',
+            'pending is the menu''s rule: after I joined, not ended, not marked by me');
+select t.ok((select count(*) filter (where pending) = 11 from public.my_gift_codes()), '(eleven pending; the menu shows 9)');
+select t.ok((select posted_by_name = 'Gus' and message_id = :gc1 and note is null and not can_end from public.my_gift_codes() where code = 'COUNT001'),
+            'who shared it, its message, and whether I may end it');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select count(distinct conversation_id) = 3 from public.my_gift_codes()), 'a member of three groups sees the codes of all three');
+select t.ok((select posted_by_name = 'g_mem2' from public.my_gift_codes() where code = 'MANY0001'), 'no display name: the sign-in name');
+reset role;
+-- at most 100 — and the codes still to redeem are never the ones cut off (a hundred newer codes of my
+-- own, which never wait for me, come after them)
+insert into public.gift_codes (conversation_id, code, posted_by, posted_at)
+select :'gc', 'BULK' || lpad(i::text, 4, '0'), :'gfl', now() from generate_series(1, 100) i;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok((select count(*) = 100 from public.my_gift_codes()), 'at most 100 codes');
+select t.ok((select count(*) filter (where pending) = 11 from public.my_gift_codes()), 'all eleven codes still to redeem are in the hundred');
+select t.ok((select array_agg(f.pending order by f.ordinality) = array_fill(true, array[11]) || array_fill(false, array[89])
+               from public.my_gift_codes() with ordinality f), '… first, then the newest of the rest');
+reset role;
+delete from public.gift_codes where code like 'BULK%';
+
+-- leaving, removal and bans drop that person's marks --------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gfb', false);
+set role authenticated;
+select public.mark_gift_code(:g1, 'got');
+select t.gs(:'ga', 'BANNED01');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(:go1, 'failed', 'limit');
+select public.mark_gift_code(:g1, 'got');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select public.mark_gift_code(:g1, 'hidden');
+reset role;
+select t.ok((select count(*) = 3 from public.gift_marks where code_id = :g1), 'three people marked the alliance''s code');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.leave_conversation(:'ga');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'That gift code is gone|22023', 'someone who left cannot mark it (to them it is gone)');
+select t.ok((select count(*) = 0 from public.gift_code_status(array[:g1]::bigint[])), 'or read it');
+reset role;
+select t.ok(not exists (select 1 from public.gift_marks k join public.gift_codes g on g.id = k.code_id where g.conversation_id = :'ga' and k.user_id = :'gfm'::uuid),
+            'leaving drops my marks on that group''s codes');
+select t.ok(exists (select 1 from public.gift_marks where code_id = :go1 and user_id = :'gfm'::uuid), 'but not my marks in my other groups');
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.remove_group_member(:'ga', :'gfm2');
+reset role;
+select t.ok(not exists (select 1 from public.gift_marks k join public.gift_codes g on g.id = k.code_id where g.conversation_id = :'ga' and k.user_id = :'gfm2'::uuid),
+            'being removed drops them too');
+set role supabase_auth_admin;
+delete from auth.users where id = :'gfb';
+reset role;
+select t.ok(not exists (select 1 from public.gift_marks where user_id = :'gfb'::uuid), 'a removed account (a ban) loses its marks');
+select t.ok((select posted_by is null and message_id is not null from public.gift_codes where code = 'BANNED01'), '(a code they shared stays, without its poster)');
+select t.ok(exists (select 1 from public.gift_codes where id = :g1), '(and the codes they marked stay)');
+select t.ok((select count(*) = 1 from pg_trigger where tgrelid = 'public.conversation_members'::regclass and tgname = 'chat_gift_member_removed'),
+            'it is a trigger of its own on conversation_members …');
+select t.ok(position('gift' in pg_get_functiondef('public.chat_after_member_removed()'::regprocedure)) = 0,
+            '… so chat_after_member_removed was not made again by the gift step');
+
+-- deleting the message deletes the code --------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gs(:'gpl', 'GONE0001') as gmd1 \gset
+select t.gid(:gmd1) as gd1 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(:gd1, 'got');
+select t.gs(:'gpl', 'GONE0002') as gmd2 \gset
+select t.gid(:gmd2) as gd2 \gset
+select t.gs(:'gpl', 'GONE0003') as gmd3 \gset
+select t.gid(:gmd3) as gd3 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select public.delete_message(:gmd1);
+select t.ok((select deleted_at is not null and body is null and card_kind is null and card_id is null from public.get_messages(:'gpl') where id = :gmd1),
+            'a deleted code message carries no card');
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where id = :gd1) and not exists (select 1 from public.gift_marks where code_id = :gd1),
+            'and its code and marks are gone');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.gift_code_status(array[:gd1]::bigint[])), 'reading it gets nothing back');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :gd1)) = 'That gift code is gone|22023', 'marking it says so');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'GONE0001')) = 'no error', 'once deleted, the code can be shared again');
+select public.delete_message(:gmd2);                 -- a leader deletes a member's code
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where id = :gd2), 'a leader''s delete takes the code too');
+select p.id as gadm from public.profiles p where p.is_admin order by p.created_at limit 1 \gset
+select set_config('request.jwt.claim.sub', :'gadm', false);
+set role authenticated;
+select public.admin_delete_message(:gmd3);
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where id = :gd3), 'and an admin''s');
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select public.send_message(:'gpl', 'just words') as gmw \gset
+select public.delete_message(:gmw);
+reset role;
+select t.ok((select count(*) = 1 from public.gift_codes where code = 'OTHER001'), 'deleting another message touches no code');
+select t.ok(position('gift' in pg_get_functiondef('public.chat_soft_delete(bigint)'::regprocedure)) = 0,
+            'chat_soft_delete was not made again by the gift step (a trigger of its own does it)');
+
+-- the daily clean-up: codes older than 60 days ----------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'ga', 'PRUNE001') as gpr1 \gset
+select t.gs(:'ga', 'PRUNE002') as gpr2 \gset
+select public.mark_gift_code(t.gid(:gpr1), 'got');
+reset role;
+update public.gift_codes set posted_at = now() - interval '60 days 1 minute' where message_id = :gpr1;
+update public.gift_codes set posted_at = now() - interval '59 days' where message_id = :gpr2;
+set role service_role;
+select public.push_prune();
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where message_id = :gpr1) and not exists (select 1 from public.gift_marks where code_id = t.gid(:gpr1)),
+            'push_prune deletes codes older than 60 days, with their marks');
+select t.ok(exists (select 1 from public.gift_codes where message_id = :gpr2), 'and keeps younger ones');
+select t.ok((select card_kind = 'gift' and body = '🎁 PRUNE001' from public.messages where id = :gpr1), '(the message stays: older apps and this one show its text)');
+
+-- structure and privileges ------------------------------------------------------------------------------------------
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.share_gift_code(uuid,text,date,text)', 'public.mark_gift_code(bigint,text,text)',
+                    'public.gift_code_status(bigint[])', 'public.my_gift_codes()', 'public.my_conversations()']) f;
+select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute')
+            and not has_function_privilege('public', f, 'execute'), 'members and visitors cannot call ' || f)
+  from unnest(array['public.chat_gift_ended(timestamptz,date)', 'public.chat_gift_rows(uuid,bigint[])', 'public.chat_gift_message_gone()',
+                    'public.chat_gift_member_removed()', 'public.push_prune()']) f;
+select t.ok(has_function_privilege('service_role', 'public.push_prune()', 'execute'), 'the server key can still call push_prune');
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('share_gift_code', 'mark_gift_code', 'gift_code_status', 'my_gift_codes', 'my_conversations', 'chat_gift_ended',
+                   'chat_gift_rows', 'chat_gift_message_gone', 'chat_gift_member_removed', 'push_prune');
+select t.ok(prosecdef, 'security definer: ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('share_gift_code', 'mark_gift_code', 'gift_code_status', 'my_gift_codes', 'chat_gift_rows', 'chat_gift_message_gone',
+                   'chat_gift_member_removed', 'push_prune');
+select t.ok((select count(*) = 4 from pg_proc where pronamespace = 'public'::regnamespace
+              and proname in ('share_gift_code', 'mark_gift_code', 'gift_code_status', 'my_gift_codes')), 'one of each new function (no stray overloads)');
+select t.ok((select relrowsecurity from pg_class where oid = ('public.' || tb)::regclass), 'row level security is on for ' || tb)
+  from unnest(array['gift_codes', 'gift_marks']) tb;
+select t.ok(not has_table_privilege(r, 'public.' || tb, p), r || ' cannot ' || p || ' ' || tb)
+  from unnest(array['gift_codes', 'gift_marks']) tb, unnest(array['anon', 'authenticated']) r, unnest(array['select', 'insert', 'update', 'delete']) p;
+select t.ok(not has_sequence_privilege('authenticated', pg_get_serial_sequence('public.gift_codes', 'id'), 'usage'), 'nor use the gift-code id numbers');
+select t.ok((select count(*) = 0 from pg_policy where polrelid in ('public.gift_codes'::regclass, 'public.gift_marks'::regclass)),
+            'no row policies: everything goes through the functions');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 78, 'members can call exactly 78 functions');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('anon', p.oid, 'execute')) = 1, 'visitors still only keep-alive');
+select t.raises($$insert into public.gift_codes (conversation_id, code) select c.id, 'AB CD' from public.conversations c limit 1$$,
+                'gift_codes_code_check', 'the table itself refuses a code off the pattern');
+select t.raises($$insert into public.gift_codes (conversation_id, code, note) select c.id, 'ABCD', repeat('n', 141) from public.conversations c limit 1$$,
+                'gift_codes_note_check', 'and a long note');
+select t.raises(format('insert into public.gift_marks (code_id, user_id, status, reason) values (%s, %L, ''got'', ''expired'')', :ga1, :'gf4'),
+                'gift_marks_reason_check', 'a reason only with failed');
+select t.raises(format('insert into public.gift_marks (code_id, user_id, status) values (%s, %L, ''ended'')', :ga1, :'gf4'),
+                'gift_marks_status_check', 'and only the three states');
 
 \echo 'ALL CHAT DATABASE TESTS PASSED'

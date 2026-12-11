@@ -1279,6 +1279,174 @@
     },
   });
 
+  /* ---------- gift codes (Wave 4 step 5: supabase/migrations/20261216000000_chat_gift_codes.sql) ----------
+   * Seed noGifts: true — the database before the gift-code update: share_gift_code, mark_gift_code,
+   * gift_code_status and my_gift_codes do not exist (PGRST202) and my_conversations has no gift_pending.
+   * Every older database (noPolls, noEvents, noReminders, noAnnounceShape, oldConvoShape) has none either.
+   * State: db.giftCodes [{ id, conversation_id, message_id, code, ends_on, ended_at, note, posted_by,
+   * posted_at }], db.giftMarks [{ code_id, user_id, status, reason, marked_at }], db.giftHits (the limits).
+   * The database's triggers are mirrored by giftSync(): a code goes with its group and its message (a
+   * deleted message deletes its code); a mark goes with its code, its account, and its person's
+   * membership of the group. It runs after every path that removes people or deletes messages (the RPCs
+   * are wrapped here, so this section stays apart from the rest) and before every gift read. */
+  const noGifts = !!(seed.noGifts || noPolls || seed.noEvents || noReminders || noAnnounce);
+  Object.assign(db, { giftCodes: [], giftMarks: [], giftHits: { share: {}, mark: {} }, nextGiftId: 1 });
+  const GIFT_KEEP = '__fakeChatGifts';
+  if (seed.persist) {                  // (kept across reloads with the rest, see "seed" below)
+    try { const kept = JSON.parse(sessionStorage.getItem(GIFT_KEEP) || 'null'); if (kept) Object.assign(db, kept); } catch { /* none */ }
+    window.addEventListener('pagehide', () => {
+      sessionStorage.setItem(GIFT_KEEP, JSON.stringify({ giftCodes: db.giftCodes, giftMarks: db.giftMarks, giftHits: db.giftHits, nextGiftId: db.nextGiftId }));
+    });
+  }
+  const GIFT_DAY = 86400000;
+  const utcToday = () => new Date().toISOString().slice(0, 10);
+  const giftSync = () => {
+    db.giftCodes = db.giftCodes.filter((g) => db.convos.has(g.conversation_id)
+      && (g.message_id === null || db.messages.some((m) => m.id === g.message_id && !m.deleted_at)));
+    const live = new Map(db.giftCodes.map((g) => [g.id, g]));
+    db.giftMarks = db.giftMarks.filter((k) => live.has(k.code_id) && db.profiles.has(k.user_id) && isMember(live.get(k.code_id).conversation_id, k.user_id));
+  };
+  db.giftSync = giftSync;
+  /** chat_gift_ended: marked ended, or past its end date (a UTC day; it still works on that day). */
+  const giftEnded = (g) => g.ended_at !== null || (!!g.ends_on && g.ends_on < utcToday());
+  const giftOf = (id) => db.giftCodes.find((g) => g.id === id) || null;
+  /** chat_gift_rows: one code as person `me` sees it. */
+  const giftRow = (g, me) => {
+    const ks = db.giftMarks.filter((k) => k.code_id === g.id);
+    const failed = (r) => ks.filter((k) => k.status === 'failed' && k.reason === r).length;
+    const lastGot = ks.filter((k) => k.status === 'got').map((k) => k.marked_at).sort().pop() || null;
+    const mk = ks.find((k) => k.user_id === me) || null;
+    const m = db.messages.find((x) => x.id === g.message_id);
+    return {
+      code_id: g.id, conversation_id: g.conversation_id, message_id: g.message_id, code: g.code, ends_on: g.ends_on, ended: giftEnded(g),
+      posted_at: g.posted_at, note: g.note, posted_by: g.posted_by,
+      got: ks.filter((k) => k.status === 'got').length, failed_expired: failed('expired'), failed_not_found: failed('not_found'),
+      failed_limit: failed('limit'), failed_other: failed(null), failed_had_it: failed('had_it'),
+      failed_since_got: ks.filter((k) => k.status === 'failed' && k.reason !== 'had_it' && (lastGot === null || k.marked_at > lastGot)).length,
+      mine: mk ? mk.status : null, mine_reason: mk ? mk.reason : null,
+      can_end: g.posted_by === me || rankIn(g.conversation_id, me) >= 4,
+      seq: m ? m.seq : null,
+    };
+  };
+  const STATUS_COLS = ['code_id', 'code', 'ends_on', 'ended', 'posted_at', 'got', 'failed_expired', 'failed_not_found', 'failed_limit', 'mine', 'mine_reason',
+    'note', 'failed_other', 'failed_had_it', 'failed_since_got', 'can_end', 'seq'];
+  const LIST_COLS = ['code_id', 'conversation_id', 'group_name', 'is_alliance', 'alliance_tag', 'message_id', 'code', 'ends_on', 'ended', 'posted_at', 'note',
+    'posted_by_name', 'got', 'failed_expired', 'failed_not_found', 'failed_limit', 'failed_other', 'failed_had_it', 'failed_since_got', 'mine', 'mine_reason',
+    'can_end', 'pending'];
+  const cols = (row, names) => Object.fromEntries(names.map((k) => [k, row[k]]));
+  /** my_conversations.gift_pending: posted here after I joined, under 14 days old, not ended, not marked by
+   *  me, not posted by me, not from someone I blocked — at most 9. */
+  const giftPending = (me, cid) => {
+    const mem = db.members.find((m) => m.conversation_id === cid && m.user_id === me);
+    if (!mem) return 0;
+    return Math.min(9, db.giftCodes.filter((g) => g.conversation_id === cid && g.posted_at > mem.joined_at && g.posted_by !== me
+      && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY && !giftEnded(g)
+      && !db.giftMarks.some((k) => k.code_id === g.id && k.user_id === me) && !iBlockedThem(me, g.posted_by)).length);
+  };
+  if (!noGifts) {
+    const convosBefore = RPC.my_conversations;
+    RPC.my_conversations = (me, args) => {
+      const rows = convosBefore(me, args);
+      giftSync();
+      return rows.map((row) => ({ ...row, gift_pending: giftPending(me, row.id) }));
+    };
+    // leaving, removal and bans drop that person's marks; deleting a message deletes its code (the triggers)
+    for (const name of ['leave_conversation', 'remove_group_member', 'admin_remove_from_group', 'delete_message', 'admin_delete_message']) {
+      const before = RPC[name];
+      RPC[name] = (me, args) => { try { return before(me, args); } finally { giftSync(); } };
+    }
+    Object.assign(RPC, {
+      share_gift_code(me, { p_conversation, p_code, p_ends_on = null, p_note = null }) {
+        requireMember(me);
+        giftSync();
+        const c = db.convos.get(p_conversation);
+        if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+        if (!c.is_group) throw fail('Gift codes are only for groups', '22023');
+        if (c.leaders_only && rankIn(p_conversation, me) < 4) throw fail(c.is_alliance ? 'Only R5/R4 can write here' : 'Only the owner and leaders can write here', '42501');
+        const code = String(p_code ?? '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+        if (!code) throw fail('Type the gift code', '22023');
+        if (!/^[A-Za-z0-9]{4,24}$/.test(code)) throw fail('A gift code is 4 to 24 letters and numbers (no spaces)', '22023');
+        if (p_ends_on !== null && p_ends_on !== undefined) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p_ends_on))) throw fail(`invalid input syntax for type date: "${p_ends_on}"`, '22007');
+          if (p_ends_on < utcToday() || p_ends_on > new Date(Date.now() + 60 * GIFT_DAY).toISOString().slice(0, 10)) throw fail('Pick an end date from today to 60 days ahead', '22023');
+        }
+        const note = pollText(p_note);
+        if (note && [...note].length > 140) throw fail('Notes can be up to 140 characters', '22001');
+        // the same code without regard to capitals (lower(code)); the code itself is kept as typed
+        if (db.giftCodes.some((g) => g.conversation_id === p_conversation && g.code.toLowerCase() === code.toLowerCase() && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY)) {
+          throw fail('This code was already shared here', '23505');
+        }
+        if (!hit(db.giftHits.share, me, 10, GIFT_DAY)) throw fail('Up to 10 gift codes a day — try again tomorrow', '54000');
+        const g = { id: db.nextGiftId++, conversation_id: p_conversation, message_id: null, code, ends_on: p_ends_on || null, ended_at: null, note: note || null, posted_by: me, posted_at: iso() };
+        db.giftCodes.push(g);
+        const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body: `🎁 ${code}${note ? ` — ${note}` : ''}`, art_id: null, art_title: null, art_text: null,
+          created_at: iso(), deleted_at: null, reply_to: null, mentions: null, pinned_at: null, pinned_by: null, client_id: null, card_kind: 'gift', card_id: g.id };
+        row.announced_at = c.leaders_only ? iso() : null;              // a leaders-only chat: an announcement, like everything leaders write there
+        row.announced_by = c.leaders_only ? me : null;
+        db.messages.push(row);
+        g.message_id = row.id;
+        c.last_message_at = row.created_at;
+        touch(row);
+        return row.id;
+      },
+      mark_gift_code(me, { p_code, p_status, p_reason = null }) {
+        requireMember(me);
+        giftSync();
+        const g = giftOf(p_code);
+        // a missing code and another group's code: the same answer (no telling which ids exist)
+        if (!g || !isMember(g.conversation_id, me)) throw fail('That gift code is gone', '22023');
+        if (!['got', 'failed', 'hidden', 'none', 'ended'].includes(p_status)) throw fail('Pick what happened with the code', '22023');
+        const reason = p_reason ?? null;
+        if (reason !== null && p_status !== 'failed') throw fail('A reason only goes with “Didn\'t work”', '22023');
+        if (reason !== null && !['expired', 'not_found', 'limit', 'had_it'].includes(reason)) throw fail('Pick one of the reasons', '22023');
+        if (p_status === 'ended') {
+          if (!(g.posted_by === me || rankIn(g.conversation_id, me) >= 4)) {
+            throw fail(db.convos.get(g.conversation_id)?.is_alliance ? 'Only the poster or R5/R4 can mark a code as ended' : 'Only the poster, the owner or leaders can mark a code as ended', '42501');
+          }
+          if (g.ended_at === null) {
+            g.ended_at = iso();
+            const m = db.messages.find((x) => x.id === g.message_id);
+            if (m) touch(m, false);                                     // once: every phone re-reads that card
+          }
+          return null;
+        }
+        const old = db.giftMarks.find((k) => k.code_id === g.id && k.user_id === me) || null;
+        if ((old && old.status === p_status && old.reason === reason) || (!old && p_status === 'none')) return null;   // nothing changed: no cost
+        if (!hit(db.giftHits.mark, me, 120, 3600000)) throw fail('Up to 120 taps on gift codes an hour — try again later', '54000');
+        if (p_status === 'none') db.giftMarks = db.giftMarks.filter((k) => k !== old);
+        else if (old) Object.assign(old, { status: p_status, reason, marked_at: iso() });
+        else db.giftMarks.push({ code_id: g.id, user_id: me, status: p_status, reason, marked_at: iso() });
+        return null;                                                     // (no live signal)
+      },
+      gift_code_status(me, { p_ids = null }) {
+        // the size first, before anything else (cardinality > 200, or a nested array)
+        if ((p_ids || []).flat(Infinity).length > 200 || (p_ids || []).some(Array.isArray)) throw fail('Up to 100 codes at a time', '22023');
+        requireMember(me);
+        giftSync();
+        const ids = [...new Set((p_ids || []).filter((x) => x !== null && x !== undefined))];
+        if (ids.length > 100) throw fail('Up to 100 codes at a time', '22023');
+        return db.giftCodes.filter((g) => ids.includes(g.id) && isMember(g.conversation_id, me)).sort((a, b) => a.id - b.id)
+          .map((g) => cols(giftRow(g, me), STATUS_COLS));
+      },
+      my_gift_codes(me) {
+        requireMember(me);
+        giftSync();
+        // codes still to redeem (pending) first, so the cap of 100 never cuts one off; then newest first
+        return db.giftCodes.filter((g) => isMember(g.conversation_id, me) && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY && !iBlockedThem(me, g.posted_by))
+          .map((g) => {
+            const r = giftRow(g, me);
+            const c = db.convos.get(g.conversation_id);
+            const mem = db.members.find((m) => m.conversation_id === g.conversation_id && m.user_id === me);
+            const p = g.posted_by ? db.profiles.get(g.posted_by) : null;
+            return cols({ ...r, group_name: c.name, is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag || null,
+              posted_by_name: p ? (p.display_name || p.username) : null,
+              pending: g.posted_at > mem.joined_at && !r.ended && r.mine === null && g.posted_by !== me }, LIST_COLS);
+          })
+          .sort((a, b) => Number(b.pending) - Number(a.pending) || b.posted_at.localeCompare(a.posted_at) || b.code_id - a.code_id).slice(0, 100);
+      },
+    });
+  }
+
   function runOrError(fn) {
     try { return { data: fn() ?? null, error: null }; } catch (e) { return { data: null, error: { message: e.message, code: e.code, details: null, hint: null } }; }
   }

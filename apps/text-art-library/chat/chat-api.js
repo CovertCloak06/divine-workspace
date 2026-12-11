@@ -340,6 +340,19 @@ export class ChatApi extends EventTarget {
   closePoll(pollId) { return this.rpc('close_poll', { p_poll: pollId }); }
   /** R5/R4: a closed time vote's choice becomes an event's time of day (its day and repeat stay). */
   usePollTime(pollId, idx, eventId = null) { return this.rpc('use_poll_time', { p_poll: pollId, p_idx: idx, p_event: eventId }); }
+  // ---- gift codes (Wave 4 step 5) ----
+  /** Any member of a group: share a gift code — one chat message with a gift card. p: { code,
+   *  endsOn ('YYYY-MM-DD', a UTC day, or null), note }. Resolves the message's id. */
+  shareGiftCode(conversationId, p) {
+    return this.rpc('share_gift_code', { p_conversation: conversationId, p_code: p.code, p_ends_on: p.endsOn || null, p_note: p.note || null });
+  }
+  /** My own state of a code: 'got' | 'failed' (reason: 'expired' | 'not_found' | 'limit' | 'had_it' | null) |
+   *  'hidden' | 'none' (Not done yet); 'ended' (the poster and leaders) ends it for everyone. */
+  markGiftCode(codeId, status, reason = null) { return this.rpc('mark_gift_code', { p_code: codeId, p_status: status, p_reason: reason }); }
+  /** The cards' numbers for up to 100 codes; codes of other groups (or gone) are not in the answer. */
+  giftStatus(ids) { return this.rpc('gift_code_status', { p_ids: ids }).then((r) => r || []); }
+  /** The codes of the last 14 days in all my groups (the ☰ "Gift codes" sheet). */
+  myGiftCodes() { return this.rpc('my_gift_codes').then((r) => r || []); }
   /** The group's owner/R5: everyone may write (false), or only the owner and leaders (true). */
   setWhoCanWrite(conversationId, leadersOnly) {
     return this.rpc('set_who_can_write', { p_conversation: conversationId, p_leaders_only: !!leadersOnly });
