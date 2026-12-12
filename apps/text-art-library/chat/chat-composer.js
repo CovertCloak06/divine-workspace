@@ -1,6 +1,7 @@
 // Frostline chat — the message box at the bottom of a chat: what you are replying to,
-// @mention suggestions, the 🎨 art button, and a draft that survives leaving the chat
-// (or switching to the game).
+// @mention suggestions, the 🎨 art button, the 📊 poll button (R5/R4 — a group's owner and
+// leaders), the 🎁 gift-code button (every member of a group), and a draft that survives leaving the
+// chat (or switching to the game).
 import { h, clear, nameOf, nameColor } from './chat-dom.js';
 import { drafts } from './chat-store.js';
 
@@ -9,7 +10,7 @@ const MAX = 2000;
 
 /**
  * opts: { uid, convoId, isGroup(): bool, people(): Map(user_id → person), onSend({ text, reply }),
- *         onArt(), canArt(): bool }
+ *         onArt(), canArt(): bool, onPoll(), canPoll(): bool, onGift(), canGift(): bool }
  * reply: { id, name, preview } of the message being answered.
  */
 export function createComposer(app, opts) {
@@ -28,6 +29,12 @@ export function createComposer(app, opts) {
   // keep the keyboard open on phones: tapping Send must not take focus from the box
   sendBtn.addEventListener('pointerdown', (e) => e.preventDefault());
   artBtn.addEventListener('click', () => opts.onArt());
+  const pollBtn = h('button', { class: 'cm-art-btn cm-poll-btn', type: 'button', 'aria-label': 'Start a poll', title: 'Poll', hidden: true },
+    h('span', { 'aria-hidden': 'true', text: '📊' }));
+  pollBtn.addEventListener('click', () => opts.onPoll?.());
+  const giftBtn = h('button', { class: 'cm-art-btn cm-gift-btn', type: 'button', 'aria-label': 'Share a gift code', title: 'Gift code', hidden: true },
+    h('span', { 'aria-hidden': 'true', text: '🎁' }));
+  giftBtn.addEventListener('click', () => opts.onGift?.());
 
   const replyName = h('span', { class: 'cm-reply-name' });
   const replyText = h('span', { class: 'cm-reply-text' });
@@ -37,7 +44,7 @@ export function createComposer(app, opts) {
     h('button', { class: 'chat-icon-btn cm-reply-x', type: 'button', 'aria-label': 'Don’t reply', title: 'Don’t reply', onclick: () => { setReply(null); input.focus(); } },
       h('span', { 'aria-hidden': 'true', text: '×' })));
   const mentionList = h('div', { class: 'cm-mentions', role: 'listbox', 'aria-label': 'People to mention', hidden: true });
-  const form = h('form', { class: 'cm-composer' }, artBtn, input, sendBtn);
+  const form = h('form', { class: 'cm-composer' }, artBtn, pollBtn, giftBtn, input, sendBtn);
   const el = h('div', { class: 'cm-compose-wrap' }, mentionList, replyBar, form);
 
   function autosize() {
@@ -152,6 +159,9 @@ export function createComposer(app, opts) {
     requestAnimationFrame(autosize);
   }
 
+  /** Three or more round buttons showing: on a narrow phone they shrink a little (chat.css, is-crowded). */
+  const crowd = () => form.classList.toggle('is-crowded', [artBtn, pollBtn, giftBtn].filter((b) => !b.hidden).length >= 3);
+
   return {
     el,
     input,
@@ -159,6 +169,8 @@ export function createComposer(app, opts) {
     saveDraft,
     set hidden(v) { el.hidden = !!v; },
     get hidden() { return el.hidden; },
-    refreshArt() { artBtn.hidden = !opts.canArt(); },
+    refreshArt() { artBtn.hidden = !opts.canArt(); crowd(); },
+    refreshPoll() { pollBtn.hidden = !(opts.canPoll && opts.canPoll()); crowd(); },
+    refreshGift() { giftBtn.hidden = !(opts.canGift && opts.canGift()); crowd(); },
   };
 }

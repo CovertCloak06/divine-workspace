@@ -1,8 +1,10 @@
 // Frostline chat — one conversation: the messages (with replies, reactions, @mentions,
-// pins, announcements and art), the "new messages" line and "3 new ↓" pill, and the
-// message box with its outbox (messages show at once and wait for signal by themselves).
-// The chat's info page and "add people" live in chat-convo-info.js; the top bar, the
-// 📣/📌 sheet and "Seen by" in chat-board.js.
+// pins, announcements, art and 📊 poll cards), the "new messages" line and "3 new ↓" pill,
+// and the message box with its outbox (messages show at once and wait for signal by
+// themselves). The chat's info page and "add people" live in chat-convo-info.js; the top
+// bar, the 📣/📌 sheet and "Seen by" in chat-board.js; poll cards in chat-poll.js and the
+// poll editor in chat-poll-edit.js; 🎁 gift-code cards in chat-gift.js and their editor in
+// chat-gift-edit.js.
 import { friendlyError } from './chat-api.js';
 import { h, clear, nameOf, copyText, rankOf } from './chat-dom.js';
 import { iconBtn } from './chat-ui.js';
@@ -11,6 +13,10 @@ import { createComposer } from './chat-composer.js';
 import { messageSheet, reactorsSheet, artDrawer } from './chat-sheets.js';
 import { createTopBar, boardSheet, seenSheet } from './chat-board.js';
 import { conversationInfoScreen } from './chat-convo-info.js';
+import { pollCard, pollsMissing } from './chat-poll.js';
+import { pollEditScreen } from './chat-poll-edit.js';
+import { giftCard, giftsMissing, guessCode, giftCodeOf, COPIED, COPY_FAILED } from './chat-gift.js';
+import { giftEditSheet } from './chat-gift-edit.js';
 
 export { conversationInfoScreen, addMembersScreen } from './chat-convo-info.js';
 
@@ -60,6 +66,7 @@ export function conversationScreen(app, { id }) {
   let firstUnreadId = null;      // where the "New messages" line goes
   let newCount = 0;              // arrived while you were scrolled up
   let olderChanges = new Map();  // changes to history not on screen yet (applied when it loads)
+  let cardShape = null;          // the database's messages carry card_kind (true) / do not (false) / not known yet
   const unsubs = [];
 
   const convo = () => app.convos.find((c) => c.id === id) || null;
@@ -85,6 +92,10 @@ export function conversationScreen(app, { id }) {
     onSend: ({ text, reply }) => queue({ body: text, reply }),
     onArt: () => openArtDrawer(),
     canArt: () => typeof app.host.listArt === 'function',
+    onPoll: () => { if (canPoll()) app.go(pollEditScreen, { id }); },
+    canPoll: () => canPoll(),
+    onGift: () => { if (canGift()) openGiftEditor(''); },
+    canGift: () => canGift(),
   });
   composer.refreshArt();
   s.focus = composer.input;
@@ -128,6 +139,7 @@ export function conversationScreen(app, { id }) {
     const oldest = msgs.length ? msgs[0].id : Number.POSITIVE_INFINITY;
     for (const r of rows) {
       const row = { ...r, id: Number(r.id) };
+      if (seqOf(row) >= 0) cardShape = 'card_kind' in row;   // (the shown-at-once copies don't say)
       if (advance && seqOf(row) > lastSeq) lastSeq = seqOf(row);
       const old = byId.get(row.id);
       if (!old) {
@@ -202,6 +214,12 @@ export function conversationScreen(app, { id }) {
   const canUndo = (m) => canAnnounce() && !!m.announced_at
     && (m.announced_by === me || !m.announced_by || myRank() > rankOf(people.get(m.announced_by)?.role));
   const canSeeSeen = (m) => canAnnounce() && !!m.announced_at && !m.deleted_at;
+  /** 📊 for R5/R4 (a group's owner and leaders) where they can write — not on a database without
+   *  polls (its messages have no card_kind; or create_poll said it does not exist). */
+  const canPoll = () => isGroup() && canSend() && myRank() >= 4 && !pollsMissing() && cardShape !== false;
+  /** 🎁 for every member of a group who can write there — only on a database with gift codes (the chats
+   *  list carries gift_pending; its messages carry cards; share_gift_code / gift_code_status exist). */
+  const canGift = () => isGroup() && canSend() && !giftsMissing() && cardShape !== false && !!convo() && 'gift_pending' in convo();
   const nameOfId = (uid) => (uid === me ? 'You' : people.has(uid) ? nameOf(people.get(uid)) : null);
 
   // what each message needs to draw itself (isGroup / leadersOnly / usernames / blockedIds refreshed per draw)
@@ -219,6 +237,12 @@ export function conversationScreen(app, { id }) {
     copyForWos: (m, btn) => app.copyForWos(m, btn),
     canSeeSeen,
     onSeen: (m) => openSeen(m),
+    cardFor: (m) => (m.card_kind === 'poll' ? pollCard(app, m, {
+      convoId: id, isAlliance: () => !!convo()?.is_alliance, isLeader: () => myRank() >= 4,
+      canVote: () => canWrite(), onMissing: () => { updateNotice(); draw(); },
+    }) : m.card_kind === 'gift' ? giftCard(app, m, {
+      canMark: () => canWrite(), onMissing: () => { updateNotice(); draw(); },
+    }) : null),
     canOpenPiece: (pid) => typeof app.host.hasPiece === 'function' && app.host.hasPiece(pid),
     openInGallery: (pid) => { app.close(); app.host.openPiece(pid); },
     retry: (item) => app.outbox.retry(item.client_id),
@@ -280,6 +304,8 @@ export function conversationScreen(app, { id }) {
     notice.hidden = !text;
     notice.classList.toggle('is-info', info);
     composer.hidden = !canSend();
+    composer.refreshPoll();
+    composer.refreshGift();
     const label = isGroup() && !!c?.leaders_only && myRank() >= 4 ? 'Write an announcement' : 'Message';
     composer.input.placeholder = label;
     composer.input.setAttribute('aria-label', label);
@@ -516,6 +542,14 @@ export function conversationScreen(app, { id }) {
 
   const openSeen = (m) => seenSheet(app, m, { isAlliance: !!convo()?.is_alliance });
 
+  /** The 🎁 editor (from the message box, or a message of mine with a code in it); once shared, the
+   *  new card is fetched at once. */
+  async function openGiftEditor(prefill) {
+    const res = await giftEditSheet(app, { convoId: id, prefill });
+    if (res?.shared) { s.poll()?.catch?.(() => {}); toBottom(true); }
+    updateNotice();
+  }
+
   /** A leader may delete messages of lower ranks in a group (never equal or higher). */
   function canModDelete(m) {
     if (!isGroup() || m.sender_id === me || gone) return false;
@@ -528,7 +562,10 @@ export function conversationScreen(app, { id }) {
     const mine = m.sender_id === me;
     const res = await messageSheet(app, m, {
       mine, canPin: canPin(), canWrite: canWrite(), canReply: canSend(), canModDelete: canModDelete(m),
+      // your own poll (it goes with everyone's votes): only while you could start one here
+      canDeleteOwn: !(m.card_kind === 'poll' && (!isGroup() || myRank() < 4)),
       canAnnounce: canAnnounce() && !m.deleted_at && !m.announced_at, canUndoAnnounce: canUndo(m), canSeeSeen: canSeeSeen(m),
+      canGift: mine && !!m.body && !m.card_kind && !m.deleted_at && canGift(),
     });
     if (!res) return;
     const cur = msgs.find((x) => x.id === m.id) || m;
@@ -536,6 +573,7 @@ export function conversationScreen(app, { id }) {
       case 'react': react(cur, res.emoji); break;
       case 'reply': startReply(cur); break;
       case 'copy': await copyText(cur.body || ''); app.toast('Copied'); break;
+      case 'copyCode': app.toast((await copyText(giftCodeOf(cur))) ? COPIED : COPY_FAILED); break;
       case 'copyArt': app.copyArtForWos(cur, null); break;
       case 'pin': setPin(cur, true); break;
       case 'unpin': setPin(cur, false); break;
@@ -546,13 +584,18 @@ export function conversationScreen(app, { id }) {
       case 'unannounce': setAnnounce(cur, false); break;
       case 'seen': openSeen(cur); break;
       case 'reactors': reactorsSheet(app, cur); break;
+      case 'gift': openGiftEditor(guessCode(cur.body)); break;
       case 'delete': {
-        const ask = mine ? 'Delete this message for everyone?'
-          : `Delete this message from ${nameFor(cur)} for everyone? A copy stays in the group log.`;
-        if (!(await app.confirm(ask, { ok: 'Delete', danger: true }))) return;
+        const poll = cur.card_kind === 'poll';
+        const ask = mine ? (poll ? 'Delete this poll for everyone? Its votes go too.' : 'Delete this message for everyone?')
+          : `Delete this ${poll ? 'poll' : 'message'} from ${nameFor(cur)} for everyone? A copy stays in the group log.`;
+        // a gift code: the code and everyone's marks go with the message
+        const giftAsk = cur.card_kind !== 'gift' ? null : mine ? "Delete this gift code for everyone? Everyone's ✓/✗ marks go too."
+          : `Delete this gift code from ${nameFor(cur)} for everyone? Everyone's ✓/✗ marks go too. A copy stays in the group log.`;
+        if (!(await app.confirm(giftAsk || ask, { ok: 'Delete', danger: true }))) return;
         try {
           await api.deleteMessage(cur.id);
-          patch(cur.id, () => ({ deleted_at: new Date().toISOString(), body: null, art_text: null, art_title: null, art_id: null, pinned_at: null, reactions: [], mentions: null }));
+          patch(cur.id, () => ({ deleted_at: new Date().toISOString(), body: null, art_text: null, art_title: null, art_id: null, pinned_at: null, reactions: [], mentions: null, card_kind: null, card_id: null }));
           draw();
           s.poll();
         } catch (err) { app.toast(friendlyError(err)); }

@@ -7,6 +7,9 @@ import { h, clear, add, avatar, nameOf, shortTime, field, busy, rankOf, copyText
 import { conversationScreen, conversationInfoScreen } from './chat-convo.js';
 import { eventsScreen } from './chat-events.js';
 import { resetEventData } from './chat-event-data.js';
+import { resetPollData } from './chat-poll.js';
+import { resetGiftData, giftSheet } from './chat-gift.js';
+import { resetActivityData } from './chat-activity.js';
 import { friendsScreen, newChatScreen, settingsScreen, shareScreen, adminScreen } from './chat-people.js';
 import { Outbox, drafts, recentArt } from './chat-store.js';
 import { joinScreen, joinConfirmScreen, waitingScreen, extractCode, allianceTitle } from './chat-alliance.js';
@@ -18,7 +21,7 @@ const JOIN_KEY = 'frostline:join';
 const JOIN_SCREENS = new Set(['join', 'join-confirm', 'loading', 'auth', 'problem']);
 function forgetJoinCode() { try { sessionStorage.removeItem(JOIN_KEY); } catch { /* blocked */ } }
 /** Chat screens the menu (☰) can open directly (chat/boot.js data-chat-go). */
-const MENU_SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info', 'events']);
+const MENU_SCREENS = new Set(['new', 'friends', 'code', 'settings', 'admin', 'alliance', 'alliance-info', 'events', 'gifts']);
 /** The one chat controller for this page. */
 export function ensureChat() {
   if (!instance) instance = new ChatApp();
@@ -168,6 +171,7 @@ export class ChatApp {
       case 'alliance-info': if (p.id) this.go(conversationInfoScreen, { id: p.id }); break;
       case 'events': if (p.id) this.go(eventsScreen, { id: p.id, returnTo: p.returnTo }); break;
       case 'code': this.askJoinCode(); break;
+      case 'gifts': giftSheet(this); break;       // the ☰ "🎁 N codes to redeem" row: over Chats
       default: break;
     }
   }
@@ -592,6 +596,9 @@ export class ChatApp {
       // (no chats yet: nothing to tell from — the live database has alliances, so offer it)
       allianceReady: member && this.loaded.convos && (!this.convos.length || this.convos.some((c) => 'is_alliance' in c)),
       alliances,
+      // the ☰ "🎁 N codes to redeem" row: the chats list's gift_pending, all groups together (0 on a
+      // database without gift codes)
+      gifts: member && this.loaded.convos ? this.convos.reduce((n, c) => n + (Number(c.gift_pending) || 0), 0) : 0,
     };
     const sig = JSON.stringify(detail);
     if (sig === this.stateSig) return;
@@ -703,6 +710,9 @@ export class ChatApp {
     this.gen.friends += 1;
     this.blockedSig = '';
     resetEventData();                        // the next account sees only its own groups' events
+    resetPollData();                         // … and polls
+    resetGiftData();                         // … and gift codes (cards, marks, the ☰ sheet's data)
+    resetActivityData();                     // … and the leaders' activity charts
     clearTimeout(this.timers.poll);
     this.updateBadge();
     if (this.isOpen()) this.reset(authScreen, { mode: 'signin', note });

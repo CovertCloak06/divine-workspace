@@ -1459,12 +1459,13 @@ select least(:'an5'::uuid, f), greatest(:'an5'::uuid, f), :'an5', 'accepted'
   from unnest(array[:'an4'::uuid, :'an4b'::uuid, :'anm'::uuid, :'anl'::uuid]) f;
 
 -- shapes
-select t.ok(pg_get_function_result(p) like '%client_id uuid, announced_at timestamp with time zone, announced_by uuid)', 'the message readers end with announced_at, announced_by: ' || p)
+select t.ok(pg_get_function_result(p) like '%client_id uuid, announced_at timestamp with time zone, announced_by uuid, card_kind text, card_id bigint)',
+            'the message readers have announced_at, announced_by (then the poll step''s card_kind, card_id): ' || p)
   from unnest(array['public.get_messages(uuid,bigint,integer)', 'public.get_message_changes(uuid,bigint,integer)',
                     'public.get_pins(uuid)', 'public.get_announcements(uuid)', 'public.chat_decorate(bigint[])']::regprocedure[]) p;
 select t.ok(pg_get_function_result('public.my_conversations()'::regprocedure)
-              like '%pending_requests integer, leaders_only boolean, new_announcements integer, last_announced_at timestamp with time zone)',
-            'the chats list ends with leaders_only, new_announcements, last_announced_at');
+              like '%pending_requests integer, leaders_only boolean, new_announcements integer, last_announced_at timestamp with time zone, gift_pending integer)',
+            'the chats list has leaders_only, new_announcements, last_announced_at (then the gift step''s gift_pending)');
 select t.ok(pg_get_function_result('public.announcement_seen(bigint)'::regprocedure)
               = 'TABLE(user_id uuid, username text, display_name text, role text, seen boolean)'
             and pg_get_function_result('public.announcement_seen(bigint)'::regprocedure) not like '%timestamp%',
@@ -1886,8 +1887,8 @@ select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_fu
 select t.ok(not has_function_privilege('authenticated', 'public.chat_decorate(bigint[])', 'execute'), 'members cannot call chat_decorate');
 select t.ok(not has_function_privilege('authenticated', 'public.chat_soft_delete(bigint)', 'execute'), 'members cannot call chat_soft_delete');
 select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
-              and has_function_privilege('authenticated', p.oid, 'execute')) = 69,
-            'members can call exactly 69 functions (60 before the events step + 4 for events + 5 for reminders): no stale grant list');
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 79,
+            'members can call exactly 79 functions (60 before the events step + 4 for events + 5 for reminders + 5 for polls + 4 for gift codes + 1 for the activity chart): no stale grant list');
 
 -- sending is not reading: a new announcement stays new until you open the chat, and
 -- "Seen by" does not count you (art shared from the gallery, an outbox message sent later)
@@ -3386,6 +3387,811 @@ select t.raises(format('insert into public.push_vapid_keys (version, public_key,
 select t.raises(format('insert into public.push_vapid_keys (version, public_key, private_key) values (0, %L, %L)', :'pubA', :'prvA'), 'push_vapid_keys_version_check', 'and version 0');
 delete from public.push_vapid_keys;
 
+\echo '# wave 4, step 4: polls and time votes'
+\set pl5  '00000000-0000-4000-8000-0000000005a1'
+\set pl4  '00000000-0000-4000-8000-0000000005a2'
+\set plm  '00000000-0000-4000-8000-0000000005a3'
+\set plm2 '00000000-0000-4000-8000-0000000005a4'
+\set plx  '00000000-0000-4000-8000-0000000005a5'
+\set plw  '00000000-0000-4000-8000-0000000005a6'
+\set plg  '00000000-0000-4000-8000-0000000005a7'
+insert into public.invites (code) values ('POLL0A01'), ('POLL0B01'), ('POLL0C01'), ('POLL0D01'), ('POLL0E01'), ('POLL0F01'), ('POLL0G01');
+set role supabase_auth_admin;
+select t.signup(:'pl5', 'q_owner', 'POLL0A01', 'Pia');
+select t.signup(:'pl4', 'q_lead', 'POLL0B01', 'Lou');
+select t.signup(:'plm', 'q_mem', 'POLL0C01', 'Mei');
+select t.signup(:'plm2', 'q_mem2', 'POLL0D01');                    -- no display name: the sign-in name is shown
+select t.signup(:'plx', 'q_out', 'POLL0E01', 'Oz');
+select t.signup(:'plw', 'q_wait', 'POLL0F01', 'Wes');
+select t.signup(:'plg', 'q_gone', 'POLL0G01', 'Gia');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'pl5'::uuid, f), greatest(:'pl5'::uuid, f), :'pl5', 'accepted'
+  from unnest(array[:'pl4'::uuid, :'plm'::uuid, :'plm2'::uuid, :'plg'::uuid]) f;
+
+-- helpers: start a poll as whoever is signed in (sensible defaults), the poll of a message, and every
+-- option's kept count next to the real count of ticks (they must always agree)
+create function t.cp(p_conv uuid, p_q text default 'Which time for Bear?',
+                     p_opts jsonb default '[{"utc_min": 720}, {"utc_min": 1140}, {"utc_min": 1260}]',
+                     p_mode text default 'time', p_multi boolean default true, p_win int default 1,
+                     p_closes timestamptz default now() + interval '2 days', p_event bigint default null)
+returns bigint language sql as $$
+  select public.create_poll(p_conv, p_mode, p_q, p_opts, p_multi, p_win, p_closes, p_event);
+$$;
+create function t.pid(p_msg bigint) returns bigint language sql security definer set search_path = '' as $$
+  select m.card_id from public.messages m where m.id = p_msg;
+$$;
+create function t.counts_ok(p_poll bigint) returns boolean language sql security definer set search_path = '' as $$
+  select coalesce(bool_and(o.votes = (select count(*) from public.poll_votes v where v.poll_id = o.poll_id and o.idx = any (v.picks))), true)
+    from public.poll_options o where o.poll_id = p_poll;
+$$;
+grant execute on function t.cp(uuid, text, jsonb, text, boolean, int, timestamptz, bigint), t.pid(bigint), t.counts_ok(bigint) to authenticated;
+
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.create_group('Polls alliance', array[:'pl4'::uuid, :'plm'::uuid, :'plm2'::uuid, :'plg'::uuid]) as pa \gset
+select public.create_group('Polls plain', array[:'pl4'::uuid, :'plm'::uuid]) as pp \gset
+select public.set_group_role(:'pa', :'pl4', 'leader');
+select public.set_group_role(:'pp', :'pl4', 'leader');
+select public.start_dm(:'plm') as pdm \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'PLL' where id = :'pa';
+update public.profiles set pending = true where id = :'plw';
+
+-- shapes ------------------------------------------------------------------------------------------
+select t.ok(pg_get_function_result('public.poll_results(bigint)'::regprocedure)
+              = 'TABLE(idx smallint, label text, utc_min smallint, dow smallint, votes integer, voters integer, member_count integer, names jsonb, my_picks smallint[], my_cant boolean, closed boolean, closes_at timestamp with time zone, mode text, question text, multi boolean, winners smallint, cant integer, cant_names jsonb, event_id bigint, event_title text, seq bigint)',
+            'poll_results: the planned columns, then the poll''s details');
+select t.ok(pg_get_function_result('public.create_poll(uuid,text,text,jsonb,boolean,integer,timestamptz,bigint)'::regprocedure) = 'bigint'
+            and pg_get_function_result('public.use_poll_time(bigint,integer,bigint)'::regprocedure) = 'bigint'
+            and pg_get_function_result('public.vote_poll(bigint,integer[],boolean)'::regprocedure) = 'void'
+            and pg_get_function_result('public.close_poll(bigint)'::regprocedure) = 'void',
+            'create_poll and use_poll_time return an id; vote_poll and close_poll nothing');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.polls'::regclass and attnum > 0 and not attisdropped)
+              = 'id bigint, conversation_id uuid, message_id bigint, created_by uuid, mode text, question text, multi boolean, winners smallint, closes_at timestamp with time zone, closed_at timestamp with time zone, event_id bigint, signal_at timestamp with time zone, signal_due boolean, created_at timestamp with time zone',
+            'polls has the planned columns, in order');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.poll_options'::regclass and attnum > 0 and not attisdropped)
+              = 'poll_id bigint, idx smallint, label text, utc_min smallint, dow smallint, votes integer',
+            'poll_options has the planned columns, in order');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.poll_votes'::regclass and attnum > 0 and not attisdropped)
+              = 'poll_id bigint, user_id uuid, picks smallint[], cant boolean, voted_at timestamp with time zone',
+            'poll_votes has the planned columns, in order');
+select t.ok((select string_agg(attname, ',' order by attnum) from pg_attribute
+               where attrelid = 'public.messages'::regclass and attnum > 0 and not attisdropped) like '%,card_kind,card_id',
+            'messages end with card_kind, card_id');
+select t.ok((select not convalidated from pg_constraint where conname = 'messages_card_kind_check'),
+            'the card check is NOT VALID (no table scan, no long lock) …');
+select t.raises($$insert into public.messages (conversation_id, sender_id, body, card_kind) select c.id, null, 'x', 'quiz' from public.conversations c limit 1$$,
+                'messages_card_kind_check', '… and still refuses an unknown card on new rows');
+select t.ok((select count(*) = 6 from pg_indexes where schemaname = 'public' and indexname in
+              ('polls_conversation_idx', 'polls_open_idx', 'polls_signal_idx', 'polls_message_idx', 'polls_created_by_idx', 'poll_votes_user_idx')),
+            'the poll indexes exist');
+
+-- who may start one -------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa') as pm1 \gset
+select t.pid(:pm1) as p1 \gset
+reset role;
+select t.ok((select m.card_kind = 'poll' and m.card_id = :p1 and m.body = '📊 Which time for Bear?' and m.sender_id = :'pl5'::uuid
+               and m.announced_at is null from public.messages m where m.id = :pm1),
+            'the R5 starts a time vote: one chat message with a poll card, its text "📊 " and the question');
+select t.ok((select p.message_id = :pm1 and p.created_by = :'pl5'::uuid and p.mode = 'time' and p.multi and p.winners = 1
+               and p.closes_at > now() + interval '47 hours' and p.closed_at is null and p.signal_at is null and not p.signal_due
+             from public.polls p where p.id = :p1), 'the poll row points back at its message');
+select t.ok((select array_agg(utc_min order by idx) = '{720,1140,1260}' and bool_and(votes = 0) and bool_and(label is null)
+             from public.poll_options where poll_id = :p1), 'three time choices, no votes yet');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok((select last_preview = '📊 Which time for Bear?' from public.my_conversations() where id = :'pa'::uuid), 'the chats list shows it as its text');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'no error' and t.err(format('select t.cp(%L)', :'pp')) = 'no error',
+            'an R4, and a leader of an ordinary group, start polls too');
+select t.ok((select card_kind = 'poll' and card_id is not null from public.get_messages(:'pa') order by id desc limit 1),
+            'get_messages carries card_kind and card_id');
+reset role;
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'Only R5/R4 can start polls|42501', 'a member of an alliance: R5/R4 wording');
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'Only the group''s owner or leaders can start polls|42501', 'a member of an ordinary group: owner/leaders wording');
+select t.ok(t.err(format('select t.cp(%L)', :'pdm')) = 'Polls are only for groups|22023', 'not in a one-to-one chat');
+reset role;
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'You are not in this chat|42501', 'an outsider cannot start one');
+select t.ok(t.err(format('select t.cp(%L)', gen_random_uuid())) = 'You are not in this chat|42501', 'nor in a chat that does not exist');
+reset role;
+select set_config('request.jwt.claim.sub', :'plw', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) like 'Waiting for an R5/R4%', 'a waiting account is refused');
+reset role;
+set role anon;
+select t.raises(format('select public.create_poll(%L, ''time'', ''x'', ''[]'', true, 1, null)', :'pa'), 'permission denied', 'signed-out visitors cannot start polls');
+select t.raises(format('select * from public.poll_results(%s)', :p1), 'permission denied', 'or read them');
+select t.raises(format('select public.vote_poll(%s, ''{0}'', false)', :p1), 'permission denied', 'or vote');
+reset role;
+
+-- what is checked -----------------------------------------------------------------------------------
+delete from public.action_log where action = 'poll';
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L)', :'pa', 'vote')) = 'Pick the kind of poll|22023', 'an unknown kind of poll');
+select t.ok(t.err(format('select t.cp(%L, p_mode => null)', :'pa')) = 'Pick the kind of poll|22023', 'no kind');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', '   ')) = 'Write the question|22023', 'a blank question');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', chr(8203) || chr(8238) || chr(12644) || chr(10))) = 'Write the question|22023', 'a question of only invisible characters');
+select t.ok(t.err(format('select t.cp(%L, null)', :'pa')) = 'Write the question|22023', 'no question');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', repeat('q', 141))) = 'Questions can be up to 140 characters|22001', 'a 141-character question');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', repeat('q', 140) || chr(8203))) = 'no error', '140 is fine (invisible characters do not count)');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '{"utc_min": 720}')) = 'Add 2 to 10 choices|22023', 'choices that are not a list');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720}]')) = 'Add 2 to 10 choices|22023', 'one choice');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', (select jsonb_agg(jsonb_build_object('utc_min', i * 5)) from generate_series(0, 10) i)))
+              = 'Add 2 to 10 choices|22023', 'eleven choices');
+select t.ok(t.err(format('select t.cp(%L, p_opts => null)', :'pa')) = 'Add 2 to 10 choices|22023', 'no choices');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', o)) = 'Pick a time for every choice|22023', 'a time choice refused: ' || o)
+  from unnest(array['[{"utc_min": 720}, {}]', '[{"utc_min": 720}, {"utc_min": "1140"}]', '[{"utc_min": 720}, {"utc_min": 1440}]',
+                    '[{"utc_min": 720}, {"utc_min": -5}]', '[{"utc_min": 720}, {"utc_min": 1137.5}]', '[{"utc_min": 720}, {"utc_min": null}]',
+                    '[{"utc_min": 720}, {"utc_min": 1140, "dow": 7}]', '[{"utc_min": 720}, {"utc_min": 1140, "dow": "Thu"}]',
+                    '[{"utc_min": 720}, 1140]', '[{"utc_min": 720}, {"label": "19:00"}]']) o;
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720}, {"utc_min": 1141}]')) = 'Times go in 5-minute steps|22023', 'a time not on a 5-minute mark');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720}, {"utc_min": 720}]')) = 'Each time can only be in the poll once|22023', 'the same time twice');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720, "dow": 2}, {"utc_min": 720, "dow": 2}]')) = 'Each time can only be in the poll once|22023', 'the same day and time twice');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720, "dow": 2}, {"utc_min": 720, "dow": 4}, {"utc_min": 720}, {"utc_min": 720, "dow": null, "label": "x"}]'))
+              = 'Each time can only be in the poll once|22023', 'a missing day and a null day are the same');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L)', :'pa', '[{"utc_min": 720, "dow": 2}, {"utc_min": 720, "dow": 4}, {"utc_min": 720}]')) = 'no error',
+            'one time on different days (and on any day) is fine');
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L)', :'pa', 'text', o)) = 'Fill in every answer|22023', 'an answer refused: ' || o)
+  from unnest(array['[{"label": "Yes"}, {"label": "   "}]', '[{"label": "Yes"}, {}]', '[{"label": "Yes"}, {"label": 5}]',
+                    '[{"label": "Yes"}, "No"]', jsonb_build_array(jsonb_build_object('label', 'Yes'), jsonb_build_object('label', chr(8203) || chr(8238)))::text]) o;
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L)', :'pa', 'text', jsonb_build_array(jsonb_build_object('label', 'Yes'), jsonb_build_object('label', repeat('a', 61)))))
+              = 'Answers can be up to 60 characters|22001', 'a 61-character answer');
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L)', :'pa', 'text', '[{"label": "Yes"}, {"label": " yes "}]')) = 'Each answer can only be in the poll once|22023',
+            'the same answer twice (any case, any spaces)');
+select t.ok(t.err(format('select t.cp(%L, p_multi => null)', :'pa')) = 'Pick how people vote|22023', 'no voting rule');
+select t.ok(t.err(format('select t.cp(%L, p_win => 3)', :'pa')) = 'Pick how people vote|22023'
+            and t.err(format('select t.cp(%L, p_win => 0)', :'pa')) = 'Pick how people vote|22023'
+            and t.err(format('select t.cp(%L, p_win => null)', :'pa')) = 'Pick how people vote|22023', 'one or two winners only');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L, p_multi => true, p_win => 2)', :'pa', '[{"utc_min": 720}, {"utc_min": 1140}, {"utc_min": 1260}]'))
+              = 'Pick how people vote|22023', '"tick every time" has no second winner: multi with 2 winners is refused');
+select t.ok(t.err(format('select t.cp(%L, p_opts => %L, p_multi => false, p_win => 2)', :'pa', '[{"utc_min": 720}, {"utc_min": 1140}]'))
+              = 'Add at least 3 choices to pick the 2 best|22023', '"the 2 best" needs at least 3 times');
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() + interval ''30 seconds'')', :'pa')) = 'Pick when the poll closes|22023', 'a deadline in 30 seconds');
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() - interval ''1 hour'')', :'pa')) = 'Pick when the poll closes|22023', 'a deadline in the past');
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() + interval ''14 days 1 minute'')', :'pa')) = 'Pick when the poll closes|22023', 'a deadline over 14 days ahead');
+reset role;
+delete from public.action_log where action = 'poll';
+delete from public.polls where conversation_id = :'pa' and id <> :p1;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L, p_closes => now() + interval ''13 days 23 hours'')', :'pa')) = 'no error'
+            and t.err(format('select t.cp(%L, p_closes => null)', :'pa')) = 'no error', 'almost 14 days, or no deadline at all, are fine');
+reset role;
+-- events: a time vote may be for one of the group's events
+insert into public.chat_events (conversation_id, kind, title, first_at, every_s) values (:'pa', 'bear1', 'Bear Trap 1', date_trunc('day', now()) + interval '2 days 19 hours', 172800) returning id as pev \gset
+insert into public.chat_events (conversation_id, kind, title, first_at, every_s) values (:'pp', 'bear1', 'Plain bear', date_trunc('day', now()) + interval '2 days 19 hours', 172800) returning id as pev2 \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L, p_mode => %L, p_opts => %L, p_event => %s)', :'pa', 'text', '[{"label": "a"}, {"label": "b"}]', :pev))
+              = 'Only a time vote can be for an event|22023', 'a quick question cannot be for an event');
+select t.ok(t.err(format('select t.cp(%L, p_event => %s)', :'pa', :pev2)) = 'That event is gone|22023', 'an event of another group');
+select t.ok(t.err(format('select t.cp(%L, p_event => %s)', :'pa', 999999999)) = 'That event is gone|22023', 'an event that does not exist');
+select t.cp(:'pa', 'Bear Trap 1 time', '[{"utc_min": 1140}, {"utc_min": 120, "dow": 4}, {"utc_min": 720}]', p_event => :pev) as pm2 \gset
+select t.pid(:pm2) as p2 \gset
+select t.cp(:'pa', ' Who  joins' || chr(8203) || ' Canyon? ', '[{"label": " Me "}, {"label": "Not me"}, {"label": "Maybe" }]', 'text', false) as pm3 \gset
+select t.pid(:pm3) as p3 \gset
+reset role;
+select t.ok((select event_id = :pev from public.polls where id = :p2), 'the time vote remembers its event');
+select t.ok((select array_agg(coalesce(dow::text, '-') || '@' || utc_min order by idx) = '{-@720,-@1140,4@120}' from public.poll_options where poll_id = :p2),
+            'time choices are kept in time order, any-day ones first');
+select t.ok((select question = 'Who joins Canyon?' from public.polls where id = :p3)
+            and (select array_agg(label order by idx) = '{Me,"Not me",Maybe}' from public.poll_options where poll_id = :p3),
+            'questions and answers are cleaned (invisible characters out, spaces collapsed); answers keep their order');
+-- every invisible character on the list goes (both ends of each range); its neighbours stay; a
+-- no-break space is a plain space
+select t.ok(public.chat_poll_text('a' || chr(c) || 'b') = 'ab', 'chat_poll_text strips U+' || upper(to_hex(c)))
+  from unnest(array[x'85'::int, x'180B'::int, x'180C'::int, x'180D'::int, x'2065'::int, x'FFF9'::int, x'FFFA'::int, x'FFFB'::int,
+                    x'FFFC'::int, x'1D173'::int, x'1D17A'::int, x'E0100'::int, x'E01EF'::int]) c;
+select t.ok(public.chat_poll_text('a' || chr(c) || 'b') = 'a' || chr(c) || 'b', 'and keeps U+' || upper(to_hex(c)))
+  from unnest(array[x'180A'::int, x'FFFD'::int, x'1D172'::int, x'1D17B'::int, x'E01F0'::int]) c;
+select t.ok(public.chat_poll_text(' Not' || chr(160) || chr(160) || 'me' || chr(160)) = 'Not me', 'a no-break space is a plain space (collapsed, trimmed)');
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L, %L, %L, %L)', :'pa', 'Dupes?',
+                         jsonb_build_array(jsonb_build_object('label', 'Yes'), jsonb_build_object('label', 'Ye' || chr(c) || 's')), 'text'))
+              = 'Each answer can only be in the poll once|22023', 'the same answer twice once U+' || upper(to_hex(c)) || ' is out: refused')
+  from unnest(array[x'85'::int, x'180B'::int, x'2065'::int, x'FFF9'::int, x'FFFC'::int, x'1D173'::int, x'E0100'::int, x'E01EF'::int]) c;
+select t.ok(t.err(format('select t.cp(%L, %L, %L, %L)', :'pa', 'Dupes?',
+                         jsonb_build_array(jsonb_build_object('label', 'Not me'), jsonb_build_object('label', 'Not' || chr(160) || 'me')), 'text'))
+              = 'Each answer can only be in the poll once|22023', 'and once a no-break space is a plain space');
+select t.ok(t.err(format('select t.cp(%L, %L)', :'pa', chr(x'180B'::int) || chr(x'E0100'::int) || chr(x'FFFC'::int) || chr(x'1D17A'::int)
+                                                      || chr(x'2065'::int) || chr(x'85'::int) || chr(160)))
+              = 'Write the question|22023', 'a question of only those characters is empty');
+-- days go Monday to Sunday, as the editor lists them (any day first)
+select t.cp(:'pa', 'Which day?', '[{"utc_min": 720, "dow": 0}, {"utc_min": 600, "dow": 6}, {"utc_min": 720, "dow": 1}, {"utc_min": 1140}]') as pmd \gset
+reset role;
+select t.ok((select array_agg(coalesce(dow::text, '-') || '@' || utc_min order by idx) = '{-@1140,1@720,6@600,0@720}' from public.poll_options where poll_id = t.pid(:pmd)),
+            'weekday choices go Monday to Sunday: any day, Mon, Sat, Sun');
+update public.polls set closed_at = now() where id = t.pid(:pmd);
+
+-- a leaders-only chat: a poll is an announcement there, like everything leaders write
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.set_who_can_write(:'pp', true);
+select t.cp(:'pp', 'Leaders only?') as pm4 \gset
+select public.set_who_can_write(:'pp', false);
+reset role;
+select t.ok((select announced_at is not null and announced_by = :'pl5'::uuid from public.messages where id = :pm4), 'in a leaders-only chat a poll is an announcement');
+
+-- voting --------------------------------------------------------------------------------------------
+-- (no reminders waiting from earlier blocks: the ticks below must only do poll work)
+delete from public.event_reminders;
+delete from public.push_queue;
+delete from public.action_log where action = 'vote';
+select seq as s0 from public.messages where id = :pm1 \gset
+select coalesce(msg_seq, 0) as ms0 from public.chat_signals where conversation_id = :'pa' \gset
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,1}'', false)', :p1)) = 'no error', 'a member ticks two times');
+select t.ok((select array_agg(votes order by idx) = '{1,1,0}' and bool_and(my_picks = '{0,1}') and bool_and(not my_cant)
+               and bool_and(voters = 1) and bool_and(member_count = 5) and bool_and(names is null) and bool_and(cant_names is null)
+             from public.poll_results(:p1)), 'the counts, my own picks, "1 of 5 voted" — and no names for a member');
+reset role;
+select t.ok((select seq > :s0 from public.messages where id = :pm1), 'the first vote renumbers the card''s message (phones re-read it)');
+select t.ok((select msg_seq = :ms0 from public.chat_signals where conversation_id = :'pa'), '… without touching the chats list (msg_seq stays)');
+select t.ok((select signal_at is not null and not signal_due from public.polls where id = :p1), 'and stamps the signal time');
+select seq as s1 from public.messages where id = :pm1 \gset
+select count(*) as al1 from public.action_log where action = 'vote' \gset
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.vote_poll(:p1, '{1,0,1}', false);
+reset role;
+select t.ok((select count(*) = :al1 from public.action_log where action = 'vote')
+            and (select seq = :s1 from public.messages where id = :pm1), 'the same vote again costs nothing and signals nothing (duplicates are one tick)');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.vote_poll(:p1, '{1}', false);
+reset role;
+select t.ok((select array_agg(votes order by idx) = '{0,1,0}' from public.poll_options where poll_id = :p1) and t.counts_ok(:p1),
+            'changing my vote moves the counts');
+select t.ok((select seq = :s1 from public.messages where id = :pm1) and (select signal_due from public.polls where id = :p1),
+            'a second vote inside the minute is held back (marked for the tick), not signalled');
+select count(*) as nk from net.calls \gset
+select public.push_tick();
+select t.ok((select seq = :s1 from public.messages where id = :pm1) and (select signal_due from public.polls where id = :p1),
+            'the tick keeps it back while the minute is not over');
+update public.polls set signal_at = now() - interval '61 seconds' where id = :p1;
+select public.push_tick();
+select t.ok((select seq > :s1 from public.messages where id = :pm1) and (select not signal_due and signal_at > now() - interval '5 seconds' from public.polls where id = :p1),
+            'once the minute is over the tick sends it (one renumber)');
+select seq as s2 from public.messages where id = :pm1 \gset
+select public.push_tick();
+select t.ok((select seq = :s2 from public.messages where id = :pm1), 'and only once');
+select t.ok((select count(*) = :nk from net.calls), 'poll work never wakes the reminder sender');
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select public.vote_poll(:p1, '{}', true);
+select t.ok((select bool_and(cant = 1) and bool_and(my_cant) and bool_and(my_picks = '{}') and bool_and(voters = 2) from public.poll_results(:p1)),
+            '"I can''t make any" counts as voting, with no tick');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', true)', :p1)) = 'Pick times or “I can''t make any” — not both|22023', 'not both');
+select public.vote_poll(:p1, '{2}', false);
+select t.ok((select bool_and(cant = 0) and bool_and(not my_cant) and bool_and(my_picks = '{2}') from public.poll_results(:p1)), 'and back to a time');
+select public.vote_poll(:p1, '{}', false);
+select t.ok((select bool_and(voters = 1) and bool_and(my_picks is null) from public.poll_results(:p1)), 'an empty vote takes mine back');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{3}'', false)', :p1)) = 'Pick one of the poll''s answers|22023', 'a choice the poll does not have');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{40000}'', false)', :p1)) = 'Pick one of the poll''s answers|22023', 'a number far out of range');
+select t.ok(t.err(format('select public.vote_poll(%s, %L, false)', :p1, '{0,0,0,0,0,0,0,0,0,0,0}')) = 'Pick one of the poll''s answers|22023',
+            'eleven picks are refused (even eleven of the same one)');
+select t.ok(t.err(format('select public.vote_poll(%s, %L, false)', :p1, '{{0,1},{1,2}}')) = 'Pick one of the poll''s answers|22023', 'a list of lists is refused');
+select t.ok(t.err(format('select public.vote_poll(%s, %L, false)', 999999999, (select array_agg(i)::text from generate_series(1, 100000) i)))
+              = 'Pick one of the poll''s answers|22023', 'a huge list is refused before the poll is even looked up');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'Ten?', (select jsonb_agg(jsonb_build_object('label', 'A' || i)) from generate_series(1, 10) i), 'text') as pmten \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, %L, false)', t.pid(:pmten), '{0,1,2,3,4,5,6,7,8,9}')) = 'no error', 'ten picks (every answer of a 10-answer poll) are fine');
+reset role;
+update public.polls set closed_at = now() where id = t.pid(:pmten);
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, array[0, null]::int[], false)', :p1)) = 'Pick one of the poll''s answers|22023', 'an empty pick');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', true)', :p3)) = 'That is only for time votes|22023', '"I can''t make any" is only for time votes');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,1}'', false)', :p3)) = 'Pick just one|22023', '"Pick one": just one');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{1}'', false)', :p3)) = 'no error', 'one is fine');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'Two traps', '[{"utc_min": 120}, {"utc_min": 720}, {"utc_min": 1140}]', p_multi => false, p_win => 2) as pm5 \gset
+select t.pid(:pm5) as p5 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,1,2}'', false)', :p5)) = 'Pick up to 2|22023', '"Choose the 2 best": not three');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0,2}'', false)', :p5)) = 'no error', 'two are fine');
+reset role;
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) = 'That poll is gone|22023', 'an outsider cannot vote');
+select t.ok(t.err(format('select * from public.poll_results(%s)', :p1)) = 'That poll is gone|22023', 'or read the results');
+select t.ok(t.err(format('select * from public.poll_results(%s)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) = t.err(format('select public.vote_poll(%s, ''{0}'', false)', 999999999))
+            and t.err(format('select * from public.poll_results(%s)', :p1)) = t.err(format('select * from public.poll_results(%s)', 999999999))
+            and t.err(format('select public.close_poll(%s)', :p1)) = t.err(format('select public.close_poll(%s)', 999999999))
+            and t.err(format('select public.use_poll_time(%s, 0)', :p1)) = t.err(format('select public.use_poll_time(%s, 0)', 999999999)),
+            'a poll in a group you are not in and one that does not exist get the same answer (vote, read, close, use the time)');
+reset role;
+select xmax::text as px0 from public.polls where id = :p1 \gset
+select xmax::text as cx0 from public.conversations where id = :'pa' \gset
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)), t.err(format('select public.close_poll(%s)', :p1)),
+       t.err(format('select public.use_poll_time(%s, 0)', :p1)), t.err(format('select t.cp(%L)', :'pa'));
+select t.ok(t.err(format('select public.vote_poll(%s, %L, false)', :p1, '{0,0,0,0,0,0,0,0,0,0,0}')) = 'Pick one of the poll''s answers|22023',
+            'eleven picks are refused before the membership check');
+reset role;
+select t.ok((select xmax::text from public.polls where id = :p1) = :'px0' and (select xmax::text from public.conversations where id = :'pa') = :'cx0',
+            'an outsider''s vote, close, "use this time" or new poll locks nothing first (the poll''s and the group''s rows are untouched)');
+select set_config('request.jwt.claim.sub', :'plw', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) like 'Waiting for an R5/R4%', 'a waiting account cannot vote');
+select t.ok(t.err(format('select * from public.poll_results(%s)', :p1)) like 'Waiting for an R5/R4%', 'or read');
+reset role;
+-- 60 vote changes an hour
+delete from public.action_log where action = 'vote';
+insert into public.action_log (user_id, action) select :'plm2', 'vote' from generate_series(1, 59);
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) = 'no error', 'the 60th vote change in an hour is fine');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{1}'', false)', :p1)) = 'Up to 60 votes an hour — try again later|54000', 'the 61st is refused');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{0}'', false)', :p1)) = 'no error', 'but the same vote again still works (it costs nothing)');
+reset role;
+delete from public.action_log where action = 'vote';
+
+-- names: R5/R4 only --------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select public.vote_poll(:p1, '{0,1}', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'plg', false);
+set role authenticated;
+select public.vote_poll(:p1, '{}', true);
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok((select names from public.poll_results(:p1) where idx = 0) = '["Lou", "q_mem2"]'::jsonb
+            and (select names from public.poll_results(:p1) where idx = 1) = '["Lou", "Mei"]'::jsonb
+            and (select names from public.poll_results(:p1) where idx = 2) = '[]'::jsonb
+            and (select bool_and(cant_names = '["Gia"]'::jsonb) from public.poll_results(:p1)),
+            'an R4 sees who ticked each time (display name, else sign-in name; sorted) and who can''t make any');
+reset role;
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok((select bool_and(names is null and cant_names is null) and count(*) = 3 from public.poll_results(:p1)), 'a member sees counts only, never names');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.set_group_role(:'pa', :'pl4', 'member');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok((select bool_and(names is null) from public.poll_results(:p1)), 'an R4 who lost the rank no longer sees names');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.set_group_role(:'pa', :'pl4', 'leader');
+select t.ok((select bool_and(mode = 'time' and question = 'Which time for Bear?' and multi and winners = 1 and not closed and event_id is null and event_title is null
+                             and seq = (select m.seq from public.get_messages(:'pa') m where m.id = :pm1)) from public.poll_results(:p1))
+            and (select bool_and(event_id = :pev and event_title = 'Bear Trap 1') from public.poll_results(:p2)),
+            'every row carries the poll''s details, its event and its message''s change number');
+reset role;
+select t.ok(t.counts_ok(:p1) and t.counts_ok(:p2) and t.counts_ok(:p3) and t.counts_ok(:p5), 'the kept counts match the votes');
+
+-- deadlines: "closed" is worked out from the time -------------------------------------------------
+select t.ok(not public.chat_poll_closed(null, null), 'no deadline, not closed: open');
+select t.ok(not public.chat_poll_closed(null, now() + interval '1 second'), 'a deadline still ahead: open');
+select t.ok(public.chat_poll_closed(null, now()), 'the deadline is now: closed');
+select t.ok(public.chat_poll_closed(null, now() - interval '1 second'), 'a deadline passed: closed, with nothing having run');
+select t.ok(public.chat_poll_closed(now(), null) and public.chat_poll_closed(now(), now() + interval '1 day'), 'closed by a leader: closed');
+update public.polls set created_at = now() - interval '2 hours', closes_at = now() - interval '1 second' where id = :p5;
+select seq as s5 from public.messages where id = :pm5 \gset
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok((select bool_and(closed) from public.poll_results(:p5)), 'past its deadline the poll reads closed before any tick ran');
+select t.ok(t.err(format('select public.vote_poll(%s, ''{1}'', false)', :p5)) = 'This poll is closed|22023', 'and takes no more votes');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.close_poll(:p5);
+reset role;
+select t.ok((select closed_at is null from public.polls where id = :p5) and (select seq = :s5 from public.messages where id = :pm5),
+            'closing it again by hand changes nothing');
+select closes_at as c5 from public.polls where id = :p5 \gset
+select public.push_tick();
+select t.ok((select closed_at = :'c5'::timestamptz and not signal_due from public.polls where id = :p5), 'the tick stamps it closed at its deadline');
+select t.ok((select seq > :s5 from public.messages where id = :pm5), 'and signals its card once');
+select seq as s5b from public.messages where id = :pm5 \gset
+select public.push_tick();
+select t.ok((select seq = :s5b from public.messages where id = :pm5), 'a second tick does nothing more');
+select public.push_tick();
+select t.ok((select closed_at is null from public.polls where conversation_id = :'pa' and closes_at is null limit 1), 'a poll with no deadline is never closed by the tick');
+
+-- closing by hand -----------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.close_poll(%s)', :p1)) = 'Only R5/R4 can close polls|42501', 'a member of an alliance cannot close a poll');
+select t.ok(t.err(format('select public.close_poll(%s)', t.pid(:pm4))) = 'Only the group''s owner or leaders can close polls|42501', 'nor in an ordinary group');
+select t.ok(t.err(format('select public.close_poll(%s)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+reset role;
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.close_poll(%s)', :p1)) = 'That poll is gone|22023', 'an outsider cannot close one');
+reset role;
+select seq as s1c from public.messages where id = :pm1 \gset
+update public.polls set signal_at = now(), signal_due = true where id = :p1;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select public.close_poll(:p1);
+select t.ok((select bool_and(closed) from public.poll_results(:p1)), 'an R4 closes it');
+reset role;
+select t.ok((select closed_at is not null and not signal_due from public.polls where id = :p1)
+            and (select seq > :s1c from public.messages where id = :pm1), 'closing signals at once (the once-a-minute rule does not hold it back)');
+select seq as s1d from public.messages where id = :pm1 \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.close_poll(:p1);
+reset role;
+select t.ok((select seq = :s1d from public.messages where id = :pm1), 'closing twice is silent');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.vote_poll(%s, ''{2}'', false)', :p1)) = 'This poll is closed|22023', 'no votes after closing');
+reset role;
+
+-- limits: 10 open polls per group, 10 polls a day per person ----------------------------------------
+delete from public.action_log where action = 'poll';
+delete from public.polls where conversation_id = :'pp';
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok((select bool_and(t.err(format('select t.cp(%L)', :'pp')) = 'no error') from generate_series(1, 9)), 'nine polls by one leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'no error', 'the 10th open poll of the group');
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'Up to 10 open polls per group — close one first|54000', 'an 11th open poll in the group is refused');
+reset role;
+update public.polls set created_at = now() - interval '2 hours', closes_at = now() - interval '1 minute'
+ where id = (select min(id) from public.polls where conversation_id = :'pp');
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.cp(%L)', :'pp')) = 'no error', 'once one is past its deadline there is room again');
+select t.ok(t.err(format('select t.cp(%L)', :'pa')) = 'Up to 10 polls a day — try again tomorrow|54000', 'and one person starts at most 10 polls a day');
+reset role;
+
+-- leaving, removal and bans drop votes ----------------------------------------------------------------
+delete from public.action_log where action = 'poll';
+update public.polls set closed_at = now() where conversation_id = :'pp' and closed_at is null;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'Leaving test', p_closes => null) as pm6 \gset
+select t.pid(:pm6) as p6 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.cp(:'pp', 'Plain leaving test', p_closes => null) as pm7 \gset
+select t.pid(:pm7) as p7 \gset
+reset role;
+delete from public.action_log where action = 'vote';
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.vote_poll(:p6, '{0,2}', false);
+select public.vote_poll(:p7, '{1}', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select public.vote_poll(:p6, '{0}', false);
+reset role;
+select set_config('request.jwt.claim.sub', :'plg', false);
+set role authenticated;
+select public.vote_poll(:p6, '{2}', false);
+reset role;
+select t.ok((select array_agg(votes order by idx) = '{2,0,2}' from public.poll_options where poll_id = :p6), 'three people voted');
+begin;
+select set_config('request.jwt.claim.sub', :'plg', true);
+set local role authenticated;
+select public.vote_poll(:p6, '{2}', false);
+reset role;
+select t.ok((select m.xmax = pg_current_xact_id()::xid from public.conversation_members m where m.conversation_id = :'pa' and m.user_id = :'plg'::uuid),
+            'a vote holds the voter''s membership row (key share) until it is done: a removal at that moment waits for it, or the vote sees the removal');
+commit;
+-- the group's cards as they are before anyone leaves (none marked for a renumber)
+update public.polls set signal_due = false where conversation_id = :'pa';
+create table t.seq_before as
+  select p.id, m.seq, public.chat_poll_closed(p.closed_at, p.closes_at) as closed
+    from public.polls p join public.messages m on m.id = p.message_id where p.conversation_id = :'pa';
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select public.leave_conversation(:'pa');
+reset role;
+select t.ok(not exists (select 1 from public.poll_votes v join public.polls p on p.id = v.poll_id where p.conversation_id = :'pa' and v.user_id = :'plm'::uuid),
+            'leaving drops my votes in that group''s polls — the closed ones too');
+select t.ok((select array_agg(votes order by idx) = '{1,0,1}' from public.poll_options where poll_id = :p6) and t.counts_ok(:p6) and t.counts_ok(:p1) and t.counts_ok(:p3),
+            'and the counts follow');
+select t.ok(exists (select 1 from public.poll_votes where poll_id = :p7 and user_id = :'plm'::uuid), 'but not my votes in my other groups');
+select t.ok((select bool_and(p.signal_due = not b.closed) and count(*) filter (where not b.closed) >= 2 and count(*) filter (where b.closed) >= 1
+               from public.polls p join t.seq_before b on b.id = p.id),
+            'leaving marks every open card of the group for a renumber ("X of Y voted" changed); closed ones stay as they are');
+select t.ok((select bool_and(m.seq = b.seq) from t.seq_before b join public.polls p on p.id = b.id join public.messages m on m.id = p.message_id),
+            '… sent by the tick: leaving touches no message (and takes no chat lock)');
+select t.ok((select not signal_due from public.polls where id = :p7), 'the cards of my other groups are left alone');
+begin;
+select set_config('request.jwt.claim.sub', :'pl5', true);
+set local role authenticated;
+select public.remove_group_member(:'pa', :'plm2');
+reset role;
+select t.ok((select bool_and(p.xmax = pg_current_xact_id()::xid) from public.polls p join t.seq_before b on b.id = p.id where not b.closed),
+            'a removal locks the group''s open polls before the votes go (as voting takes a poll before its counts) …');
+select t.ok((select xmax = pg_current_xact_id()::xid from public.polls where id = :p1) and (select xmax <> pg_current_xact_id()::xid from public.polls where id = :p5),
+            '… and the closed polls the person voted in, not the other closed ones');
+commit;
+select t.ok(not exists (select 1 from public.poll_votes v join public.polls p on p.id = v.poll_id where p.conversation_id = :'pa' and v.user_id = :'plm2'::uuid)
+            and (select array_agg(votes order by idx) = '{0,0,1}' from public.poll_options where poll_id = :p6), 'being removed drops them too');
+update public.polls set signal_at = now() - interval '61 seconds' where conversation_id = :'pa' and signal_at is not null;
+select public.push_tick();
+select t.ok((select bool_and(m.seq > b.seq) and bool_and(not p.signal_due)
+               from t.seq_before b join public.polls p on p.id = b.id join public.messages m on m.id = p.message_id where not b.closed),
+            'the next tick renumbers every open card once, also one never signalled before (phones re-read the counts)');
+select t.ok((select bool_and(m.seq = b.seq) from t.seq_before b join public.polls p on p.id = b.id join public.messages m on m.id = p.message_id where b.closed),
+            'and leaves the closed cards alone');
+set role supabase_auth_admin;
+delete from auth.users where id = :'plg';
+reset role;
+select t.ok(not exists (select 1 from public.poll_votes where user_id = :'plg'::uuid)
+            and (select bool_and(votes = 0) from public.poll_options where poll_id = :p6) and t.counts_ok(:p1),
+            'a removed account (a ban) loses its votes, and the counts follow (even when Supabase Auth deletes it)');
+select t.ok((select bool_and(p.signal_due) from public.polls p join t.seq_before b on b.id = p.id where not b.closed),
+            'and marks the open cards for a renumber too');
+drop table t.seq_before;
+select t.ok((select created_by is not null from public.polls where id = :p6), '(a poll outlives its voters)');
+
+-- deleting the poll's message deletes the poll ------------------------------------------------------------
+-- (what the message and the group log look like when a poll goes: the poll must go first, before the
+-- message is touched and before a leader's delete is logged — the group's row comes last)
+create table t.poll_gone_seen (msg_deleted boolean, msg_locked boolean, logged boolean);
+create function t.poll_gone() returns trigger language plpgsql as $$
+begin
+  insert into t.poll_gone_seen
+  select m.deleted_at is not null, m.xmax = pg_current_xact_id()::xid,
+         exists (select 1 from public.group_log g where g.conversation_id = m.conversation_id and g.action = 'delete' and g.created_at = now())
+    from public.messages m where m.id = old.message_id;
+  return old;
+end $$;
+create trigger t_poll_gone before delete on public.polls for each row execute function t.poll_gone();
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select public.vote_poll(:p7, '{0}', false);
+select public.delete_message(:pm7);
+select t.ok((select deleted_at is not null and body is null and card_kind is null and card_id is null from public.get_messages(:'pp') where id = :pm7),
+            'a deleted poll message carries no card');
+reset role;
+select t.ok(not exists (select 1 from public.polls where id = :p7) and not exists (select 1 from public.poll_options where poll_id = :p7)
+            and not exists (select 1 from public.poll_votes where poll_id = :p7), 'and its poll, choices and votes are gone');
+select t.ok((select count(*) = 1 and bool_and(not msg_deleted and not msg_locked) from t.poll_gone_seen),
+            'the poll goes before its message is touched (voting, closing and the tick take a poll, then its message)');
+select set_config('request.jwt.claim.sub', :'plm', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.poll_results(%s)', :p7)) = 'That poll is gone|22023', 'asking for it says so');
+reset role;
+-- deleting your own poll message needs what starting a poll needs today (it wipes everyone's votes)
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.cp(:'pa', 'R4 poll', p_closes => null) as pmr \gset
+select t.cp(:'pp', 'Leader poll', p_closes => null) as pml \gset
+select public.send_message(:'pa', 'just a message') as pmt \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.set_group_role(:'pa', :'pl4', 'member');
+select public.set_group_role(:'pp', :'pl4', 'member');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(t.err(format('select public.delete_message(%s)', :pmr)) = 'Only R5/R4 can delete polls|42501', 'an R4 who lost the rank cannot delete their poll (and wipe its votes)');
+select t.ok(t.err(format('select public.delete_message(%s)', :pml)) = 'Only the group''s owner or leaders can delete polls|42501',
+            'nor a leader who lost the rank in an ordinary group');
+select t.ok(t.err(format('select public.delete_message(%s)', :pmt)) = 'no error', 'other messages: deleting your own is as before');
+select public.leave_conversation(:'pp');
+select t.ok(t.err(format('select public.delete_message(%s)', :pml)) = 'Only the group''s owner or leaders can delete polls|42501',
+            'nor someone who left the group');
+reset role;
+select t.ok((select count(*) = 2 from public.polls where message_id in (:pmr, :pml))
+            and (select bool_and(deleted_at is null and card_kind = 'poll') from public.messages where id in (:pmr, :pml)), 'both polls are still there');
+select count(*) as gl0 from public.group_log where conversation_id = :'pa' and action = 'delete' \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select public.delete_message(%s)', :pmr)) = 'no error' and t.err(format('select public.delete_message(%s)', :pml)) = 'no error',
+            'the R5 / owner still deletes them (a lower rank''s message, as before)');
+reset role;
+select t.ok(not exists (select 1 from public.polls where message_id in (:pmr, :pml))
+            and (select count(*) = :gl0 + 1 from public.group_log where conversation_id = :'pa' and action = 'delete' and target = :'pl4'::uuid and detail = '📊 R4 poll'),
+            'the polls are gone, and the group log has its line (written after the delete)');
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select public.add_group_members(:'pp', array[:'pl4'::uuid]);
+select public.set_group_role(:'pp', :'pl4', 'leader');
+select public.set_group_role(:'pa', :'pl4', 'leader');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.cp(:'pa', 'R4 poll again', p_closes => null) as pmr2 \gset
+select t.ok(t.err(format('select public.delete_message(%s)', :pmr2)) = 'no error', 'an R4 deletes their own poll');
+reset role;
+select t.ok(not exists (select 1 from public.polls where message_id = :pmr2), '(and it is gone)');
+select t.ok((select count(*) = 4 and bool_and(not msg_deleted and not msg_locked and not logged) from t.poll_gone_seen),
+            'every time: the poll first, then the message, and a leader''s log line last (the order leaving takes them in)');
+drop trigger t_poll_gone on public.polls;
+drop function t.poll_gone();
+drop table t.poll_gone_seen;
+
+-- "Use this time" -----------------------------------------------------------------------------------------
+-- (an event every 2 days whose next start is the day after tomorrow at 19:00 UTC; the phone is in Berlin:
+-- the maths must be in UTC whatever the session's time zone)
+set timezone = 'Europe/Berlin';
+select date_trunc('day', now() at time zone 'UTC') at time zone 'UTC' as d0 \gset
+update public.chat_events set first_at = :'d0'::timestamptz - interval '20 days' + interval '19 hours', every_s = 172800, extra_s = '{}', duration_s = 1800
+ where id = :pev;
+select public.chat_event_next(first_at, every_s, '{}', duration_s, until_at, now()) as evnext from public.chat_events where id = :pev \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'Bear Trap 1 time', '[{"utc_min": 720}, {"utc_min": 1170, "dow": 2}, {"utc_min": 1140}]', p_event => :pev) as pm8 \gset
+select t.pid(:pm8) as p8 \gset
+select t.cp(:'pa', 'Bear Trap 1 time, no event', '[{"utc_min": 720}, {"utc_min": 1140}]') as pm9 \gset
+select t.pid(:pm9) as p9 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'plm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p8)) = 'That poll is gone|22023', 'someone removed from the group cannot');
+reset role;
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p8)) = 'Close the poll first|22023', 'an open poll: close it first');
+select public.close_poll(:p8);
+select public.close_poll(:p9);
+select t.ok(t.err(format('select public.use_poll_time(%s, 5)', :p8)) = 'Pick one of the poll''s answers|22023', 'a choice the poll does not have');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p3)) = 'Only a time vote can set an event''s time|22023', 'a quick question cannot set a time');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p9)) = 'Pick the event to change|22023', 'a poll for no event needs the event');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0, %s)', :p9, :pev2)) = 'That event is gone|22023', 'an event of another group');
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', 999999999)) = 'That poll is gone|22023', 'a poll that does not exist');
+reset role;
+-- a member: the events wording (it is an event change)
+insert into public.conversation_members (conversation_id, user_id) values (:'pa', :'plx');
+select set_config('request.jwt.claim.sub', :'plx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0)', :p8)) = 'Only R5/R4 can set events|42501', 'a member of an alliance: the events wording');
+reset role;
+delete from public.conversation_members where conversation_id = :'pa' and user_id = :'plx';
+select count(*) as glog0 from public.group_log where conversation_id = :'pa' and action = 'event' \gset
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(public.use_poll_time(:p8, 0) = :pev, 'an R4 uses 12:00 UTC for the poll''s own event');
+reset role;
+select t.ok((select first_at = date_trunc('day', :'evnext'::timestamptz at time zone 'UTC') at time zone 'UTC' + interval '12 hours'
+                    and every_s = 172800 and extra_s = '{}' and duration_s = 1800 and title = 'Bear Trap 1' and updated_by = :'pl4'::uuid
+             from public.chat_events where id = :pev),
+            'the event keeps its day (the UTC day of its next start) and repeat; only the time of day changes (in UTC, in a Berlin session)');
+select t.ok((select count(*) = :glog0 + 1 from public.group_log where conversation_id = :'pa' and action = 'event' and detail like 'Changed: Bear Trap 1 · % 12:00 UTC'),
+            'it goes through save_event: one "Changed" line in the group log');
+select t.ok((select event_id = :pev from public.polls where id = :p8), 'the poll remembers the event');
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(public.use_poll_time(:p8, 0) = :pev, 'the same time again …');
+reset role;
+select t.ok((select count(*) = :glog0 + 1 from public.group_log where conversation_id = :'pa' and action = 'event'), '… changes nothing and logs nothing');
+-- a Joe-like event: the extra start moves with it; choosing via another poll and an explicit event
+update public.chat_events set first_at = :'d0'::timestamptz - interval '20 days' + interval '2 hours', every_s = 1209600, extra_s = '{172800}', duration_s = 2400
+ where id = :pev;
+select public.chat_event_next(first_at, every_s, '{}', duration_s, until_at, now()) as evnext2 from public.chat_events where id = :pev \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(public.use_poll_time(:p9, 1, :pev) = :pev, 'the R5 uses 19:00 UTC from a poll that was for no event, naming the event');
+reset role;
+select t.ok((select first_at = date_trunc('day', :'evnext2'::timestamptz at time zone 'UTC') at time zone 'UTC' + interval '19 hours'
+                    and every_s = 1209600 and extra_s = '{172800}' and duration_s = 2400 from public.chat_events where id = :pev),
+            'a repeat with an "again 2 days later" keeps both, and the next main start''s day');
+select t.ok((select event_id = :pev from public.polls where id = :p9), 'that poll now remembers the event too');
+-- an event already at the chosen time: nothing changes and nothing is logged — so a vote for another
+-- event keeps its own (no silent relink); a vote for no event takes it on
+insert into public.chat_events (conversation_id, kind, title, first_at, every_s)
+values (:'pa', 'bear2', 'Bear Trap 2', :'d0'::timestamptz - interval '20 days' + interval '12 hours', 172800) returning id as pev3 \gset
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.cp(:'pa', 'No event yet', '[{"utc_min": 720}, {"utc_min": 1140}]') as pm10 \gset
+select t.pid(:pm10) as p10 \gset
+select public.close_poll(:p10);
+reset role;
+select count(*) as glog2 from public.group_log where conversation_id = :'pa' and action = 'event' \gset
+select first_at as e3first from public.chat_events where id = :pev3 \gset
+select set_config('request.jwt.claim.sub', :'pl4', false);
+set role authenticated;
+select t.ok(public.use_poll_time(:p8, 0, :pev3) = :pev3, 'a vote for one event, used for another already at 12:00 UTC …');
+select t.ok(public.use_poll_time(:p10, 0, :pev3) = :pev3, 'a vote for no event, used for that one too');
+reset role;
+select t.ok((select event_id = :pev from public.polls where id = :p8), '… keeps its own event (no silent relink)');
+begin;
+select set_config('request.jwt.claim.sub', :'pl4', true);
+set local role authenticated;
+select public.use_poll_time(:p8, 0, :pev3);
+reset role;
+select t.ok((select xmax = pg_current_xact_id()::xid from public.polls where id = :p8),
+            '"use this time" holds the poll''s row (taken before save_event locks the group''s: the order leaving takes them in)');
+commit;
+select t.ok((select event_id = :pev3 from public.polls where id = :p10), 'the vote for no event takes it on');
+select t.ok((select first_at = :'e3first'::timestamptz from public.chat_events where id = :pev3)
+            and (select count(*) = :glog2 from public.group_log where conversation_id = :'pa' and action = 'event'), 'and the event and the group log are untouched');
+delete from public.chat_events where id = :pev3;
+-- an event that is over; a time that would end a series (after its last start)
+insert into public.chat_events (conversation_id, title, first_at, duration_s) values (:'pa', 'Over', now() - interval '3 hours', 1800) returning id as pov \gset
+insert into public.chat_events (conversation_id, title, first_at, every_s) values (:'pa', 'Last one soon', :'d0'::timestamptz - interval '5 days' + interval '19 hours', 86400)
+returning id as plt \gset
+update public.chat_events set until_at = public.chat_event_next(first_at, every_s, '{}', duration_s, null, now()) where id = :plt;
+select set_config('request.jwt.claim.sub', :'pl5', false);
+set role authenticated;
+select t.ok(t.err(format('select public.use_poll_time(%s, 0, %s)', :p9, :pov)) = 'That event is over — make a new one instead|22023', 'an event that is over');
+select t.ok(t.err(format('select public.use_poll_time(%s, 2, %s)', :p8, :plt)) = 'That would end the event — change its day in the event editor|22023',
+            'a later time on the day of a series'' last start would end it: refused');
+reset role;
+reset timezone;
+delete from public.chat_events where id in (:pov, :plt);
+delete from public.chat_events where id = :pev;
+select t.ok((select event_id is null from public.polls where id = :p8), 'removing the event unlinks the poll (it stays)');
+
+-- structure and privileges ---------------------------------------------------------------------------
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.create_poll(uuid,text,text,jsonb,boolean,integer,timestamptz,bigint)', 'public.vote_poll(bigint,integer[],boolean)',
+                    'public.poll_results(bigint)', 'public.close_poll(bigint)', 'public.use_poll_time(bigint,integer,bigint)']) f;
+select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute')
+            and not has_function_privilege('public', f, 'execute'), 'members and visitors cannot call ' || f)
+  from unnest(array['public.chat_poll_text(text)', 'public.chat_poll_closed(timestamptz,timestamptz)', 'public.chat_poll_signal(bigint,boolean)',
+                    'public.chat_poll_count()', 'public.push_tick()']) f;
+select t.ok(has_function_privilege('service_role', f, 'execute'), 'the server key can still call ' || f)
+  from unnest(array['public.push_tick()', 'public.push_prune()', 'public.push_claim(text,integer)', 'public.push_settle(text,jsonb)',
+                    'public.push_kick()', 'public.push_bad_token(integer)', 'public.push_vapid_get()', 'public.push_vapid_init(smallint,text,text)']) f;
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('create_poll', 'vote_poll', 'poll_results', 'close_poll', 'use_poll_time', 'chat_poll_text', 'chat_poll_closed',
+                   'chat_poll_signal', 'chat_poll_count', 'push_tick', 'chat_after_member_removed', 'chat_soft_delete', 'chat_bump_seq', 'chat_decorate');
+select t.ok(prosecdef, 'security definer: ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('create_poll', 'vote_poll', 'poll_results', 'close_poll', 'use_poll_time', 'chat_poll_signal', 'chat_poll_count');
+select t.ok((select relrowsecurity from pg_class where oid = ('public.' || tb)::regclass), 'row level security is on for ' || tb)
+  from unnest(array['polls', 'poll_options', 'poll_votes']) tb;
+select t.ok(not has_table_privilege(r, 'public.' || tb, p), r || ' cannot ' || p || ' ' || tb)
+  from unnest(array['polls', 'poll_options', 'poll_votes']) tb, unnest(array['anon', 'authenticated']) r, unnest(array['select', 'insert', 'update', 'delete']) p;
+select t.ok(not has_sequence_privilege('authenticated', pg_get_serial_sequence('public.polls', 'id'), 'usage'), 'nor use the poll id numbers');
+select t.ok((select count(*) = 0 from pg_policy where polrelid in ('public.polls'::regclass, 'public.poll_options'::regclass, 'public.poll_votes'::regclass)),
+            'no row policies: everything goes through the functions');
+-- the change-number rule knows about cards: clearing a card renumbers the message even when the sender
+-- goes in the same update (only "the sender alone went" is skipped, as before)
+insert into public.messages (conversation_id, sender_id, body, card_kind, card_id) values (:'pa', :'pl5', '📊 x', 'poll', 999999) returning id as cm1 \gset
+select seq as cms from public.messages where id = :cm1 \gset
+update public.messages set sender_id = null, card_kind = null, card_id = null where id = :cm1;
+select t.ok((select seq > :cms from public.messages where id = :cm1), 'a card change renumbers the message (phones see it)');
+select seq as cms2 from public.messages where id = :cm1 \gset
+update public.messages set sender_id = :'pl4' where id = :cm1;
+select t.ok((select seq = :cms2 from public.messages where id = :cm1), 'the sender alone changing still renumbers nothing');
+delete from public.messages where id = :cm1;
+select t.raises($$insert into public.poll_votes (poll_id, user_id, picks, cant) select p.id, pr.id, '{0}', true from public.polls p, public.profiles pr limit 1$$,
+                'poll_votes_cant_check', 'the table refuses a vote with ticks and "can''t make any"');
+select t.raises($$insert into public.poll_options (poll_id, idx, label, utc_min) select p.id, 9, 'x', 60 from public.polls p limit 1$$,
+                'poll_options_shape_check', 'and a choice that is both a text and a time');
+select t.raises($$insert into public.poll_options (poll_id, idx, utc_min) select p.id, 9, 62 from public.polls p limit 1$$,
+                'poll_options_utc_min_check', 'and a time off the 5-minute steps');
+
 \echo '# privileges and live updates'
 select t.ok(not has_function_privilege('anon', 'public.send_message(uuid,text,text,text,text,bigint,uuid)', 'execute'), 'anon cannot call send_message');
 select t.ok(not has_function_privilege('anon', 'public.get_message_changes(uuid,bigint,integer)', 'execute'), 'anon cannot read changes');
@@ -3411,5 +4217,1417 @@ select t.ok((select bool_and(relrowsecurity) from pg_class where relnamespace = 
 select t.ok((select count(*) from pg_proc where pronamespace = 'public'::regnamespace and prosecdef
               and not coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false)) = 0,
             'every security definer function pins an empty search_path');
+
+
+-- Gift codes (Wave 4 step 5) ------------------------------------------------------------------------
+-- supabase/migrations/20261216000000_chat_gift_codes.sql: share_gift_code, mark_gift_code,
+-- gift_code_status, my_gift_codes, my_conversations.gift_pending, and the clean-ups.
+\echo '# wave 4, step 5: gift codes'
+\set gf5  '00000000-0000-4000-8000-0000000006a1'
+\set gf4  '00000000-0000-4000-8000-0000000006a2'
+\set gfm  '00000000-0000-4000-8000-0000000006a3'
+\set gfm2 '00000000-0000-4000-8000-0000000006a4'
+\set gfx  '00000000-0000-4000-8000-0000000006a5'
+\set gfw  '00000000-0000-4000-8000-0000000006a6'
+\set gfb  '00000000-0000-4000-8000-0000000006a7'
+\set gfl  '00000000-0000-4000-8000-0000000006a8'
+insert into public.invites (code) values ('GIFT0A01'), ('GIFT0B01'), ('GIFT0C01'), ('GIFT0D01'), ('GIFT0E01'), ('GIFT0F01'), ('GIFT0G01'), ('GIFT0H01');
+set role supabase_auth_admin;
+select t.signup(:'gf5', 'g_owner', 'GIFT0A01', 'Gus');
+select t.signup(:'gf4', 'g_lead', 'GIFT0B01', 'Fay');
+select t.signup(:'gfm', 'g_mem', 'GIFT0C01', 'Mo');
+select t.signup(:'gfm2', 'g_mem2', 'GIFT0D01');                    -- no display name: the sign-in name is shown
+select t.signup(:'gfx', 'g_out', 'GIFT0E01', 'Xia');
+select t.signup(:'gfw', 'g_wait', 'GIFT0F01', 'Wyn');
+select t.signup(:'gfb', 'g_ban', 'GIFT0G01', 'Bo');
+select t.signup(:'gfl', 'g_late', 'GIFT0H01', 'Lee');
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'gf5'::uuid, f), greatest(:'gf5'::uuid, f), :'gf5', 'accepted'
+  from unnest(array[:'gf4'::uuid, :'gfm'::uuid, :'gfm2'::uuid, :'gfb'::uuid, :'gfl'::uuid]) f;
+
+-- helpers: share a code as whoever is signed in, the code of a message, my gift_pending in a chat
+create function t.gs(p_conv uuid, p_code text default 'WOS2024', p_ends date default null, p_note text default null)
+returns bigint language sql as $$
+  select public.share_gift_code(p_conv, p_code, p_ends, p_note);
+$$;
+create function t.gid(p_msg bigint) returns bigint language sql security definer set search_path = '' as $$
+  select m.card_id from public.messages m where m.id = p_msg;
+$$;
+create function t.gp(p_conv uuid) returns int language sql as $$
+  select c.gift_pending from public.my_conversations() c where c.id = p_conv;
+$$;
+grant execute on function t.gs(uuid, text, date, text), t.gid(bigint), t.gp(uuid) to authenticated;
+
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.create_group('Gift alliance', array[:'gf4'::uuid, :'gfm'::uuid, :'gfm2'::uuid, :'gfb'::uuid]) as ga \gset
+select public.create_group('Gift plain', array[:'gf4'::uuid, :'gfm'::uuid]) as gpl \gset
+select public.set_group_role(:'ga', :'gf4', 'leader');
+select public.set_group_role(:'gpl', :'gf4', 'leader');
+select public.start_dm(:'gfm') as gdm \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'GFT' where id = :'ga';
+update public.profiles set pending = true where id = :'gfw';
+select (now() at time zone 'UTC')::date as gtoday \gset
+
+-- shapes ----------------------------------------------------------------------------------------------
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.gift_codes'::regclass and attnum > 0 and not attisdropped)
+              = 'id bigint, conversation_id uuid, message_id bigint, code text, ends_on date, ended_at timestamp with time zone, note text, posted_by uuid, posted_at timestamp with time zone',
+            'gift_codes has the planned columns, in order');
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.gift_marks'::regclass and attnum > 0 and not attisdropped)
+              = 'code_id bigint, user_id uuid, status text, reason text, marked_at timestamp with time zone',
+            'gift_marks has the planned columns, in order');
+select t.ok(pg_get_function_result('public.gift_code_status(bigint[])'::regprocedure)
+              = 'TABLE(code_id bigint, code text, ends_on date, ended boolean, posted_at timestamp with time zone, got integer, failed_expired integer, failed_not_found integer, failed_limit integer, mine text, mine_reason text, note text, failed_other integer, failed_had_it integer, failed_since_got integer, can_end boolean, seq bigint)',
+            'gift_code_status: the planned columns, then the note, the advice inputs, can_end and seq');
+select t.ok(pg_get_function_result('public.my_gift_codes()'::regprocedure)
+              = 'TABLE(code_id bigint, conversation_id uuid, group_name text, is_alliance boolean, alliance_tag text, message_id bigint, code text, ends_on date, ended boolean, posted_at timestamp with time zone, note text, posted_by_name text, got integer, failed_expired integer, failed_not_found integer, failed_limit integer, failed_other integer, failed_had_it integer, failed_since_got integer, mine text, mine_reason text, can_end boolean, pending boolean)',
+            'my_gift_codes: the code, its group, the same numbers, and pending');
+select t.ok(pg_get_function_result('public.share_gift_code(uuid,text,date,text)'::regprocedure) = 'bigint'
+            and pg_get_function_result('public.mark_gift_code(bigint,text,text)'::regprocedure) = 'void',
+            'share_gift_code returns the message id; mark_gift_code nothing');
+select t.ok(pg_get_function_result('public.my_conversations()'::regprocedure) like '%, last_announced_at timestamp with time zone, gift_pending integer)',
+            'the chats list ends with gift_pending');
+select t.ok((select not convalidated and pg_get_constraintdef(oid) like '%poll%gift%' from pg_constraint where conname = 'messages_card_kind_check'),
+            'the card check allows poll and gift and is still NOT VALID (no table scan, no long lock) …');
+select t.raises($$insert into public.messages (conversation_id, sender_id, body, card_kind) select c.id, null, 'x', 'quiz' from public.conversations c limit 1$$,
+                'messages_card_kind_check', '… and still refuses an unknown card on new rows');
+select t.ok((select count(*) = 4 from pg_indexes where schemaname = 'public' and indexname in
+              ('gift_codes_conversation_idx', 'gift_codes_message_idx', 'gift_codes_posted_by_idx', 'gift_marks_user_idx')),
+            'the gift-code indexes exist');
+
+-- who may share one -----------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'ga', 'WoS2024xMas') as gm1 \gset
+select t.gid(:gm1) as g1 \gset
+reset role;
+select t.ok((select m.card_kind = 'gift' and m.card_id = :g1 and m.body = '🎁 WoS2024xMas' and m.sender_id = :'gf5'::uuid and m.announced_at is null
+             from public.messages m where m.id = :gm1),
+            'the R5 shares a code: one chat message with a gift card, its text "🎁 " and the code (kept exactly as typed)');
+select t.ok((select g.message_id = :gm1 and g.code = 'WoS2024xMas' and g.posted_by = :'gf5'::uuid and g.conversation_id = :'ga'::uuid
+                    and g.ends_on is null and g.note is null and g.ended_at is null
+             from public.gift_codes g where g.id = :g1), 'the code row points back at its message');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select last_preview = '🎁 WoS2024xMas' from public.my_conversations() where id = :'ga'::uuid), 'the chats list shows it as its text');
+select t.ok((select card_kind = 'gift' and card_id = :g1 from public.get_messages(:'ga') where id = :gm1), 'get_messages carries the card');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'MEMBER01')) = 'no error', 'any member of an alliance shares one');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'MEMBER01')) = 'no error', 'and any member of an ordinary group');
+select t.ok(t.err(format('select t.gs(%L)', :'gdm')) = 'Gift codes are only for groups|22023', 'not in a one-to-one chat');
+reset role;
+select xmax::text as gx0 from public.conversations where id = :'ga' \gset
+select set_config('request.jwt.claim.sub', :'gfx', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L)', :'ga')) = 'You are not in this chat|42501', 'an outsider cannot share one');
+select t.ok(t.err(format('select t.gs(%L)', gen_random_uuid())) = 'You are not in this chat|42501', 'nor in a chat that does not exist');
+reset role;
+-- (a lock taken and then dropped by the error still leaves its transaction id in the row's xmax)
+select t.ok((select xmax::text = :'gx0' from public.conversations where id = :'ga'),
+            'the outsider''s try took no lock on the group''s row: membership is checked before the lock');
+-- lock order (the coordinator's deadlock check): sharing takes the chat's change-number lock BEFORE the
+-- group's row, as send_message does (it inserts the message, whose trigger takes the change-number lock,
+-- then updates the group's row); 'ended' takes the code's message row, then the change-number lock, then
+-- the code row, as a message delete does. Read from the function text here; shown with a second
+-- connection below when the server has dblink.
+select t.ok((select position('chat:seq' in d) > 0 and position('chat:seq' in d) < position('for no key update' in d)
+             from pg_get_functiondef('public.share_gift_code(uuid,text,date,text)'::regprocedure) d),
+            'share_gift_code: the change-number lock comes before the group''s row lock');
+select t.ok((select position('for no key update' in d) > 0 and position('for no key update' in d) < position('chat:seq' in d)
+                    and position('chat:seq' in d) < position('update public.gift_codes' in d)
+             from pg_get_functiondef('public.mark_gift_code(bigint,text,text)'::regprocedure) d),
+            'mark_gift_code ''ended'': the message row, then the change-number lock, then the code row');
+select exists (select 1 from pg_available_extensions where name = 'dblink') as gdbl \gset
+\if :gdbl
+create schema t_dbl;
+create extension dblink schema t_dbl;
+-- a second connection signed in as p_uid; its backend pid (null when it cannot connect)
+create function t.dbl_open(p_name text, p_uid uuid) returns int language plpgsql as $$
+declare v_pid int;
+begin
+  perform t_dbl.dblink_connect(p_name, format('dbname=%s port=%s host=%s user=%s', current_database(), current_setting('port'),
+                                              split_part(current_setting('unix_socket_directories'), ',', 1), current_user));
+  perform t_dbl.dblink_exec(p_name, format('set request.jwt.claim.sub = %L', p_uid));
+  perform t_dbl.dblink_exec(p_name, 'set role authenticated');
+  select x.pid into v_pid from t_dbl.dblink(p_name, 'select pg_backend_pid()') as x(pid int);
+  return v_pid;
+exception when others then
+  raise notice 'no second connection: %', sqlerrm;
+  return null;
+end $$;
+-- true once that connection is waiting for a lock (up to 10 s)
+create function t.dbl_waits(p_pid int) returns boolean language plpgsql as $$
+begin
+  for i in 1..1000 loop
+    if exists (select 1 from pg_locks where pid = p_pid and not granted) then return true; end if;
+    perform pg_sleep(0.01);
+  end loop;
+  return false;
+end $$;
+select coalesce(t.dbl_open('gsh', :'gf5'), 0) as gshpid \gset
+select (:gshpid > 0) as gdblok \gset
+\if :gdblok
+-- sharing: the other connection waits for the change-number lock while holding nothing else
+begin;
+select pg_advisory_xact_lock(hashtext('chat:seq:' || :'ga'));
+select t_dbl.dblink_send_query('gsh', format('select public.share_gift_code(%L, %L)', :'ga', 'LOCKORD1'));
+select t.ok(t.dbl_waits(:gshpid), '(a share waits while the chat''s change-number lock is held elsewhere …)');
+select t.ok(t.err(format('select 1 from public.conversations where id = %L for no key update nowait', :'ga')) = 'no error',
+            '… without having locked the group''s row first: a message being sent (change-number lock, then the row) cannot deadlock with it');
+commit;
+select r.id as glomsg from t_dbl.dblink_get_result('gsh') as r(id bigint) \gset
+select count(*) from t_dbl.dblink_get_result('gsh') as r(id bigint);
+select t.gid(:glomsg) as glo \gset
+select t.ok((select code = 'LOCKORD1' from public.gift_codes where id = :glo), '(and then the code is shared)');
+-- 'ended': the message row, then the change-number lock — the code row is still free while it waits
+begin;
+select pg_advisory_xact_lock(hashtext('chat:seq:' || :'ga'));
+select t_dbl.dblink_send_query('gsh', format('select public.mark_gift_code(%s, %L)', :glo, 'ended'));
+select t.ok(t.dbl_waits(:gshpid), '(ending a code waits while the chat''s change-number lock is held elsewhere …)');
+select t.ok(t.err(format('select 1 from public.messages where id = %s for no key update nowait', :glomsg)) like '%|55P03',
+            '… holding its message row …');
+select t.ok(t.err(format('select 1 from public.gift_codes where id = %s for no key update nowait', :glo)) = 'no error',
+            '… but not yet the code row: message row, change-number lock, code row — a message delete''s order');
+commit;
+select count(*) from t_dbl.dblink_get_result('gsh') as r(x text);
+select count(*) from t_dbl.dblink_get_result('gsh') as r(x text);
+select t.ok((select ended_at is not null from public.gift_codes where id = :glo), '(and then the code is ended)');
+select t_dbl.dblink_disconnect('gsh');
+\else
+\echo '(lock order with a second connection skipped: dblink could not connect)'
+\endif
+drop function t.dbl_open(text, uuid), t.dbl_waits(int);
+drop extension dblink;
+drop schema t_dbl;
+\else
+\echo '(lock order with a second connection skipped: no dblink on this server)'
+\endif
+select set_config('request.jwt.claim.sub', :'gfw', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L)', :'ga')) like 'Waiting for an R5/R4%', 'a waiting account is refused');
+reset role;
+set role anon;
+select t.raises(format('select public.share_gift_code(%L, ''ABCD'')', :'ga'), 'permission denied', 'signed-out visitors cannot share codes');
+select t.raises(format('select public.mark_gift_code(%s, ''got'')', :g1), 'permission denied', 'or mark them');
+select t.raises(format('select * from public.gift_code_status(array[%s]::bigint[])', :g1), 'permission denied', 'or read them');
+select t.raises('select * from public.my_gift_codes()', 'permission denied', 'or list them');
+reset role;
+-- a leaders-only chat: only the owner/R5 and leaders/R4 write there — and their code is an announcement
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.set_who_can_write(:'ga', true);
+select public.set_who_can_write(:'gpl', true);
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'QUIET001')) = 'Only R5/R4 can write here|42501', 'a member of a leaders-only alliance: refused (R5/R4 wording)');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'QUIET001')) = 'Only the owner and leaders can write here|42501', 'and of a leaders-only ordinary group (owner/leaders wording)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gs(:'ga', 'LEADONLY1') as gmq \gset
+reset role;
+select t.ok((select announced_at is not null and announced_by = :'gf4'::uuid from public.messages where id = :gmq), 'an R4''s code in a leaders-only chat is an announcement');
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.set_who_can_write(:'ga', false);
+select public.set_who_can_write(:'gpl', false);
+reset role;
+
+-- what is checked --------------------------------------------------------------------------------------
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', c)) = 'Type the gift code|22023', 'no code: ' || coalesce(quote_literal(c), 'null'))
+  from unnest(array['', '   ', E'\t\n', null]) c;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', c)) = 'A gift code is 4 to 24 letters and numbers (no spaces)|22023', 'refused code: ' || replace(quote_literal(c), chr(10), '\n'))
+  from unnest(array['abc', repeat('A', 25), 'AB CD', 'ABCD!', 'ÄBCD1', 'WOS-2024', 'AB' || chr(8203) || 'CD', '１２３４', 'abc' || chr(10) || 'def']) c;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'Ab12')) = 'no error' and t.err(format('select t.gs(%L, %L)', :'gpl', repeat('Z', 24))) = 'no error',
+            '4 and 24 characters are fine');
+select t.gs(:'gpl', E'  Frost2025 \n') as gmt \gset
+reset role;
+select t.ok((select code = 'Frost2025' and body = '🎁 Frost2025' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmt),
+            'white space around the code is dropped; nothing else changes');
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0001', (:'gtoday'::date - 1)::text)) = 'Pick an end date from today to 60 days ahead|22023', 'an end date yesterday (UTC)');
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0002', (:'gtoday'::date + 61)::text)) = 'Pick an end date from today to 60 days ahead|22023', 'an end date 61 days ahead');
+reset role;
+-- (today and +60 are UTC days, whatever the session's time zone: one far east, one far west, so the
+-- local day differs from the UTC day in at least one of them at any hour)
+set timezone = 'Pacific/Kiritimati';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0003', :'gtoday')) = 'no error'
+            and t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0004', (:'gtoday'::date + 60)::text)) = 'no error', 'today and 60 days ahead (UTC) are fine, far east');
+reset role;
+set timezone = 'Pacific/Pago_Pago';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0005', :'gtoday')) = 'no error'
+            and t.err(format('select t.gs(%L, %L, %L)', :'gpl', 'DATE0006', (:'gtoday'::date + 60)::text)) = 'no error', '… and far west');
+reset role;
+reset timezone;
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L, null, %L)', :'gpl', 'NOTE0001', repeat('n', 141))) = 'Notes can be up to 140 characters|22001', 'a 141-character note');
+select t.ok(t.err(format('select t.gs(%L, %L, null, %L)', :'gpl', 'NOTE0002', repeat('n', 140) || chr(8203))) = 'no error', '140 is fine (invisible characters do not count)');
+select t.gs(:'gpl', 'NOTE0003', null, ' Use  before' || chr(8238) || ' Friday ' || chr(8203)) as gmn \gset
+select t.gs(:'gpl', 'NOTE0004', :'gtoday', chr(8203) || chr(8238) || '  ') as gmn2 \gset
+reset role;
+select t.ok((select g.note = 'Use before Friday' and m.body = '🎁 NOTE0003 — Use before Friday' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmn),
+            'the note is cleaned like poll text and follows the code in the message text');
+select t.ok((select g.note is null and g.ends_on = :'gtoday'::date and m.body = '🎁 NOTE0004' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmn2),
+            'a note of only invisible characters is no note');
+
+-- the same code in the same group within 14 days ---------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WoS2024xMas')) = 'This code was already shared here|23505', 'someone else shares the same code in the group: refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', ' WoS2024xMas ')) = 'This code was already shared here|23505', '(white space around it does not make it new)');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'WoS2024xMas')) = 'no error', 'the same code in another group is fine');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WOS2024XMAS')) = 'This code was already shared here|23505', 'other capitals are the same code (compared as lower(code)): refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'wos2024xmas')) = 'This code was already shared here|23505', '(all small letters too)');
+select t.gs(:'ga', 'ABCD1234') as gmc1 \gset
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'abcd1234')) = 'This code was already shared here|23505', 'ABCD1234, then abcd1234: refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'abcd1234')) = 'no error', '(in another group it is fine)');
+reset role;
+select t.ok((select g.code = 'ABCD1234' and m.body = '🎁 ABCD1234' from public.gift_codes g join public.messages m on m.id = g.message_id where m.id = :gmc1),
+            'the stored code keeps its capitals exactly as typed');
+select t.ok((select count(*) = 1 from public.gift_codes where conversation_id = :'ga' and lower(code) = 'abcd1234'), '(and the refused one was not stored)');
+select t.ok((select code = 'abcd1234' from public.gift_codes where conversation_id = :'gpl' and lower(code) = 'abcd1234'), '(the other group''s keeps its small letters)');
+-- "ended" does not free a code (only deleting its message does: see below)
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(t.gid(t.gs(:'ga', 'EndFree1')), 'ended');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'ENDFREE1')) = 'This code was already shared here|23505', 'a code marked ended still blocks the same code for 14 days');
+reset role;
+update public.gift_codes set posted_at = now() - interval '14 days 1 minute' where id = :g1;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WoS2024xMas')) = 'no error', 'after 14 days it can be shared again');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'WoS2024xMas')) = 'This code was already shared here|23505', '(and then not again for 14 days)');
+reset role;
+update public.gift_codes set posted_at = now() where id = :g1;
+
+-- limits: 10 codes a day per person ------------------------------------------------------------------------
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok((select bool_and(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT0' || lpad(i::text, 2, '0'))) = 'no error') from generate_series(1, 9) i), 'nine codes');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT001')) = 'This code was already shared here|23505', 'a refused one …');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT010')) = 'no error', '… does not count: the 10th');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT011')) = 'Up to 10 gift codes a day — try again tomorrow|54000', 'an 11th in a day is refused');
+select t.ok(t.err(format('select t.gs(%L, %L)', :'ga', 'LIMIT005')) = 'This code was already shared here|23505', '(the other checks still come first)');
+reset role;
+select t.ok((select count(*) = 10 from public.action_log where action = 'gift' and user_id = :'gfm2'::uuid), 'exactly the ten shared ones were counted');
+delete from public.gift_codes where code like 'LIMIT0%';
+
+-- marking: my own state, no signal ----------------------------------------------------------------------------
+delete from public.action_log where action = 'gift_mark';
+select seq as gs0 from public.messages where id = :gm1 \gset
+select seq as gcs0, coalesce(msg_seq, 0) as gms0 from public.chat_signals where conversation_id = :'ga' \gset
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'no error', 'a member marks the code Redeemed');
+select t.ok((select got = 1 and mine = 'got' and mine_reason is null and failed_expired + failed_not_found + failed_limit + failed_other + failed_had_it = 0
+                    and failed_since_got = 0 and not ended and not can_end and code = 'WoS2024xMas' and note is null and seq = :gs0
+             from public.gift_code_status(array[:g1]::bigint[])), 'the numbers: worked for 1, mine is Redeemed; a member may not end it');
+select public.mark_gift_code(:g1, 'failed', 'expired');
+select t.ok((select got = 0 and failed_expired = 1 and mine = 'failed' and mine_reason = 'expired' from public.gift_code_status(array[:g1]::bigint[])),
+            'changed to Didn''t work · Expired');
+select public.mark_gift_code(:g1, 'failed', 'not_found');
+select t.ok((select failed_expired = 0 and failed_not_found = 1 and mine_reason = 'not_found' from public.gift_code_status(array[:g1]::bigint[])), 'another reason');
+select public.mark_gift_code(:g1, 'failed', 'limit');
+select t.ok((select failed_not_found = 0 and failed_limit = 1 and mine_reason = 'limit' from public.gift_code_status(array[:g1]::bigint[])), 'Limit reached');
+select public.mark_gift_code(:g1, 'failed');
+select t.ok((select failed_limit = 0 and failed_other = 1 and mine = 'failed' and mine_reason is null from public.gift_code_status(array[:g1]::bigint[])), 'Didn''t work with no reason');
+select public.mark_gift_code(:g1, 'failed', 'had_it');
+select t.ok((select failed_other = 0 and failed_had_it = 1 and failed_since_got = 0 and mine_reason = 'had_it' from public.gift_code_status(array[:g1]::bigint[])),
+            'Already had it: counted apart, never as the code failing');
+select public.mark_gift_code(:g1, 'hidden');
+select t.ok((select mine = 'hidden' and failed_had_it = 0 and got = 0 from public.gift_code_status(array[:g1]::bigint[])), 'hidden');
+select public.mark_gift_code(:g1, 'none');
+select t.ok((select mine is null and mine_reason is null from public.gift_code_status(array[:g1]::bigint[])), '"none" takes my mark back (Not done yet)');
+reset role;
+select t.ok((select count(*) = 0 from public.gift_marks where code_id = :g1 and user_id = :'gfm'::uuid), '(the row is gone)');
+select t.ok((select seq = :gs0 from public.messages where id = :gm1), 'no tap renumbered the message: no live signal');
+select t.ok((select seq = :gcs0 and coalesce(msg_seq, 0) = :gms0 from public.chat_signals where conversation_id = :'ga'), 'and the chat''s signal did not move');
+select count(*) as gal1 from public.action_log where action = 'gift_mark' and user_id = :'gfm'::uuid \gset
+select t.ok(:gal1 = 8, 'each of the eight changes counted once');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(:g1, 'none');
+select public.mark_gift_code(:g1, 'got');
+select public.mark_gift_code(:g1, 'got');
+reset role;
+select t.ok((select count(*) = :gal1 + 1 from public.action_log where action = 'gift_mark' and user_id = :'gfm'::uuid),
+            'an unchanged mark (and "none" with nothing marked) costs nothing');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, %L)', :g1, s)) = 'Pick what happened with the code|22023', 'a status refused: ' || coalesce(s, 'null'))
+  from unnest(array['nope', 'GOT', '', null]) s;
+select t.ok(t.err(format('select public.mark_gift_code(%s, %L, %L)', :g1, s, 'expired')) = 'A reason only goes with “Didn''t work”|22023', 'no reason with ' || s)
+  from unnest(array['got', 'hidden', 'none', 'ended']) s;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''failed'', %L)', :g1, r)) = 'Pick one of the reasons|22023', 'a reason refused: ' || r)
+  from unnest(array['nope', 'Expired', '']) r;
+select t.ok(t.err('select public.mark_gift_code(999999999, ''got'')') = 'That gift code is gone|22023', 'a code that does not exist');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'That gift code is gone|22023', 'an outsider cannot mark it');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :g1)) = 'That gift code is gone|22023', 'or end it');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = t.err('select public.mark_gift_code(999999999, ''got'')')
+            and t.err(format('select public.mark_gift_code(%s, ''hidden'')', :g1)) = t.err('select public.mark_gift_code(999999999, ''hidden'')'),
+            'another group''s code and a code that does not exist get the very same words and code: no telling which ids exist');
+reset role;
+-- the code is deleted between mark_gift_code's read and its insert (its message deleted at that moment):
+-- the friendly words, not a raw foreign-key error
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gid(t.gs(:'ga', 'RACE0001')) as grc \gset
+reset role;
+create function t.gift_vanish() returns trigger language plpgsql as $$
+begin
+  delete from public.gift_codes g where g.id = new.code_id;
+  return new;
+end $$;
+create trigger t_gift_vanish before insert on public.gift_marks for each row execute function t.gift_vanish();
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :grc)) = 'That gift code is gone|22023',
+            'a code deleted between the read and the insert: "That gift code is gone", not a raw foreign-key error');
+reset role;
+drop trigger t_gift_vanish on public.gift_marks;
+drop function t.gift_vanish();
+select t.ok(exists (select 1 from public.gift_codes where id = :grc) and not exists (select 1 from public.gift_marks where code_id = :grc),
+            '(the refused tap changed nothing)');
+-- 120 taps an hour
+insert into public.action_log (user_id, action) select :'gfm2', 'gift_mark' from generate_series(1, 120);
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'Up to 120 taps on gift codes an hour — try again later|54000', 'the 121st tap in an hour is refused');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''none'')', :g1)) = 'no error', '(taking back a mark I never made is no tap)');
+reset role;
+delete from public.action_log where action = 'gift_mark';
+
+-- "ended": the poster, R5/R4 in an alliance, the owner/leaders in an ordinary group ------------------------------
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.gs(:'ga', 'ENDA0001') as gme1 \gset
+select t.gid(:gme1) as ge1 \gset
+select t.gs(:'ga', 'ENDA0002') as gme2 \gset
+select t.gid(:gme2) as ge2 \gset
+select t.gs(:'gpl', 'ENDP0001') as gme3 \gset
+select t.gid(:gme3) as ge3 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'gpl', 'ENDP0002') as gme4 \gset
+select t.gid(:gme4) as ge4 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge1)) = 'Only the poster or R5/R4 can mark a code as ended|42501', 'another member of an alliance: R5/R4 wording');
+select t.ok((select not can_end from public.gift_code_status(array[:ge1]::bigint[])), '(and the card says so: can_end is false)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge4)) = 'Only the poster, the owner or leaders can mark a code as ended|42501', 'a member of an ordinary group: owner/leaders wording');
+select t.ok((select array_agg(can_end order by code_id) = '{t,t,t,f}' from public.gift_code_status(array[:ge1, :ge2, :ge3, :ge4]::bigint[])),
+            'the poster may end their own codes (in both kinds of group), not someone else''s');
+reset role;
+select seq as ges0 from public.messages where id = :gme1 \gset
+select coalesce(msg_seq, 0) as gems0 from public.chat_signals where conversation_id = :'ga' \gset
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge1)) = 'no error', 'the poster (a member) ends their own code');
+reset role;
+select t.ok((select ended_at is not null from public.gift_codes where id = :ge1), 'it is ended');
+select t.ok((select seq > :ges0 from public.messages where id = :gme1), 'and its message is renumbered (every phone re-reads that card) …');
+select t.ok((select coalesce(msg_seq, 0) = :gems0 from public.chat_signals where conversation_id = :'ga'), '… without touching the chats list (msg_seq stays)');
+select seq as ges1 from public.messages where id = :gme1 \gset
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge1)) = 'no error', 'ending it again is fine …');
+select t.ok((select ended and can_end from public.gift_code_status(array[:ge1]::bigint[])), '(the R5 sees it ended, and may end codes)');
+reset role;
+select t.ok((select seq = :ges1 from public.messages where id = :gme1), '… and renumbers nothing: once only');
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge2)) = 'no error', 'an R4 ends a member''s code');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge4)) = 'no error', 'a leader of an ordinary group ends the owner''s code');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''ended'')', :ge3)) = 'no error', 'the owner of an ordinary group ends a member''s code');
+select t.ok((select bool_and(ended) from public.gift_code_status(array[:ge1, :ge2, :ge3, :ge4]::bigint[])), 'all four ended');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :ge2)) = 'no error', 'people can still mark an ended code (it may have worked for them)');
+reset role;
+-- ended by its end date: the code still works on its last UTC day
+update public.gift_codes set ends_on = :'gtoday'::date where id = :g1;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select not ended and ends_on = :'gtoday'::date from public.gift_code_status(array[:g1]::bigint[])), 'an end date of today (UTC): not ended yet');
+reset role;
+update public.gift_codes set ends_on = :'gtoday'::date - 1 where id = :g1;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select ended from public.gift_code_status(array[:g1]::bigint[])), 'an end date that has passed: ended (worked out from the date)');
+reset role;
+update public.gift_codes set ends_on = null where id = :g1;
+
+-- the advice numbers: failures after the last "Redeemed" ---------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'ga', 'ADVICE01') as gma \gset
+select t.gid(:gma) as ga1 \gset
+reset role;
+insert into public.gift_marks (code_id, user_id, status, reason, marked_at) values
+  (:ga1, :'gf4', 'failed', 'not_found', now() - interval '50 minutes'),
+  (:ga1, :'gfm', 'failed', 'expired', now() - interval '40 minutes'),
+  (:ga1, :'gfm2', 'failed', 'had_it', now() - interval '30 minutes'),
+  (:ga1, :'gfb', 'failed', null, now() - interval '20 minutes');
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok((select got = 0 and failed_since_got = 3 and failed_not_found = 1 and failed_expired = 1 and failed_had_it = 1 and failed_other = 1
+             from public.gift_code_status(array[:ga1]::bigint[])), 'three failures and nobody redeemed it ("Already had it" is no failure)');
+select public.mark_gift_code(:ga1, 'got');
+select t.ok((select got = 1 and failed_since_got = 0 from public.gift_code_status(array[:ga1]::bigint[])), 'someone redeemed it after them: no failures since');
+reset role;
+update public.gift_marks set marked_at = now() + interval '1 minute' where code_id = :ga1 and user_id = :'gfb';
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok((select failed_since_got = 1 from public.gift_code_status(array[:ga1]::bigint[])), 'a failure after that counts again');
+reset role;
+
+-- reading: members only, up to 100, duplicates ignored ----------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gs(:'gpl', 'OTHER001') as gmo \gset
+select t.gid(:gmo) as go1 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.ok((select array_agg(code_id order by code_id) = array[:g1, :ga1]::bigint[] from public.gift_code_status(array[:go1, :g1, :ga1, :g1, null, 999999999]::bigint[])),
+            'only codes of my groups come back, once each (another group''s, a missing one and nulls are left out)');
+select t.ok((select count(*) = 0 from public.gift_code_status(null)) and (select count(*) = 0 from public.gift_code_status('{}')), 'nothing asked, nothing back');
+select t.ok(t.err('select * from public.gift_code_status((select array_agg(i) from generate_series(1, 101) i)::bigint[])') = 'Up to 100 codes at a time|22023', '101 codes at a time are refused');
+select t.ok(t.err(format('select * from public.gift_code_status(array_fill(%s::bigint, array[201]))', :g1)) = 'Up to 100 codes at a time|22023',
+            'over 200 ids in all are refused before de-duplicating (201 copies of one code)');
+select t.ok(t.err('select * from public.gift_code_status(array_fill(1::bigint, array[2000000]))') = 'Up to 100 codes at a time|22023',
+            '(two million copies: refused at once, not de-duplicated first)');
+select t.ok(t.err(format('select * from public.gift_code_status(array[[%s, %s]]::bigint[])', :g1, :ga1)) = 'Up to 100 codes at a time|22023',
+            'a nested array is refused');
+select t.ok((select count(*) = 1 from public.gift_code_status(array_fill(:g1::bigint, array[200]))), '(200 copies of one code are fine: it comes back once)');
+select t.ok(t.err('select * from public.gift_code_status((select array_agg(i) from generate_series(1, 100) i)::bigint[] || (select array_agg(i) from generate_series(1, 100) i)::bigint[])') = 'no error',
+            '100 (each twice) are fine');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfx', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.gift_code_status(array[:g1, :ga1, :go1]::bigint[])), 'an outsider gets nothing back');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfw', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.gift_code_status(array[%s]::bigint[])', :g1)) like 'Waiting for an R5/R4%', 'a waiting account is refused');
+select t.ok(t.err('select * from public.my_gift_codes()') like 'Waiting for an R5/R4%', '(the list too)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select seq = (select m.seq from public.messages m where m.id = :gm1) from public.gift_code_status(array[:g1]::bigint[])), 'seq is the message''s change number');
+reset role;
+
+-- gift_pending: the ☰ count ------------------------------------------------------------------------------------
+-- (a fresh alliance: Gus shares; Lee joins later; codes before Lee joined never count for Lee)
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.create_group('Gift count', array[:'gfm'::uuid, :'gfm2'::uuid]) as gc \gset
+select t.gs(:'gc', 'BEFORE01') as gcb \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'CNT' where id = :'gc';
+update public.gift_codes set posted_at = now() - interval '1 hour' where message_id = :gcb;
+insert into public.conversation_members (conversation_id, user_id, joined_at) values (:'gc', :'gfl', now() - interval '30 minutes');
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 0, 'a code shared before I joined does not count');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'gc', 'COUNT001') as gc1 \gset
+select t.gs(:'gc', 'COUNT002') as gc2 \gset
+select t.gs(:'gc', 'COUNT003', null, 'Old one') as gc3 \gset
+select t.gs(:'gc', 'COUNT004') as gc4 \gset
+select t.gs(:'gc', 'COUNT005', :'gtoday') as gc5 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 5, 'five codes shared since I joined');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 0, 'the codes I shared myself never wait for me');
+select t.ok((select count(*) = 6 and bool_and(not pending) from public.my_gift_codes() where conversation_id = :'gc'::uuid),
+            '(and are not "to redeem" in my list either)');
+reset role;
+update public.gift_codes set posted_at = now() - interval '14 days 1 minute' where message_id = :gc3;
+update public.gift_codes set ended_at = now() where message_id = :gc4;
+update public.gift_codes set ends_on = :'gtoday'::date - 1 where message_id = :gc5;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 2, 'not one over 14 days old, one marked ended, or one past its end date');
+select public.mark_gift_code(t.gid(:gc1), 'got');
+select t.ok(t.gp(:'gc') = 1, 'Redeemed takes it off');
+select public.mark_gift_code(t.gid(:gc2), 'failed', 'expired');
+select t.ok(t.gp(:'gc') = 0, 'so does Didn''t work');
+select public.mark_gift_code(t.gid(:gc2), 'hidden');
+select t.ok(t.gp(:'gc') = 0, 'and hidden');
+select public.mark_gift_code(t.gid(:gc2), 'none');
+select t.ok(t.gp(:'gc') = 1, '"none" puts it back');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 2, 'someone else''s marks do not change my count');
+select t.ok(t.gp(:'gdm') = 0, 'a one-to-one chat counts nothing');
+reset role;
+-- capped at 9
+delete from public.action_log where action = 'gift';
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select t.gs(:'gc', 'MANY' || lpad(i::text, 4, '0')) from generate_series(1, 10) i;
+select t.ok(t.gp(:'gc') = 2, '(my own ten codes do not count for me: only Gus''s two)');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok(t.gp(:'gc') = 9, 'eleven waiting: the count stops at 9 (the app shows "9+")');
+reset role;
+-- not from someone I blocked
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select public.block_user(:'gfm2');
+select t.ok(t.gp(:'gc') = 1, 'codes from someone I blocked do not count');
+select t.ok((select count(*) = 0 from public.my_gift_codes() where code like 'MANY%'), 'and are not in my list');
+select public.unblock_user(:'gfm2');
+select t.ok(t.gp(:'gc') = 9, '(unblocked: back)');
+reset role;
+
+-- my_gift_codes: the ☰ sheet ---------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+-- (the order the function returns, taken with ordinality: a bare array_agg beside an ordered one may be
+-- fed rows already sorted for the other)
+select t.ok((select array_agg(f.code order by f.ordinality) = array_agg(f.code order by not f.pending, f.posted_at desc, f.code_id desc)
+               from public.my_gift_codes() with ordinality f),
+            'codes still to redeem first, then newest first');
+select t.ok((select array_agg(f.code order by f.ordinality) <> array_agg(f.code order by f.posted_at desc, f.code_id desc)
+               from public.my_gift_codes() with ordinality f),
+            '(which is not simply newest first here: COUNT002 is older than COUNT004/005 and comes before them)');
+select t.ok((select count(*) = 15 from public.my_gift_codes()), 'the codes of the last 14 days in my group: BEFORE01, COUNT001/002/004/005 and ten more (not the old one)');
+select t.ok((select bool_and(group_name = 'Gift count' and is_alliance and alliance_tag = 'CNT' and conversation_id = :'gc'::uuid) from public.my_gift_codes()), 'each with its group');
+select t.ok((select string_agg(code || ':' || pending::text || ':' || coalesce(mine, '-') || ':' || ended::text, ',' order by code) from public.my_gift_codes() where code not like 'MANY%')
+              = 'BEFORE01:false:-:false,COUNT001:false:got:false,COUNT002:true:-:false,COUNT004:false:-:true,COUNT005:false:-:true',
+            'pending is the menu''s rule: after I joined, not ended, not marked by me');
+select t.ok((select count(*) filter (where pending) = 11 from public.my_gift_codes()), '(eleven pending; the menu shows 9)');
+select t.ok((select posted_by_name = 'Gus' and message_id = :gc1 and note is null and not can_end from public.my_gift_codes() where code = 'COUNT001'),
+            'who shared it, its message, and whether I may end it');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select count(distinct conversation_id) = 3 from public.my_gift_codes()), 'a member of three groups sees the codes of all three');
+select t.ok((select posted_by_name = 'g_mem2' from public.my_gift_codes() where code = 'MANY0001'), 'no display name: the sign-in name');
+reset role;
+-- at most 100 — and the codes still to redeem are never the ones cut off (a hundred newer codes of my
+-- own, which never wait for me, come after them)
+insert into public.gift_codes (conversation_id, code, posted_by, posted_at)
+select :'gc', 'BULK' || lpad(i::text, 4, '0'), :'gfl', now() from generate_series(1, 100) i;
+select set_config('request.jwt.claim.sub', :'gfl', false);
+set role authenticated;
+select t.ok((select count(*) = 100 from public.my_gift_codes()), 'at most 100 codes');
+select t.ok((select count(*) filter (where pending) = 11 from public.my_gift_codes()), 'all eleven codes still to redeem are in the hundred');
+select t.ok((select array_agg(f.pending order by f.ordinality) = array_fill(true, array[11]) || array_fill(false, array[89])
+               from public.my_gift_codes() with ordinality f), '… first, then the newest of the rest');
+reset role;
+delete from public.gift_codes where code like 'BULK%';
+
+-- leaving, removal and bans drop that person's marks --------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gfb', false);
+set role authenticated;
+select public.mark_gift_code(:g1, 'got');
+select t.gs(:'ga', 'BANNED01');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(:go1, 'failed', 'limit');
+select public.mark_gift_code(:g1, 'got');
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm2', false);
+set role authenticated;
+select public.mark_gift_code(:g1, 'hidden');
+reset role;
+select t.ok((select count(*) = 3 from public.gift_marks where code_id = :g1), 'three people marked the alliance''s code');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.leave_conversation(:'ga');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :g1)) = 'That gift code is gone|22023', 'someone who left cannot mark it (to them it is gone)');
+select t.ok((select count(*) = 0 from public.gift_code_status(array[:g1]::bigint[])), 'or read it');
+reset role;
+select t.ok(not exists (select 1 from public.gift_marks k join public.gift_codes g on g.id = k.code_id where g.conversation_id = :'ga' and k.user_id = :'gfm'::uuid),
+            'leaving drops my marks on that group''s codes');
+select t.ok(exists (select 1 from public.gift_marks where code_id = :go1 and user_id = :'gfm'::uuid), 'but not my marks in my other groups');
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select public.remove_group_member(:'ga', :'gfm2');
+reset role;
+select t.ok(not exists (select 1 from public.gift_marks k join public.gift_codes g on g.id = k.code_id where g.conversation_id = :'ga' and k.user_id = :'gfm2'::uuid),
+            'being removed drops them too');
+set role supabase_auth_admin;
+delete from auth.users where id = :'gfb';
+reset role;
+select t.ok(not exists (select 1 from public.gift_marks where user_id = :'gfb'::uuid), 'a removed account (a ban) loses its marks');
+select t.ok((select posted_by is null and message_id is not null from public.gift_codes where code = 'BANNED01'), '(a code they shared stays, without its poster)');
+select t.ok(exists (select 1 from public.gift_codes where id = :g1), '(and the codes they marked stay)');
+select t.ok((select count(*) = 1 from pg_trigger where tgrelid = 'public.conversation_members'::regclass and tgname = 'chat_gift_member_removed'),
+            'it is a trigger of its own on conversation_members …');
+select t.ok(position('gift' in pg_get_functiondef('public.chat_after_member_removed()'::regprocedure)) = 0,
+            '… so chat_after_member_removed was not made again by the gift step');
+
+-- deleting the message deletes the code --------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.gs(:'gpl', 'GONE0001') as gmd1 \gset
+select t.gid(:gmd1) as gd1 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select public.mark_gift_code(:gd1, 'got');
+select t.gs(:'gpl', 'GONE0002') as gmd2 \gset
+select t.gid(:gmd2) as gd2 \gset
+select t.gs(:'gpl', 'GONE0003') as gmd3 \gset
+select t.gid(:gmd3) as gd3 \gset
+reset role;
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select public.delete_message(:gmd1);
+select t.ok((select deleted_at is not null and body is null and card_kind is null and card_id is null from public.get_messages(:'gpl') where id = :gmd1),
+            'a deleted code message carries no card');
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where id = :gd1) and not exists (select 1 from public.gift_marks where code_id = :gd1),
+            'and its code and marks are gone');
+select set_config('request.jwt.claim.sub', :'gfm', false);
+set role authenticated;
+select t.ok((select count(*) = 0 from public.gift_code_status(array[:gd1]::bigint[])), 'reading it gets nothing back');
+select t.ok(t.err(format('select public.mark_gift_code(%s, ''got'')', :gd1)) = 'That gift code is gone|22023', 'marking it says so');
+reset role;
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select t.ok(t.err(format('select t.gs(%L, %L)', :'gpl', 'GONE0001')) = 'no error', 'once deleted, the code can be shared again');
+select public.delete_message(:gmd2);                 -- a leader deletes a member's code
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where id = :gd2), 'a leader''s delete takes the code too');
+select p.id as gadm from public.profiles p where p.is_admin order by p.created_at limit 1 \gset
+select set_config('request.jwt.claim.sub', :'gadm', false);
+set role authenticated;
+select public.admin_delete_message(:gmd3);
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where id = :gd3), 'and an admin''s');
+select set_config('request.jwt.claim.sub', :'gf4', false);
+set role authenticated;
+select public.send_message(:'gpl', 'just words') as gmw \gset
+select public.delete_message(:gmw);
+reset role;
+select t.ok((select count(*) = 1 from public.gift_codes where code = 'OTHER001'), 'deleting another message touches no code');
+select t.ok(position('gift' in pg_get_functiondef('public.chat_soft_delete(bigint)'::regprocedure)) = 0,
+            'chat_soft_delete was not made again by the gift step (a trigger of its own does it)');
+
+-- the daily clean-up: codes older than 60 days ----------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'gf5', false);
+set role authenticated;
+select t.gs(:'ga', 'PRUNE001') as gpr1 \gset
+select t.gs(:'ga', 'PRUNE002') as gpr2 \gset
+select public.mark_gift_code(t.gid(:gpr1), 'got');
+reset role;
+update public.gift_codes set posted_at = now() - interval '60 days 1 minute' where message_id = :gpr1;
+update public.gift_codes set posted_at = now() - interval '59 days' where message_id = :gpr2;
+set role service_role;
+select public.push_prune();
+reset role;
+select t.ok(not exists (select 1 from public.gift_codes where message_id = :gpr1) and not exists (select 1 from public.gift_marks where code_id = t.gid(:gpr1)),
+            'push_prune deletes codes older than 60 days, with their marks');
+select t.ok(exists (select 1 from public.gift_codes where message_id = :gpr2), 'and keeps younger ones');
+select t.ok((select card_kind = 'gift' and body = '🎁 PRUNE001' from public.messages where id = :gpr1), '(the message stays: older apps and this one show its text)');
+
+-- structure and privileges ------------------------------------------------------------------------------------------
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.share_gift_code(uuid,text,date,text)', 'public.mark_gift_code(bigint,text,text)',
+                    'public.gift_code_status(bigint[])', 'public.my_gift_codes()', 'public.my_conversations()']) f;
+select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute')
+            and not has_function_privilege('public', f, 'execute'), 'members and visitors cannot call ' || f)
+  from unnest(array['public.chat_gift_ended(timestamptz,date)', 'public.chat_gift_rows(uuid,bigint[])', 'public.chat_gift_message_gone()',
+                    'public.chat_gift_member_removed()', 'public.push_prune()']) f;
+select t.ok(has_function_privilege('service_role', 'public.push_prune()', 'execute'), 'the server key can still call push_prune');
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('share_gift_code', 'mark_gift_code', 'gift_code_status', 'my_gift_codes', 'my_conversations', 'chat_gift_ended',
+                   'chat_gift_rows', 'chat_gift_message_gone', 'chat_gift_member_removed', 'push_prune');
+select t.ok(prosecdef, 'security definer: ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('share_gift_code', 'mark_gift_code', 'gift_code_status', 'my_gift_codes', 'chat_gift_rows', 'chat_gift_message_gone',
+                   'chat_gift_member_removed', 'push_prune');
+select t.ok((select count(*) = 4 from pg_proc where pronamespace = 'public'::regnamespace
+              and proname in ('share_gift_code', 'mark_gift_code', 'gift_code_status', 'my_gift_codes')), 'one of each new function (no stray overloads)');
+select t.ok((select relrowsecurity from pg_class where oid = ('public.' || tb)::regclass), 'row level security is on for ' || tb)
+  from unnest(array['gift_codes', 'gift_marks']) tb;
+select t.ok(not has_table_privilege(r, 'public.' || tb, p), r || ' cannot ' || p || ' ' || tb)
+  from unnest(array['gift_codes', 'gift_marks']) tb, unnest(array['anon', 'authenticated']) r, unnest(array['select', 'insert', 'update', 'delete']) p;
+select t.ok(not has_sequence_privilege('authenticated', pg_get_serial_sequence('public.gift_codes', 'id'), 'usage'), 'nor use the gift-code id numbers');
+select t.ok((select count(*) = 0 from pg_policy where polrelid in ('public.gift_codes'::regclass, 'public.gift_marks'::regclass)),
+            'no row policies: everything goes through the functions');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 79, 'members can call exactly 79 functions (78 + alliance_activity)');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('anon', p.oid, 'execute')) = 1, 'visitors still only keep-alive');
+select t.raises($$insert into public.gift_codes (conversation_id, code) select c.id, 'AB CD' from public.conversations c limit 1$$,
+                'gift_codes_code_check', 'the table itself refuses a code off the pattern');
+select t.raises($$insert into public.gift_codes (conversation_id, code, note) select c.id, 'ABCD', repeat('n', 141) from public.conversations c limit 1$$,
+                'gift_codes_note_check', 'and a long note');
+select t.raises(format('insert into public.gift_marks (code_id, user_id, status, reason) values (%s, %L, ''got'', ''expired'')', :ga1, :'gf4'),
+                'gift_marks_reason_check', 'a reason only with failed');
+select t.raises(format('insert into public.gift_marks (code_id, user_id, status) values (%s, %L, ''ended'')', :ga1, :'gf4'),
+                'gift_marks_status_check', 'and only the three states');
+
+-- Activity (Wave 4 step 6) ---------------------------------------------------------------------------
+-- supabase/migrations/20261217000000_chat_activity.sql: activity_hours, mark_read's hour bit (its lock order
+-- and its safety net), alliance_activity (28 complete UTC days, settled members only), the leave trigger,
+-- push_prune's extra line, and the grants (79 / 1).
+\echo '# wave 4, step 6: when members read the alliance chat'
+\set ac5  '00000000-0000-4000-8000-0000000007a1'
+\set ac4  '00000000-0000-4000-8000-0000000007a2'
+\set acm  '00000000-0000-4000-8000-0000000007a3'
+\set acx  '00000000-0000-4000-8000-0000000007a4'
+\set acw  '00000000-0000-4000-8000-0000000007a5'
+\set ac01 '00000000-0000-4000-8000-0000000007b1'
+\set ac02 '00000000-0000-4000-8000-0000000007b2'
+\set ac03 '00000000-0000-4000-8000-0000000007b3'
+\set ac04 '00000000-0000-4000-8000-0000000007b4'
+\set ac05 '00000000-0000-4000-8000-0000000007b5'
+\set ac06 '00000000-0000-4000-8000-0000000007b6'
+\set ac07 '00000000-0000-4000-8000-0000000007b7'
+\set ac08 '00000000-0000-4000-8000-0000000007b8'
+\set ac09 '00000000-0000-4000-8000-0000000007b9'
+insert into public.invites (code) select 'ACTIV' || lpad(n::text, 3, '0') from generate_series(1, 14) n;
+set role supabase_auth_admin;
+select t.signup(:'ac5', 'a_owner', 'ACTIV001', 'Ava');
+select t.signup(:'ac4', 'a_lead', 'ACTIV002', 'Lou');
+select t.signup(:'acm', 'a_mem', 'ACTIV003', 'Max');
+select t.signup(:'acx', 'a_out', 'ACTIV004', 'Oz');
+select t.signup(:'acw', 'a_wait', 'ACTIV005', 'Wes');
+select t.signup(u, 'a_m' || n, 'ACTIV' || lpad((n + 5)::text, 3, '0'))
+  from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid,
+                    :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) with ordinality x(u, n);
+reset role;
+insert into public.friendships (user_a, user_b, requested_by, status)
+select least(:'ac5'::uuid, f), greatest(:'ac5'::uuid, f), :'ac5', 'accepted'
+  from unnest(array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid,
+                    :'ac06'::uuid, :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) f;
+
+-- helpers: the bit of a UTC hour; "what the chart says for this cell" from a saved answer; a weekday worked
+-- out without extract() (13 Dec 2026 is a Sunday): 0 = Sunday … 6 = Saturday
+create function t.dow(p_day date) returns int language sql immutable as $$
+  select (((p_day - date '2026-12-13') % 7) + 7) % 7;
+$$;
+-- looks at the chart p_n times (each one a real call: the rate limit counts them)
+create function t.looks(p_conv uuid, p_n int) returns void language plpgsql as $$
+begin
+  for i in 1 .. p_n loop
+    perform count(*) from public.alliance_activity(p_conv);
+  end loop;
+end $$;
+grant execute on function t.dow(date), t.looks(uuid, int) to authenticated;
+
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+-- the alliance: R5, an R4, a member and 9 more = 12 people
+select public.create_group('Activity alliance', array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid,
+                           :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid, :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) as aa \gset
+select public.set_group_role(:'aa', :'ac4', 'leader');
+-- a small alliance: 9 people
+select public.create_group('Activity small', array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid,
+                           :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid]) as ab \gset
+-- an ordinary group of 12
+select public.create_group('Activity plain', array[:'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid,
+                           :'ac04'::uuid, :'ac05'::uuid, :'ac06'::uuid, :'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid]) as ap \gset
+select public.start_dm(:'acm') as adm \gset
+reset role;
+update public.conversations set is_alliance = true, alliance_tag = 'ACT' where id = :'aa';
+update public.conversations set is_alliance = true, alliance_tag = 'ACS' where id = :'ab';
+update public.profiles set pending = true where id = :'acw';
+-- everyone joined a month ago (only members in for at least a week count: the "settled" tests move single joins)
+update public.conversation_members set joined_at = now() - interval '30 days' where conversation_id in (:'aa', :'ab', :'ap', :'adm');
+select (now() at time zone 'UTC')::date as atoday \gset
+-- the settled line: the start of the UTC day 7 days before today (members who joined by then count)
+select ((now() at time zone 'UTC')::date - 7)::timestamp at time zone 'UTC' as asettled \gset
+
+-- shapes ----------------------------------------------------------------------------------------------
+select t.ok((select string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' order by attnum) from pg_attribute
+               where attrelid = 'public.activity_hours'::regclass and attnum > 0 and not attisdropped)
+              = 'conversation_id uuid, user_id uuid, day date, mask integer',
+            'activity_hours has the planned columns, in order');
+select t.ok((select pg_get_constraintdef(oid) = 'PRIMARY KEY (conversation_id, user_id, day)' from pg_constraint
+              where conrelid = 'public.activity_hours'::regclass and contype = 'p'),
+            'one row per alliance, member and UTC day');
+select t.ok((select count(*) = 2 from pg_constraint where conrelid = 'public.activity_hours'::regclass and contype = 'f'
+               and pg_get_constraintdef(oid) like '%ON DELETE CASCADE%'),
+            'its rows go with the group and with the account');
+select t.ok((select count(*) = 2 from pg_indexes where schemaname = 'public' and indexname in ('activity_hours_day_idx', 'activity_hours_user_idx')),
+            'the clean-up and account-delete indexes exist');
+select t.raises(format('insert into public.activity_hours (conversation_id, user_id, day, mask) values (%L, %L, %L, %s)', :'aa', :'ac5', :'atoday', 1 << 24),
+                'activity_hours_mask_check', 'the mask only has the 24 hour bits');
+select t.ok(pg_get_function_result('public.alliance_activity(uuid)'::regprocedure)
+              = 'TABLE(dow smallint, hour smallint, people integer, hidden boolean)',
+            'alliance_activity: dow, hour, people, hidden');
+select t.ok(pg_get_function_result('public.mark_read(uuid)'::regprocedure) = 'void'
+            and pg_get_function_identity_arguments('public.mark_read(uuid)'::regprocedure) = 'p_conversation uuid',
+            'mark_read keeps its signature and return type');
+
+-- mark_read: this UTC hour's bit, written only when new ----------------------------------------------------
+-- (each check runs in one transaction, so now() — and with it the hour — cannot move between the calls)
+begin;
+select set_config('request.jwt.claim.sub', :'acm', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select mask = 1 << extract(hour from now() at time zone 'UTC')::int and day = (now() at time zone 'UTC')::date
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'),
+            'opening an alliance chat of 12 sets the bit of this UTC hour, on this UTC day');
+select t.ok((select last_read_at = now() from public.conversation_members where conversation_id = :'aa' and user_id = :'acm'),
+            '… and still marks the chat read (its old work)');
+select ctid as act_ctid, xmin as act_xmin from public.activity_hours where conversation_id = :'aa' and user_id = :'acm' \gset
+select pg_stat_get_xact_tuples_inserted('public.activity_hours'::regclass) + pg_stat_get_xact_tuples_updated('public.activity_hours'::regclass)
+       + pg_stat_get_xact_tuples_deleted('public.activity_hours'::regclass) as act_writes \gset
+set local role authenticated;
+select public.mark_read(:'aa');
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select ctid = :'act_ctid'::tid from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'),
+            'opening it again in the same hour writes nothing (the row was not rewritten) …');
+select t.ok(pg_stat_get_xact_tuples_inserted('public.activity_hours'::regclass) + pg_stat_get_xact_tuples_updated('public.activity_hours'::regclass)
+            + pg_stat_get_xact_tuples_deleted('public.activity_hours'::regclass) = :act_writes,
+            '… not one insert or update');
+commit;
+select t.ok((select count(*) = 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'), 'still one row');
+
+-- a new bit joins the day's earlier ones
+begin;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+values (:'aa', :'ac4', (now() at time zone 'UTC')::date, 1 << ((extract(hour from now() at time zone 'UTC')::int + 5) % 24));
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select mask = (1 << ((extract(hour from now() at time zone 'UTC')::int + 5) % 24)) | (1 << extract(hour from now() at time zone 'UTC')::int)
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'ac4' and day = (now() at time zone 'UTC')::date),
+            'a new hour''s bit is added to the day''s earlier bits (mask | bit)');
+commit;
+
+-- the session's time zone changes nothing: day and hour are UTC (+14 and -11 between them are on another
+-- calendar day than UTC at every hour, and always on another hour)
+begin;
+set local timezone = 'Pacific/Kiritimati';
+select set_config('request.jwt.claim.sub', :'ac01', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select day = (now() at time zone 'UTC')::date and mask = 1 << extract(hour from now() at time zone 'UTC')::int
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'ac01'),
+            'with the session at UTC+14 the bit and the day are still UTC''s');
+commit;
+begin;
+set local timezone = 'Pacific/Pago_Pago';
+select set_config('request.jwt.claim.sub', :'ac02', false);
+set local role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select day = (now() at time zone 'UTC')::date and mask = 1 << extract(hour from now() at time zone 'UTC')::int
+               from public.activity_hours where conversation_id = :'aa' and user_id = :'ac02'),
+            'and at UTC-11 too');
+commit;
+
+-- only alliances of 10 or more
+select set_config('request.jwt.claim.sub', :'acm', false);
+set role authenticated;
+select public.mark_read(:'ap');
+select public.mark_read(:'ab');
+select public.mark_read(:'adm');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'ap'), 'an ordinary group of 12 keeps nothing …');
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'ab'), '… nor an alliance of 9 …');
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'adm'), '… nor a one-to-one chat');
+select t.ok((select bool_and(last_read_at > now() - interval '1 minute') from public.conversation_members
+              where user_id = :'acm' and conversation_id in (:'ap', :'ab', :'adm')),
+            'all three are still marked read (the old behaviour)');
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select public.add_group_members(:'ab', array[:'ac07'::uuid]);     -- the small alliance reaches 10 people …
+reset role;
+select set_config('request.jwt.claim.sub', :'acm', false);
+set role authenticated;
+select public.mark_read(:'ab');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'ab'),
+            '… but its 10th joined just now: 9 members who joined at least a week ago — nothing kept');
+update public.conversation_members set joined_at = now() - interval '6 days' where conversation_id = :'ab' and user_id = :'ac07';
+set role authenticated;
+select public.mark_read(:'ab');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'ab'),
+            'the 10th joined 6 days ago: still nothing kept (the 10-member rule counts members in for a week)');
+update public.conversation_members set joined_at = now() - interval '8 days' where conversation_id = :'ab' and user_id = :'ac07';
+set role authenticated;
+select public.mark_read(:'ab');
+reset role;
+select t.ok(exists (select 1 from public.activity_hours where conversation_id = :'ab' and user_id = :'acm'),
+            'the 10th joined 8 days ago: at exactly 10 such members it counts');
+select set_config('request.jwt.claim.sub', :'acx', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_read(%L)', :'aa')) = 'no error', 'someone outside the alliance: no error (as before) …');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where user_id = :'acx'), '… and nothing kept');
+select set_config('request.jwt.claim.sub', :'acw', false);
+set role authenticated;
+select t.ok(t.err(format('select public.mark_read(%L)', :'aa')) like 'Waiting for an R5/R4%', 'a waiting account is refused as before');
+reset role;
+
+-- mark_read's lock order and its safety net. The old order (its member row, then the group's row through
+-- activity_hours' foreign key) could deadlock with the functions that hold the group's row and then lock a
+-- member row (joins, the heir rule when an owner is removed) and roll back the whole mark_read (40P01).
+select t.ok((select position('for key share' in d) > 0
+                    and position('for key share' in d) < position('update public.conversation_members' in d)
+                    and position('activity_hours' in d) < position('update public.conversation_members' in d)
+             from pg_get_functiondef('public.mark_read(uuid)'::regprocedure) d),
+            'mark_read decides with plain reads and takes the group''s row (key share) BEFORE its member row');
+-- opens that need no write take no lock at all: every hour of today and tomorrow already kept for acm, so
+-- whatever the clock says now, its bit is set (a lock, even one given back, leaves its transaction in xmax)
+insert into public.activity_hours as a (conversation_id, user_id, day, mask)
+select :'aa', :'acm', (now() at time zone 'UTC')::date + d, 16777215 from generate_series(0, 1) d
+on conflict (conversation_id, user_id, day) do update set mask = 16777215;
+select xmax::text as acx0 from public.conversations where id = :'aa' \gset
+select xmax::text as apx0 from public.conversations where id = :'ap' \gset
+select set_config('request.jwt.claim.sub', :'acm', false);
+set role authenticated;
+select public.mark_read(:'aa');
+select public.mark_read(:'ap');
+reset role;
+select set_config('request.jwt.claim.sub', :'acx', false);
+set role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok((select xmax::text = :'acx0' from public.conversations where id = :'aa'),
+            'an open whose hour is already kept takes no lock on the group''s row (nor does an outsider''s)');
+select t.ok((select xmax::text = :'apx0' from public.conversations where id = :'ap'), '… and neither does opening an ordinary group');
+select t.ok((select last_read_at > now() - interval '1 minute' from public.conversation_members where conversation_id = :'aa' and user_id = :'acm'),
+            '(it still marks the chat read)');
+delete from public.activity_hours where conversation_id = :'aa' and user_id = :'acm' and day > (now() at time zone 'UTC')::date;
+
+-- the safety net: the activity write fails (a deadlock, a lock time-out, anything) — mark_read still
+-- succeeds and marks the chat read; only the hour is not kept
+create function t.act_fail() returns trigger language plpgsql as $$
+begin
+  raise exception 'the activity write failed (test)' using errcode = current_setting('act.fail');
+end $$;
+create trigger t_act_fail before insert on public.activity_hours for each row execute function t.act_fail();
+delete from public.activity_hours where conversation_id = :'aa' and user_id = :'ac03';
+update public.conversation_members set last_read_at = now() - interval '1 day' where conversation_id = :'aa' and user_id = :'ac03';
+begin;
+select set_config('request.jwt.claim.sub', :'ac03', true);
+set local role authenticated;
+select set_config('act.fail', '40P01', true);
+select t.ok(t.err(format('select public.mark_read(%L)', :'aa')) = 'no error', 'the activity write deadlocks (40P01): mark_read still succeeds …');
+select set_config('act.fail', '55P03', true);
+select t.ok(t.err(format('select public.mark_read(%L)', :'aa')) = 'no error', '… it times out on a lock (55P03): still succeeds …');
+select set_config('act.fail', 'P0001', true);
+select t.ok(t.err(format('select public.mark_read(%L)', :'aa')) = 'no error', '… any other error: still succeeds …');
+reset role;
+select t.ok((select last_read_at = now() from public.conversation_members where conversation_id = :'aa' and user_id = :'ac03'),
+            '… and the chat is marked read (the read position moved)');
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac03'), '… only the hour was not kept');
+commit;
+drop trigger t_act_fail on public.activity_hours;
+drop function t.act_fail();
+select set_config('request.jwt.claim.sub', :'ac03', false);
+set role authenticated;
+select public.mark_read(:'aa');
+reset role;
+select t.ok(exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac03'), '(the next open keeps it again)');
+
+-- the order shown with a second connection (when the server has dblink): the group's row is held for an
+-- update here, as a join or the heir rule holds it; the other connection opens the chat with its hour not yet
+-- kept and waits for the group's row WITHOUT having locked its member row, so the holder can go on to member
+-- rows. And when the group's row can not be had in time, the chat is still marked read.
+select exists (select 1 from pg_available_extensions where name = 'dblink') as adbl \gset
+\if :adbl
+create schema t_dbl;
+create extension dblink schema t_dbl;
+create function t.dbl_open(p_name text, p_uid uuid) returns int language plpgsql as $$
+declare v_pid int;
+begin
+  perform t_dbl.dblink_connect(p_name, format('dbname=%s port=%s host=%s user=%s', current_database(), current_setting('port'),
+                                              split_part(current_setting('unix_socket_directories'), ',', 1), current_user));
+  perform t_dbl.dblink_exec(p_name, format('set request.jwt.claim.sub = %L', p_uid));
+  perform t_dbl.dblink_exec(p_name, 'set role authenticated');
+  select x.pid into v_pid from t_dbl.dblink(p_name, 'select pg_backend_pid()') as x(pid int);
+  return v_pid;
+exception when others then
+  raise notice 'no second connection: %', sqlerrm;
+  return null;
+end $$;
+create function t.dbl_waits(p_pid int) returns boolean language plpgsql as $$
+begin
+  for i in 1..1000 loop
+    if exists (select 1 from pg_locks where pid = p_pid and not granted) then return true; end if;
+    perform pg_sleep(0.01);
+  end loop;
+  return false;
+end $$;
+select coalesce(t.dbl_open('ash', :'ac04'), 0) as ashpid \gset
+select (:ashpid > 0) as adblok \gset
+\if :adblok
+delete from public.activity_hours where conversation_id = :'aa' and user_id = :'ac04';
+begin;
+select 1 from public.conversations where id = :'aa' for update;
+select t_dbl.dblink_send_query('ash', format('select public.mark_read(%L)', :'aa'));
+select t.ok(t.dbl_waits(:ashpid), '(opening the chat waits while the group''s row is held for an update elsewhere …)');
+select t.ok(t.err(format('select 1 from public.conversation_members where conversation_id = %L and user_id = %L for update nowait', :'aa', :'ac04')) = 'no error',
+            '… without having locked its member row first: the group''s row, then the member row — no deadlock');
+commit;
+select count(*) from t_dbl.dblink_get_result('ash') as r(x text);
+select count(*) from t_dbl.dblink_get_result('ash') as r(x text);
+select t.ok(exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac04')
+            and (select last_read_at > now() - interval '1 minute' from public.conversation_members where conversation_id = :'aa' and user_id = :'ac04'),
+            '(and then it marks the chat read and keeps the hour)');
+delete from public.activity_hours where conversation_id = :'aa' and user_id = :'ac04';
+update public.conversation_members set last_read_at = now() - interval '1 day' where conversation_id = :'aa' and user_id = :'ac04';
+select t_dbl.dblink_exec('ash', 'set lock_timeout = ''200ms''');
+begin;
+select 1 from public.conversations where id = :'aa' for update;
+select t.ok(t.err(format('select * from t_dbl.dblink(%L, %L) as r(x text)', 'ash', format('select public.mark_read(%L)', :'aa'))) = 'no error',
+            'the group''s row can not be had in time (55P03 on its key share): mark_read still succeeds …');
+select t.ok((select last_read_at > now() - interval '1 minute' from public.conversation_members where conversation_id = :'aa' and user_id = :'ac04'),
+            '… and marks the chat read while the group''s row is still held …');
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac04'), '… only the hour was not kept');
+commit;
+select t_dbl.dblink_exec('ash', 'reset lock_timeout');
+select t_dbl.dblink_disconnect('ash');
+\else
+\echo '(mark_read lock order with a second connection skipped: dblink could not connect)'
+\endif
+drop function t.dbl_open(text, uuid), t.dbl_waits(int);
+drop extension dblink;
+drop schema t_dbl;
+\else
+\echo '(mark_read lock order with a second connection skipped: no dblink on this server)'
+\endif
+
+-- alliance_activity: who may look -------------------------------------------------------------------------------
+select set_config('request.jwt.claim.sub', :'acx', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) = 'You are not in this chat|42501', 'not in the alliance: refused');
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', gen_random_uuid())) = 'You are not in this chat|42501', 'a chat that does not exist: the same words');
+reset role;
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'ap')) = 'This chart is only for alliances|22023', 'the owner of an ordinary group: only for alliances');
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'adm')) = 'This chart is only for alliances|22023', 'a one-to-one chat: the same');
+reset role;
+select set_config('request.jwt.claim.sub', :'acm', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) = 'Only R5/R4 can see when members read the chat|42501', 'a member of the alliance: R5/R4 only');
+reset role;
+select t.ok(not exists (select 1 from public.action_log where user_id in (:'acm', :'acx', :'ac5') and action = 'activity'), 'a refused look costs nothing');
+select set_config('request.jwt.claim.sub', :'acw', false);
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) like 'Waiting for an R5/R4%', 'a waiting account: refused');
+reset role;
+set role anon;
+select t.raises(format('select * from public.alliance_activity(%L)', :'aa'), 'permission denied', 'a visitor cannot call it at all');
+reset role;
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select public.remove_group_member(:'ab', :'ac07');                 -- the small alliance back to 9
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'ab')) = 'The chart is for alliances of 10 or more members who joined at least a week ago|22023',
+            'the R5 of an alliance of 9: too small');
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'aa')) = 'no error', 'the R5 of an alliance of 12 may look');
+-- the 10-member rule counts members who joined at least a week ago (before the start of the UTC day 7 days back)
+select public.add_group_members(:'ab', array[:'ac07'::uuid]);      -- 10 people again: the 10th joined just now
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'ab')) = 'The chart is for alliances of 10 or more members who joined at least a week ago|22023',
+            'an alliance of 10 whose 10th joined just now: refused (a new account can not make up the 10)');
+reset role;
+update public.conversation_members set joined_at = now() - interval '6 days' where conversation_id = :'ab' and user_id = :'ac07';
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'ab')) like 'The chart is for alliances of 10 or more members%|22023', '… joined 6 days ago: still refused');
+reset role;
+update public.conversation_members set joined_at = :'asettled'::timestamptz + interval '1 second' where conversation_id = :'ab' and user_id = :'ac07';
+set role authenticated;
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'ab')) like 'The chart is for alliances of 10 or more members%|22023',
+            '… a second after the start of the UTC day 7 days back: still refused (the line is a UTC day, so the answer changes only at 00:00 UTC)');
+reset role;
+update public.conversation_members set joined_at = :'asettled' where conversation_id = :'ab' and user_id = :'ac07';
+set role authenticated;
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'ab')) = 'no error', '… right at the start of that day: 10 settled members, it may look');
+reset role;
+update public.conversation_members set joined_at = now() - interval '8 days' where conversation_id = :'ab' and user_id = :'ac07';
+set role authenticated;
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'ab')) = 'no error', '… joined 8 days ago: it may look');
+select public.remove_group_member(:'ab', :'ac07');                 -- back to 9
+reset role;
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set role authenticated;
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'aa')) = 'no error', 'and its R4');
+reset role;
+
+-- the cells: 168, distinct people, hide under 5, round to 5, current members in for a week only, the fixed
+-- window of 28 complete UTC days, UTC --------------------------------------------------------------------------
+delete from public.activity_hours where conversation_id = :'aa';
+-- day d0 is today; the window is today - 28 … today - 1 (today is kept but not shown until tomorrow)
+\set d0 'current_setting(''act.today'')::date'
+select set_config('act.today', :'atoday', false);
+-- cell A (day today-3, 19:00): 7 people → about 5; cell B (day today-4, 19:00 and 20:00 in one mask): 8 people → about 10
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 3, 1 << 19 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 4, (1 << 19) | (1 << 20) from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+-- cell C (day today-5, 07:00): 4 people → hidden; cell D (day today-6, 08:00): exactly 5 → 5; cell E (day today-1, 12:00): all 12 → about 10
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 5, 1 << 7 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 6, 1 << 8 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', m.user_id, :d0 - 1, 1 << 12 from public.conversation_members m where m.conversation_id = :'aa';
+-- cell F (the weekday of today-2, 09:00): 4 people, one of them also a week earlier (5 person-days, 4 people) → hidden
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 2, 1 << 9 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask) values (:'aa', :'ac5', :d0 - 9, 1 << 9);
+-- cell G (day today-10, 10:00): 4 members and someone who is not in the alliance → hidden
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 10, 1 << 10 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'acx'::uuid]) u;
+-- the window: 5 people on its first day (today-28, 03:00 — the same weekday as today) count; 5 on the day before
+-- it (today-29, 04:00) do not; 5 today (05:00) do not YET (shown from tomorrow); 5 tomorrow (06:00) never
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 28, 1 << 3 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 29, 1 << 4 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0, 1 << 5 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 + 1, 1 << 6 from unnest(array[:'ac01'::uuid, :'ac02'::uuid, :'ac03'::uuid, :'ac04'::uuid, :'ac05'::uuid]) u;
+-- (the small alliance's rows never count here)
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'ab', u, :d0 - 3, 1 << 7 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac02'::uuid]) u;
+-- members in for a week only: ac08 joined 6 days ago, ac09 8 days ago. Cell H (day today-11, 11:00): 4 settled
+-- members and ac08 → hidden; cell I (day today-12, 13:00): 4 settled members and ac09 → 5
+update public.conversation_members set joined_at = now() - interval '6 days' where conversation_id = :'aa' and user_id = :'ac08';
+update public.conversation_members set joined_at = now() - interval '8 days' where conversation_id = :'aa' and user_id = :'ac09';
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 11, 1 << 11 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac08'::uuid]) u;
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - 12, 1 << 13 from unnest(array[:'ac5'::uuid, :'ac4'::uuid, :'acm'::uuid, :'ac01'::uuid, :'ac09'::uuid]) u;
+delete from public.action_log where action = 'activity';
+
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+create temp table act_utc as select * from public.alliance_activity(:'aa');
+set timezone = 'Pacific/Kiritimati';
+create temp table act_east as select * from public.alliance_activity(:'aa');
+set timezone = 'Pacific/Pago_Pago';
+create temp table act_west as select * from public.alliance_activity(:'aa');
+reset timezone;
+reset role;
+create function t.cell(p_dow int, p_hour int) returns text language sql as $$
+  select case when hidden then 'hidden' else people::text end from act_utc where dow = p_dow and hour = p_hour;
+$$;
+
+select t.ok((select count(*) = 168 and count(distinct (dow, hour)) = 168 and min(dow) = 0 and max(dow) = 6 and min(hour) = 0 and max(hour) = 23
+               from act_utc), 'all 168 cells, every weekday (0 = Sunday … 6) and every hour once');
+select t.ok((select array_agg(dow * 24 + hour order by ord) = array(select generate_series(0, 167))::int[]
+               from (select dow, hour, row_number() over () ord from act_utc) x), 'in order: Sunday 00:00 first, Saturday 23:00 last');
+select t.ok(t.cell(t.dow(:d0 - 3), 19) = '5', '7 people → "about 5" (rounded to the nearest 5)');
+select t.ok(t.cell(t.dow(:d0 - 4), 19) = '10' and t.cell(t.dow(:d0 - 4), 20) = '10', '8 people → "about 10"; every bit of a mask counts in its own hour');
+select t.ok(t.cell(t.dow(:d0 - 5), 7) = 'hidden', '4 people → hidden');
+select t.ok((select people is null and hidden from act_utc where dow = t.dow(:d0 - 5) and hour = 7), '(a hidden cell carries no number at all)');
+select t.ok(t.cell(t.dow(:d0 - 6), 8) = '5', 'exactly 5 people → 5, shown');
+select t.ok(t.cell(t.dow(:d0 - 1), 12) = '10', 'all 12 (11 of them in for a week) → "about 10"');
+select t.ok(t.cell(t.dow(:d0 - 2), 9) = 'hidden', 'people, not visits: 4 people on 5 days of the same weekday stay hidden');
+select t.ok(t.cell(t.dow(:d0 - 10), 10) = 'hidden', 'only current members count: 4 members and an outsider stay hidden');
+select t.ok(t.cell(t.dow(:d0 - 28), 3) = '5', 'the window''s first day (today - 28) counts');
+select t.ok(t.cell(t.dow(:d0 - 29), 4) = 'hidden', 'the day before it (today - 29) does not: a fixed window of 28 complete days');
+select t.ok(t.cell(t.dow(:d0), 5) = 'hidden', 'today does not count yet: the chart only changes at 00:00 UTC …');
+select t.ok((select count(*) = 5 from public.activity_hours where conversation_id = :'aa' and day = :d0 and mask = 1 << 5),
+            '… though today''s rows are kept (shown from tomorrow)');
+select t.ok(t.cell(t.dow(:d0 + 1), 6) = 'hidden', 'a day after today never does');
+select t.ok(t.cell(t.dow(:d0 - 3), 7) = 'hidden', 'another group''s rows never count');
+select t.ok(t.cell(t.dow(:d0 - 11), 11) = 'hidden', 'a member who joined 6 days ago is not counted: 4 members and them stay hidden');
+select t.ok(t.cell(t.dow(:d0 - 12), 13) = '5', 'one who joined 8 days ago is: 4 members and them → 5');
+select t.ok((select count(*) = 7 from act_utc where not hidden), 'and nothing else is shown (7 cells)');
+select t.ok((select count(*) = 0 from act_utc where not hidden and (people % 5 <> 0 or people < 5)), 'every shown number is a multiple of 5, at least 5');
+select t.ok((select count(*) = 0 from (select * from act_utc except select * from act_east) x)
+            and (select count(*) = 0 from (select * from act_east except select * from act_utc) x),
+            'a session at UTC+14 gets exactly the same cells (weekdays, hours and the window are UTC) …');
+select t.ok((select count(*) = 0 from (select * from act_utc except select * from act_west) x)
+            and (select count(*) = 0 from (select * from act_west except select * from act_utc) x),
+            '… and one at UTC-11 too');
+drop table act_utc, act_east, act_west;
+drop function t.cell(int, int);
+update public.conversation_members set joined_at = now() - interval '30 days' where conversation_id = :'aa' and user_id in (:'ac08', :'ac09');
+
+-- mark_read feeds the chart, from tomorrow: 4 members open the alliance this hour → hidden; a 5th → STILL
+-- hidden (a leader looking every few minutes sees nothing move today); the next UTC day it shows "about 5"
+-- (one transaction: the hour cannot move between the opens and the looks)
+delete from public.activity_hours where conversation_id = :'aa';
+delete from public.action_log where action = 'activity';
+begin;
+set local role authenticated;
+select set_config('request.jwt.claim.sub', :'ac01', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac02', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac03', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac04', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac5', false);
+select t.ok((select hidden and people is null from public.alliance_activity(:'aa')
+              where dow = t.dow((now() at time zone 'UTC')::date) and hour = extract(hour from now() at time zone 'UTC')),
+            '4 people opened it this hour: hidden');
+select set_config('request.jwt.claim.sub', :'ac05', false);
+select public.mark_read(:'aa');
+select set_config('request.jwt.claim.sub', :'ac5', false);
+select t.ok((select bool_and(hidden) from public.alliance_activity(:'aa')),
+            'a 5th the same hour: the cell does NOT flip today (today is kept, not shown) — every cell still hidden');
+reset role;
+select t.ok((select count(*) = 5 from public.activity_hours where conversation_id = :'aa' and day = (now() at time zone 'UTC')::date),
+            '(all five are kept)');
+-- the next UTC day: the same rows are yesterday's
+update public.activity_hours set day = day - 1 where conversation_id = :'aa';
+set local role authenticated;
+select t.ok((select people = 5 and not hidden from public.alliance_activity(:'aa')
+              where dow = t.dow((now() at time zone 'UTC')::date - 1) and hour = extract(hour from now() at time zone 'UTC')),
+            'the next UTC day: "about 5" in that UTC weekday and hour');
+select t.ok((select count(*) = 167 from public.alliance_activity(:'aa') where hidden), '(every other cell hidden)');
+reset role;
+commit;
+
+-- the limit: 30 looks an hour per person ------------------------------------------------------------------------
+delete from public.action_log where action = 'activity';
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set role authenticated;
+select t.looks(:'aa', 30);
+select t.ok(t.err(format('select * from public.alliance_activity(%L)', :'aa')) = 'Up to 30 looks an hour — try again later|54000', 'the 31st look in an hour is refused');
+reset role;
+select set_config('request.jwt.claim.sub', :'ac5', false);
+set role authenticated;
+select t.ok(t.err(format('select count(*) from public.alliance_activity(%L)', :'aa')) = 'no error', '(each person has their own 30)');
+reset role;
+
+-- leaving, removal and bans delete that person's rows for that alliance -------------------------------------------
+delete from public.activity_hours where conversation_id = :'aa';
+insert into public.activity_hours (conversation_id, user_id, day, mask)
+select :'aa', u, :d0 - d, 1 << 19 from unnest(array[:'ac07'::uuid, :'ac08'::uuid, :'ac09'::uuid, :'acm'::uuid]) u, generate_series(0, 3) d;
+insert into public.activity_hours (conversation_id, user_id, day, mask) values (:'ab', :'acm', :d0 - 1, 1);
+select set_config('request.jwt.claim.sub', :'ac09', false);
+set role authenticated;
+select public.leave_conversation(:'aa');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac09'), 'leaving deletes my rows for that alliance');
+select set_config('request.jwt.claim.sub', :'ac4', false);
+set role authenticated;
+select public.remove_group_member(:'aa', :'ac08');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac08'), 'so does being removed by an R4');
+select p.id as aadm from public.profiles p where p.is_admin order by p.created_at limit 1 \gset
+select set_config('request.jwt.claim.sub', :'aadm', false);
+set role authenticated;
+select public.admin_remove_from_group(:'aa', :'acm');
+reset role;
+select t.ok(not exists (select 1 from public.activity_hours where conversation_id = :'aa' and user_id = :'acm'), 'and an admin''s removal');
+select t.ok(exists (select 1 from public.activity_hours where conversation_id = :'ab' and user_id = :'acm'), '… but not their rows for another alliance');
+select t.ok((select count(*) = 4 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac07'), 'and nobody else''s');
+select t.ok(position('activity' in pg_get_functiondef('public.chat_after_member_removed()'::regprocedure)) = 0,
+            'chat_after_member_removed was not made again by this step (a trigger of its own does it) …');
+select t.ok(position('activity' in pg_get_functiondef('public.chat_soft_delete(bigint)'::regprocedure)) = 0, '… nor chat_soft_delete');
+select t.ok((select count(*) = 1 from pg_trigger where tgrelid = 'public.conversation_members'::regclass and tgname = 'chat_activity_member_removed'
+               and tgfoid = 'public.chat_activity_member_removed()'::regprocedure),
+            'the leave trigger is on conversation_members');
+select t.ok((select relrowsecurity from pg_class where oid = 'public.activity_hours'::regclass), 'row level security is on for activity_hours');
+
+-- the daily clean-up: rows from before the window's first day go --------------------------------------------------
+insert into public.activity_hours (conversation_id, user_id, day, mask) values
+  (:'aa', :'ac01', :d0, 1), (:'aa', :'ac01', :d0 - 28, 1), (:'aa', :'ac01', :d0 - 29, 1), (:'aa', :'ac01', :d0 - 40, 1);
+set role service_role;
+select public.push_prune();
+reset role;
+select t.ok(exists (select 1 from public.activity_hours where user_id = :'ac01' and day = :d0 - 28), 'push_prune keeps the window''s first day (today - 28) …');
+select t.ok(exists (select 1 from public.activity_hours where user_id = :'ac01' and day = :d0), '… and today (shown from tomorrow) …');
+select t.ok(not exists (select 1 from public.activity_hours where user_id = :'ac01' and day < :d0 - 28), '… and deletes everything older (today - 29 and before)');
+select t.ok((select count(*) = 4 from public.activity_hours where conversation_id = :'aa' and user_id = :'ac07'), '(this month''s rows stay)');
+-- push_prune is the gift step's version, byte for byte, plus exactly one line
+select t.ok(position($prev$
+begin
+  delete from public.push_queue q where q.created_at < now() - interval '7 days';
+  delete from public.push_devices d
+   where d.fail_count >= 10 and coalesce(d.last_ok_at, d.created_at) < now() - interval '30 days';
+  delete from public.event_reminders r using public.chat_events e
+   where e.id = r.event_id
+     and public.chat_event_next(e.first_at, e.every_s, e.extra_s, e.duration_s, e.until_at, now()) is null;
+  delete from public.action_log a where a.created_at < now() - interval '2 days';
+  if to_regclass('cron.job_run_details') is not null then
+    execute 'delete from cron.job_run_details where end_time < now() - interval ''3 days''';
+  end if;
+  delete from public.gift_codes g where g.posted_at < now() - interval '60 days';
+$prev$ in prosrc) = 1, 'push_prune still holds the gift step''s whole body, unchanged')
+  from pg_proc where oid = 'public.push_prune()'::regprocedure;
+select t.ok(replace(prosrc, E'  delete from public.activity_hours a where a.day < (now() at time zone ''UTC'')::date - 28;\n', '') = $prev$
+begin
+  delete from public.push_queue q where q.created_at < now() - interval '7 days';
+  delete from public.push_devices d
+   where d.fail_count >= 10 and coalesce(d.last_ok_at, d.created_at) < now() - interval '30 days';
+  delete from public.event_reminders r using public.chat_events e
+   where e.id = r.event_id
+     and public.chat_event_next(e.first_at, e.every_s, e.extra_s, e.duration_s, e.until_at, now()) is null;
+  delete from public.action_log a where a.created_at < now() - interval '2 days';
+  if to_regclass('cron.job_run_details') is not null then
+    execute 'delete from cron.job_run_details where end_time < now() - interval ''3 days''';
+  end if;
+  delete from public.gift_codes g where g.posted_at < now() - interval '60 days';
+end;
+$prev$, '… and only one line was added (the activity clean-up)')
+  from pg_proc where oid = 'public.push_prune()'::regprocedure;
+
+-- structure and privileges ------------------------------------------------------------------------------------------
+select t.ok(has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute'), 'members, not visitors, can call ' || f)
+  from unnest(array['public.alliance_activity(uuid)', 'public.mark_read(uuid)']) f;
+select t.ok(not has_function_privilege('authenticated', f, 'execute') and not has_function_privilege('anon', f, 'execute')
+            and not has_function_privilege('public', f, 'execute'), 'members and visitors cannot call ' || f)
+  from unnest(array['public.chat_activity_member_removed()', 'public.push_prune()', 'public.push_tick()']) f;
+select t.ok(has_function_privilege('service_role', f, 'execute'), 'the server key can still call ' || f)
+  from unnest(array['public.push_prune()', 'public.push_tick()', 'public.push_claim(text,integer)', 'public.push_settle(text,jsonb)',
+                    'public.push_kick()', 'public.push_bad_token(integer)', 'public.push_vapid_get()', 'public.push_vapid_init(smallint,text,text)']) f;
+select t.ok(coalesce(array_to_string(proconfig, ',') like '%search_path=""%', false), 'an empty search_path is pinned on ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('mark_read', 'alliance_activity', 'chat_activity_member_removed', 'push_prune');
+select t.ok(prosecdef, 'security definer: ' || proname)
+  from pg_proc where pronamespace = 'public'::regnamespace
+   and proname in ('mark_read', 'alliance_activity', 'chat_activity_member_removed', 'push_prune');
+select t.ok((select count(*) = 1 from pg_proc where pronamespace = 'public'::regnamespace and proname = f), 'one ' || f || ' (no stray overloads)')
+  from unnest(array['mark_read', 'alliance_activity', 'chat_activity_member_removed', 'push_prune']) f;
+select t.ok(not has_table_privilege(r, 'public.activity_hours', p), r || ' cannot ' || p || ' activity_hours')
+  from unnest(array['anon', 'authenticated']) r, unnest(array['select', 'insert', 'update', 'delete']) p;
+select t.ok((select count(*) = 0 from pg_policy where polrelid = 'public.activity_hours'::regclass), 'no row policies: everything goes through the functions');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('authenticated', p.oid, 'execute')) = 79, 'members can call exactly 79 functions (78 + alliance_activity)');
+select t.ok((select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+              and has_function_privilege('anon', p.oid, 'execute')) = 1, 'visitors still only keep-alive');
+select t.ok(not exists (select 1 from pg_publication_tables where tablename = 'activity_hours'), 'no live updates for activity (not in the Realtime publication)');
 
 \echo 'ALL CHAT DATABASE TESTS PASSED'

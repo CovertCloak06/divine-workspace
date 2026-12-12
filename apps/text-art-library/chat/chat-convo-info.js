@@ -5,6 +5,7 @@ import { h, clear, avatar, nameOf, busy, shortTime, rankOf, rankChip } from './c
 import { homeScreen } from './chat-ui.js';
 import { joinLinkSection, requestsSection, groupLogSheet } from './chat-alliance.js';
 import { eventsSection } from './chat-events.js';
+import { activitySection } from './chat-activity.js';
 
 
 /* ---------------- chat info ---------------- */
@@ -167,6 +168,7 @@ export function conversationInfoScreen(app, { id }) {
       }
       if ('leaders_only' in c) wrap.append(writersSection(c));      // (an older database has no such setting)
       wrap.append(eventsSection(app, c));                          // 📅 Events: the next one, all of them, ＋ New event (leaders)
+      wrap.append(activitySection(app, c));                        // 📈 When members read the alliance chat (R5/R4 of alliances of 10+)
       wrap.append(h('h3', { class: 'chat-section-title', text: `People (${people.length || c.member_count})` }));
       if (leader) wrap.append(h('p', { class: 'chat-dim chat-hint', text: 'Tap someone to change their rank or remove them.' }));
       const listEl = h('div', { class: 'chat-people' });

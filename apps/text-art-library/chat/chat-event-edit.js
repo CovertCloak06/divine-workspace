@@ -3,6 +3,9 @@
 // time live under it), how often it repeats, how long it lasts and a note. The checks are
 // the database's checks; the database still has the last word and its words are shown.
 // Joe and Canyon have NO repeat chosen for you (the game's own rule is disputed).
+// From a time vote ("Use this time" → new event, Wave 4 step 4): the voted time is filled in
+// (preset), the leader picks the day (a voted weekday is pre-picked), and onSaved(id, minutes)
+// lets the poll remember the event.
 import { friendlyError } from './chat-api.js';
 import { h, field } from './chat-dom.js';
 import { forgetEvents } from './chat-event-data.js';
@@ -13,7 +16,7 @@ import {
 const p2 = (n) => String(n).padStart(2, '0');
 const AGAIN = 172800;               // Crazy Joe: "and again 2 days later"
 
-export function eventEditScreen(app, { id, event = null }) {
+export function eventEditScreen(app, { id, event = null, preset = null, onSaved = null }) {
   const api = app.api;
   const editing = !!event;
   const s = { kind: 'event-edit', title: editing ? 'Change event' : 'New event' };
@@ -41,6 +44,12 @@ export function eventEditScreen(app, { id, event = null }) {
     Object.assign(st, { dayMs: Math.floor(start / DAY) * DAY, hour: d.getUTCHours(), minute: d.getUTCMinutes(), every: event.every_s ?? null, extra: [...(event.extra_s || [])], duration: event.duration_s });
     st.other = !days.includes(st.dayMs);
   } else applyPreset(st.kind, true);
+  if (!editing && preset) {
+    st.hour = preset.hour;
+    st.minute = preset.minute;
+    // a voted weekday: its next day (today counts); otherwise the leader picks the day
+    if (preset.dow !== null && preset.dow !== undefined) st.dayMs = days.find((d) => new Date(d).getUTCDay() === Number(preset.dow)) ?? null;
+  }
   const snap = () => JSON.stringify([st.kind, st.title, st.dayMs, st.hour, st.minute, st.every ?? 'none', st.extra, st.duration, st.note]);
   let initial = snap();
   let saving = false;
@@ -172,12 +181,13 @@ export function eventEditScreen(app, { id, event = null }) {
     refresh();
     try {
       const f = firstMs();
-      await api.saveEvent(id, event?.id, {
+      const savedId = await api.saveEvent(id, event?.id, {
         kind: st.kind, title: st.title.trim(), first_at: sameSeries(f) ? event.first_at : new Date(f).toISOString(), every_s: st.every,
         extra_s: st.every === null ? [] : st.extra, duration_s: st.duration, until_at: event?.until_at ?? null, note: st.note.trim() || null,
       });
       forgetEvents(id);
       initial = snap();                                  // saved: leaving needs no question
+      if (onSaved && savedId) await onSaved(Number(savedId), st.hour * 60 + st.minute);
       app.toast('Saved');
       app.ifStillOn(s, () => app.back());
     } catch (e) { app.toast(friendlyError(e)); }
@@ -198,6 +208,7 @@ export function eventEditScreen(app, { id, event = null }) {
 
   const wrap = h('div', { class: 'chat-page ev-edit' },
     h('p', { class: 'chat-dim chat-hint', text: 'All times are game time (UTC). Times are set by your leaders; check the game.' }),
+    preset?.from ? h('p', { class: 'chat-note ev-from-vote', text: `Time from the vote: ${preset.from}. Pick the day.` }) : null,
     label('Type'), presetRow, presetNote,
     field('Name', nameInput),
     label('When is the next one?'), dayRow, dateInput,

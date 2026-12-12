@@ -323,6 +323,40 @@ export class ChatApi extends EventTarget {
   setEventReminder(eventId, minutes) { return this.rpc('set_event_reminder', { p_event: eventId, p_minutes: minutes }); }
   /** "Send me a test" to each of my phones (5 an hour). */
   pushTest() { return this.rpc('push_test'); }
+  // ---- polls and time votes (Wave 4 step 4) ----
+  /** R5/R4 (a group's owner or leaders): start a poll — one chat message with a poll card.
+   *  p: { mode: 'time'|'text', question, options: [{ utc_min, dow }] | [{ label }], multi, winners,
+   *  closesAt (ISO text or null = until closed), eventId }. Resolves the message's id. */
+  createPoll(conversationId, p) {
+    return this.rpc('create_poll', {
+      p_conversation: conversationId, p_mode: p.mode, p_question: p.question, p_options: p.options,
+      p_multi: !!p.multi, p_winners: p.winners, p_closes_at: p.closesAt ?? null, p_event: p.eventId ?? null,
+    });
+  }
+  /** My vote: the choices' numbers (idx), or "I can't make any" (cant). [] and false take it back. */
+  votePoll(pollId, picks, cant = false) { return this.rpc('vote_poll', { p_poll: pollId, p_picks: picks, p_cant: !!cant }); }
+  /** One row per choice with its count; names only for R5/R4 (the database decides). */
+  pollResults(pollId) { return this.rpc('poll_results', { p_poll: pollId }).then((r) => r || []); }
+  closePoll(pollId) { return this.rpc('close_poll', { p_poll: pollId }); }
+  /** R5/R4: a closed time vote's choice becomes an event's time of day (its day and repeat stay). */
+  usePollTime(pollId, idx, eventId = null) { return this.rpc('use_poll_time', { p_poll: pollId, p_idx: idx, p_event: eventId }); }
+  // ---- gift codes (Wave 4 step 5) ----
+  /** Any member of a group: share a gift code — one chat message with a gift card. p: { code,
+   *  endsOn ('YYYY-MM-DD', a UTC day, or null), note }. Resolves the message's id. */
+  shareGiftCode(conversationId, p) {
+    return this.rpc('share_gift_code', { p_conversation: conversationId, p_code: p.code, p_ends_on: p.endsOn || null, p_note: p.note || null });
+  }
+  /** My own state of a code: 'got' | 'failed' (reason: 'expired' | 'not_found' | 'limit' | 'had_it' | null) |
+   *  'hidden' | 'none' (Not done yet); 'ended' (the poster and leaders) ends it for everyone. */
+  markGiftCode(codeId, status, reason = null) { return this.rpc('mark_gift_code', { p_code: codeId, p_status: status, p_reason: reason }); }
+  /** The cards' numbers for up to 100 codes; codes of other groups (or gone) are not in the answer. */
+  giftStatus(ids) { return this.rpc('gift_code_status', { p_ids: ids }).then((r) => r || []); }
+  /** The codes of the last 14 days in all my groups (the ☰ "Gift codes" sheet). */
+  myGiftCodes() { return this.rpc('my_gift_codes').then((r) => r || []); }
+  // ---- the activity chart (Wave 4 step 6) ----
+  /** R5/R4 of an alliance of 10+: all 168 cells of the last 4 weeks, { dow (UTC, 0 = Sunday), hour (UTC),
+   *  people (rounded to the nearest 5; null when hidden), hidden (fewer than 5 people) }. */
+  allianceActivity(conversationId) { return this.rpc('alliance_activity', { p_conversation: conversationId }).then((r) => r || []); }
   /** The group's owner/R5: everyone may write (false), or only the owner and leaders (true). */
   setWhoCanWrite(conversationId, leadersOnly) {
     return this.rpc('set_who_can_write', { p_conversation: conversationId, p_leaders_only: !!leadersOnly });

@@ -18,6 +18,9 @@
  *     noReminders: true,         // the database before the reminders update: push_subscribe, push_unsubscribe,
  *                                //   my_push_devices, set_event_reminder and push_test do not exist (PGRST202),
  *                                //   events have no my_minutes, admin_capacity has no push_* numbers
+ *     noPolls: true,             // the database before the polls update (Wave 4 step 4): create_poll, vote_poll,
+ *                                //   poll_results, close_poll and use_poll_time do not exist (PGRST202), and
+ *                                //   messages have no card_kind / card_id
  *     pushKey: { publicKey, version } | null,  // what chat-push answers to GET (null: 503, not set up);
  *                                //   sessionStorage '__fakePushKey' (JSON) overrides it, so a test can change the
  *                                //   keys across a reload
@@ -42,6 +45,7 @@
     friendships: [], blocks: [], convos: new Map(), members: [], messages: [], reports: [], events: [],
     nextId: 1, nextSeq: 1, live: seed.live !== false, channels: new Set(), clients: new Set(), calls: [],
     revoked: new Set(), failNext: new Map(), delay: {},   // delay: { rpc_name: ms } — a slow reply (answered as of when it was asked)
+    out: {}, outPeak: {},                                  // slow replies on their way, now and at most, per rpc name
     hang: new Set(seed.hang || []),                        // rpc names whose replies never come
     cap: seed.cap || 200,                                  // people per group (chat_group_cap)
     loseReply: new Set(),                                  // rpc names that run, but whose reply is lost once (bad signal)
@@ -51,6 +55,7 @@
     chatEvents: [], nextEventId: 1, eventHits: {},         // Wave 4 step 1: the group's events (db.events is something else: live notices)
     pushDevices: [], nextDeviceId: 1, reminders: [], pushQueue: [], nextQueueId: 1, // Wave 4 step 2: phones, picks, the send queue
     pushHits: { sub: {}, reminder: {}, test: {} }, vapidVersion: 1, kicks: 0,
+    polls: [], pollHits: { poll: {}, vote: {} },          // Wave 4 step 4: polls (each with its options and votes)
   };
   window.__fakeChat = db;
   // the database before the announcements update (and the one before alliances, older still)
@@ -59,6 +64,8 @@
   const EVENT_FNS = new Set(['group_events', 'my_events', 'save_event', 'delete_event']);
   const noReminders = !!(seed.noReminders || seed.noEvents);
   const REMINDER_FNS = new Set(['push_subscribe', 'push_unsubscribe', 'my_push_devices', 'set_event_reminder', 'push_test']);
+  const noPolls = !!seed.noPolls;
+  const POLL_FNS = new Set(['create_poll', 'vote_poll', 'poll_results', 'close_poll', 'use_poll_time']);
   /** Reminders and waiting pushes whose event is gone go too (the foreign keys cascade). */
   const dropOrphanReminders = () => {
     const live = new Set(db.chatEvents.map((e) => e.id));
@@ -200,6 +207,7 @@
       client_id: m.sender_id === me ? (m.client_id || null) : null,
     };
     if (!noAnnounce) Object.assign(row, { announced_at: m.announced_at || null, announced_by: m.announced_by || null });
+    if (!noPolls) Object.assign(row, { card_kind: m.card_kind || null, card_id: m.card_id || null });
     return row;
   }
   const canWrite = (cid, me) => {
@@ -226,9 +234,17 @@
     const groupEvents = new Set(db.chatEvents.filter((e) => e.conversation_id === cid).map((e) => e.id));
     db.reminders = db.reminders.filter((r) => !(r.user_id === uid && groupEvents.has(r.event_id)));
     db.pushQueue = db.pushQueue.filter((q) => !(q.user_id === uid && groupEvents.has(q.event_id) && ['queued', 'sending'].includes(q.status)));
+    // polls are for members only too: that person's votes in this group go, and every open card is
+    // marked for a renumber ("X of Y voted" changed) — sent by the tick (db.pollTick)
+    for (const pl of db.polls) {
+      if (pl.conversation_id !== cid) continue;
+      pl.votes = pl.votes.filter((v) => v.user_id !== uid);
+      if (!pollClosed(pl)) pl.signal_due = true;
+    }
     const left = membersOf(cid);
     if (!left.length) {
       db.convos.delete(cid);
+      db.polls = db.polls.filter((pl) => pl.conversation_id !== cid);
       db.messages = db.messages.filter((m) => m.conversation_id !== cid);
       db.chatEvents = db.chatEvents.filter((e) => e.conversation_id !== cid);
       dropOrphanReminders();
@@ -758,9 +774,13 @@
         const theirs = m.sender_id ? rankIn(m.conversation_id, m.sender_id) : 0;
         if (!db.convos.get(m.conversation_id)?.is_group || mine < 4 || theirs >= mine) throw fail('You can only delete your own messages', '42501');
         logAction(m.conversation_id, me, 'delete', m.sender_id, (m.body || '') + (m.art_text ? `${m.body ? '\n' : ''}🎨 ${m.art_title || 'Art'}` : ''));
+      } else if (m.card_kind === 'poll' && rankIn(m.conversation_id, me) < 4) {
+        // (a poll goes with everyone's votes: your own only while you could start one there today)
+        throw fail(db.convos.get(m.conversation_id)?.is_alliance ? 'Only R5/R4 can delete polls' : 'Only the group\'s owner or leaders can delete polls', '42501');
       }
-      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null, announced_at: null, announced_by: null });
+      Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null, announced_at: null, announced_by: null, card_kind: null, card_id: null });
       db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
+      db.polls = db.polls.filter((pl) => pl.message_id !== m.id);
       touch(m);
       touchReplies(m.id);
     },
@@ -829,8 +849,9 @@
       requireAdmin(me);
       const m = db.messages.find((x) => x.id === p_message && !x.deleted_at);
       if (m) {
-        Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null, announced_at: null, announced_by: null });
+        Object.assign(m, { deleted_at: iso(), body: null, art_id: null, art_title: null, art_text: null, mentions: null, pinned_at: null, pinned_by: null, announced_at: null, announced_by: null, card_kind: null, card_id: null });
         db.reactions = db.reactions.filter((q) => q.message_id !== m.id);
+        db.polls = db.polls.filter((pl) => pl.message_id !== m.id);
         touch(m);
         touchReplies(m.id);
       }
@@ -946,6 +967,7 @@
       eventHit(me);
       db.chatEvents = db.chatEvents.filter((x) => x.id !== p_id);
       dropOrphanReminders();
+      for (const pl of db.polls) if (pl.event_id === p_id) pl.event_id = null;
       logAction(e.conversation_id, me, 'event', null, `Removed: ${e.title}`);
     },
   });
@@ -1069,6 +1091,447 @@
     },
   });
 
+  /* ---------- polls and time votes (Wave 4 step 4: supabase/migrations/20261215000000_chat_polls.sql) ---------- */
+  /** chat_poll_text: invisible / direction-changing / formatting / control characters out (the same
+   *  list as the database, built from code points), a no-break space made a space, white space collapsed. */
+  const POLL_STRIP = new RegExp('[' + [
+    [0x85, 0x85], [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180e],
+    [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x206f], [0x2800, 0x2800], [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff],
+    [0xffa0, 0xffa0], [0xfff9, 0xfffc], [0x1d173, 0x1d17a], [0xe0000, 0xe007f], [0xe0100, 0xe01ef],
+  ].map(([a, b]) => String.fromCodePoint(a) + (b > a ? '-' + String.fromCodePoint(b) : '')).join('') + ']', 'gu');
+  const POLL_CONTROL = new RegExp('[' + String.fromCodePoint(1) + '-' + String.fromCodePoint(0x1f) + String.fromCodePoint(0x7f) + ']', 'g');
+  const pollText = (v) => String(v ?? '').replace(POLL_STRIP, '').replaceAll(String.fromCodePoint(0xa0), ' ')
+    .replace(/\s+/g, ' ').replace(POLL_CONTROL, '').trim() || null;
+  /** chat_poll_closed: closed by a leader (or the tick), or past its deadline. */
+  const pollClosed = (pl) => pl.closed_at !== null || (!!pl.closes_at && Date.parse(pl.closes_at) <= Date.now());
+  const pollMsg = (pl) => db.messages.find((m) => m.id === pl.message_id) || null;
+  /** chat_poll_signal: the card's message is renumbered at most once a minute per poll; inside that
+   *  minute the poll is marked and the tick (db.pollTick) sends it. now: closing (always at once). */
+  const pollSignal = (pl, now) => {
+    if (now || pl.signal_at === null || pl.signal_at <= Date.now() - 60000) {
+      pl.signal_at = Date.now();
+      pl.signal_due = false;
+      const m = pollMsg(pl);
+      if (m) touch(m, false);
+    } else pl.signal_due = true;
+  };
+  const pollOf = (id) => db.polls.find((x) => x.id === id) || null;
+  const nameKey = (p) => [String(p.display_name || p.username || '').toLowerCase(), p.username || ''];
+  const namesOf = (ids) => ids.map((u) => db.profiles.get(u)).filter(Boolean)
+    .sort((a, b) => { const [x, y] = [nameKey(a), nameKey(b)]; return x[0].localeCompare(y[0]) || x[1].localeCompare(y[1]); })
+    .map((p) => p.display_name || p.username);
+  /** push_tick's polls part: overdue polls are stamped closed at their deadline (one signal each); a
+   *  held-back vote signal goes out once its minute is over. */
+  db.pollTick = () => {
+    const now = Date.now();
+    for (const pl of db.polls) {
+      const m = pollMsg(pl);
+      if (pl.closed_at === null && pl.closes_at && Date.parse(pl.closes_at) <= now) {
+        Object.assign(pl, { closed_at: pl.closes_at, signal_due: false, signal_at: now });
+        if (m) touch(m, false);
+      } else if (pl.signal_due && pl.closed_at === null && (pl.signal_at === null || pl.signal_at <= now - 60000)) {
+        Object.assign(pl, { signal_due: false, signal_at: now });
+        if (m) touch(m, false);
+      }
+    }
+  };
+  Object.assign(RPC, {
+    create_poll(me, { p_conversation, p_mode, p_question, p_options, p_multi, p_winners, p_closes_at, p_event = null }) {
+      requireMember(me);
+      const c = db.convos.get(p_conversation);
+      if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+      if (!c.is_group) throw fail('Polls are only for groups', '22023');
+      if (rankIn(p_conversation, me) < 4) throw fail(c.is_alliance ? 'Only R5/R4 can start polls' : 'Only the group\'s owner or leaders can start polls', '42501');
+      if (!['time', 'text'].includes(p_mode)) throw fail('Pick the kind of poll', '22023');
+      const q = pollText(p_question);
+      if (!q) throw fail('Write the question', '22023');
+      if ([...q].length > 140) throw fail('Questions can be up to 140 characters', '22001');
+      if (!Array.isArray(p_options) || p_options.length < 2 || p_options.length > 10) throw fail('Add 2 to 10 choices', '22023');
+      const opts = [];
+      for (const o of p_options) {
+        const obj = o && typeof o === 'object' && !Array.isArray(o) ? o : null;
+        if (p_mode === 'time') {
+          const u = obj ? obj.utc_min : undefined;
+          const d = obj ? obj.dow : undefined;
+          if (!Number.isInteger(u) || u < 0 || u > 1439 || (d !== undefined && d !== null && !(Number.isInteger(d) && d >= 0 && d <= 6))) throw fail('Pick a time for every choice', '22023');
+          if (u % 5) throw fail('Times go in 5-minute steps', '22023');
+          opts.push({ label: null, utc_min: u, dow: Number.isInteger(d) ? d : null });
+        } else {
+          const l = pollText(obj && typeof obj.label === 'string' ? obj.label : null);
+          if (!l) throw fail('Fill in every answer', '22023');
+          if ([...l].length > 60) throw fail('Answers can be up to 60 characters', '22001');
+          opts.push({ label: l, utc_min: null, dow: null });
+        }
+      }
+      const keys = opts.map((o) => (p_mode === 'time' ? `${o.utc_min}|${o.dow ?? -1}` : o.label.toLowerCase()));
+      if (new Set(keys).size < keys.length) throw fail(p_mode === 'time' ? 'Each time can only be in the poll once' : 'Each answer can only be in the poll once', '22023');
+      if (typeof p_multi !== 'boolean' || ![1, 2].includes(p_winners) || (p_multi && p_winners === 2)) throw fail('Pick how people vote', '22023');
+      if (p_winners === 2 && opts.length < 3) throw fail('Add at least 3 choices to pick the 2 best', '22023');
+      if (p_closes_at !== null && p_closes_at !== undefined) {
+        const t = Date.parse(p_closes_at);
+        if (!(t > Date.now() + 60000 && t <= Date.now() + 14 * 86400000)) throw fail('Pick when the poll closes', '22023');
+      }
+      if (p_event !== null && p_event !== undefined) {
+        if (p_mode !== 'time') throw fail('Only a time vote can be for an event', '22023');
+        if (!db.chatEvents.some((e) => e.id === p_event && e.conversation_id === p_conversation)) throw fail('That event is gone', '22023');
+      }
+      if (db.polls.filter((x) => x.conversation_id === p_conversation && !pollClosed(x)).length >= 10) throw fail('Up to 10 open polls per group — close one first', '54000');
+      if (!hit(db.pollHits.poll, me, 10, 86400000)) throw fail('Up to 10 polls a day — try again tomorrow', '54000');
+      const day = (d) => (d === null ? -1 : (d + 6) % 7);                // any day first, then Monday to Sunday
+      if (p_mode === 'time') opts.sort((a, b) => day(a.dow) - day(b.dow) || a.utc_min - b.utc_min);
+      const pid = db.polls.reduce((n, x) => Math.max(n, x.id), 0) + 1;
+      const pl = {
+        id: pid, conversation_id: p_conversation, message_id: null, created_by: me, mode: p_mode, question: q, multi: p_multi, winners: p_winners,
+        closes_at: p_closes_at ? new Date(Date.parse(p_closes_at)).toISOString() : null, closed_at: null, event_id: p_event ?? null,
+        signal_at: null, signal_due: false, created_at: iso(), options: opts.map((o, i) => ({ idx: i, ...o })), votes: [],
+      };
+      db.polls.push(pl);
+      const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body: `📊 ${q}`, art_id: null, art_title: null, art_text: null, created_at: iso(), deleted_at: null,
+        reply_to: null, mentions: null, pinned_at: null, pinned_by: null, client_id: null, card_kind: 'poll', card_id: pid };
+      row.announced_at = c.leaders_only ? iso() : null;              // a leaders-only chat: an announcement, like everything leaders write there
+      row.announced_by = c.leaders_only ? me : null;
+      db.messages.push(row);
+      pl.message_id = row.id;
+      c.last_message_at = row.created_at;
+      touch(row);
+      return row.id;
+    },
+    vote_poll(me, { p_poll, p_picks = [], p_cant = false }) {
+      requireMember(me);
+      const raw = p_picks || [];
+      // at most 10 picks, as a plain list: refused before anything is looked up
+      if (raw.length > 10 || raw.some(Array.isArray)) throw fail('Pick one of the poll\'s answers', '22023');
+      const pl = pollOf(p_poll);
+      // a poll that does not exist and one in a group you are not in get the same answer
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
+      if (pollClosed(pl)) throw fail('This poll is closed', '22023');
+      if (raw.some((x) => x === null || !pl.options.some((o) => o.idx === x))) throw fail('Pick one of the poll\'s answers', '22023');
+      const picks = [...new Set(raw)].sort((a, b) => a - b);
+      const cant = !!p_cant;
+      if (cant && pl.mode !== 'time') throw fail('That is only for time votes', '22023');
+      if (cant && picks.length) throw fail('Pick times or “I can\'t make any” — not both', '22023');
+      if (!pl.multi && picks.length > pl.winners) throw fail(pl.winners === 1 ? 'Pick just one' : 'Pick up to 2', '22023');
+      const old = pl.votes.find((v) => v.user_id === me);
+      if ((old && old.cant === cant && JSON.stringify(old.picks) === JSON.stringify(picks)) || (!old && !picks.length && !cant)) return null;
+      if (!hit(db.pollHits.vote, me, 60, 3600000)) throw fail('Up to 60 votes an hour — try again later', '54000');
+      if (!picks.length && !cant) pl.votes = pl.votes.filter((v) => v !== old);
+      else if (old) Object.assign(old, { picks, cant, voted_at: iso() });
+      else pl.votes.push({ user_id: me, picks, cant, voted_at: iso() });
+      pollSignal(pl, false);
+      return null;
+    },
+    poll_results(me, { p_poll }) {
+      requireMember(me);
+      const pl = pollOf(p_poll);
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
+      const lead = rankIn(pl.conversation_id, me) >= 4;
+      const mine = pl.votes.find((v) => v.user_id === me) || null;
+      const ev = pl.event_id ? db.chatEvents.find((e) => e.id === pl.event_id) : null;
+      const m = pollMsg(pl);
+      return pl.options.map((o) => ({
+        idx: o.idx, label: o.label, utc_min: o.utc_min, dow: o.dow,
+        votes: pl.votes.filter((v) => v.picks.includes(o.idx)).length,
+        voters: pl.votes.length, member_count: membersOf(pl.conversation_id).length,
+        names: lead ? namesOf(pl.votes.filter((v) => v.picks.includes(o.idx)).map((v) => v.user_id)) : null,
+        my_picks: mine ? mine.picks.slice() : null, my_cant: mine ? mine.cant : false,
+        closed: pollClosed(pl), closes_at: pl.closes_at,
+        mode: pl.mode, question: pl.question, multi: pl.multi, winners: pl.winners,
+        cant: pl.votes.filter((v) => v.cant).length,
+        cant_names: lead ? namesOf(pl.votes.filter((v) => v.cant).map((v) => v.user_id)) : null,
+        event_id: ev ? ev.id : null, event_title: ev ? ev.title : null,
+        seq: m ? m.seq : null,
+      }));
+    },
+    close_poll(me, { p_poll }) {
+      requireMember(me);
+      const pl = pollOf(p_poll);
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
+      if (rankIn(pl.conversation_id, me) < 4) throw fail(db.convos.get(pl.conversation_id)?.is_alliance ? 'Only R5/R4 can close polls' : 'Only the group\'s owner or leaders can close polls', '42501');
+      if (pollClosed(pl)) return null;
+      pl.closed_at = iso();
+      pollSignal(pl, true);
+      return null;
+    },
+    use_poll_time(me, { p_poll, p_idx, p_event = null }) {
+      requireMember(me);
+      const pl = pollOf(p_poll);
+      if (!pl || !isMember(pl.conversation_id, me)) throw fail('That poll is gone', '22023');
+      eventRights(me, pl.conversation_id);
+      if (pl.mode !== 'time') throw fail('Only a time vote can set an event\'s time', '22023');
+      if (!pollClosed(pl)) throw fail('Close the poll first', '22023');
+      const o = pl.options.find((x) => x.idx === p_idx);
+      if (!o) throw fail('Pick one of the poll\'s answers', '22023');
+      const evId = p_event ?? pl.event_id;
+      if (evId === null || evId === undefined) throw fail('Pick the event to change', '22023');
+      const ev = db.chatEvents.find((e) => e.id === evId && e.conversation_id === pl.conversation_id);
+      if (!ev) throw fail('That event is gone', '22023');
+      const now = Date.now();
+      const next = eventNext({ ...ev, extra_s: [] }, now);
+      if (next === null) throw fail('That event is over — make a new one instead', '22023');
+      if (Math.floor((next % 86400000) / 60000) !== o.utc_min) {
+        const first = Math.floor(next / 86400000) * 86400000 + o.utc_min * 60000;
+        if (eventNext({ ...ev, first_at: new Date(first).toISOString() }, now) === null) throw fail('That would end the event — change its day in the event editor', '22023');
+        RPC.save_event(me, { p_conversation: pl.conversation_id, p_id: ev.id, p_kind: ev.kind, p_title: ev.title, p_first_at: new Date(first).toISOString(),
+          p_every_s: ev.every_s, p_extra_s: ev.extra_s, p_duration_s: ev.duration_s, p_until_at: ev.until_at, p_note: ev.note });
+        pl.event_id = ev.id;
+      } else if (pl.event_id === null) pl.event_id = ev.id;       // already at that time: only a vote for no event takes it on
+      return ev.id;
+    },
+  });
+
+  /* ---------- gift codes (Wave 4 step 5: supabase/migrations/20261216000000_chat_gift_codes.sql) ----------
+   * Seed noGifts: true — the database before the gift-code update: share_gift_code, mark_gift_code,
+   * gift_code_status and my_gift_codes do not exist (PGRST202) and my_conversations has no gift_pending.
+   * Every older database (noPolls, noEvents, noReminders, noAnnounceShape, oldConvoShape) has none either.
+   * State: db.giftCodes [{ id, conversation_id, message_id, code, ends_on, ended_at, note, posted_by,
+   * posted_at }], db.giftMarks [{ code_id, user_id, status, reason, marked_at }], db.giftHits (the limits).
+   * The database's triggers are mirrored by giftSync(): a code goes with its group and its message (a
+   * deleted message deletes its code); a mark goes with its code, its account, and its person's
+   * membership of the group. It runs after every path that removes people or deletes messages (the RPCs
+   * are wrapped here, so this section stays apart from the rest) and before every gift read. */
+  const noGifts = !!(seed.noGifts || noPolls || seed.noEvents || noReminders || noAnnounce);
+  Object.assign(db, { giftCodes: [], giftMarks: [], giftHits: { share: {}, mark: {} }, nextGiftId: 1 });
+  const GIFT_KEEP = '__fakeChatGifts';
+  if (seed.persist) {                  // (kept across reloads with the rest, see "seed" below)
+    try { const kept = JSON.parse(sessionStorage.getItem(GIFT_KEEP) || 'null'); if (kept) Object.assign(db, kept); } catch { /* none */ }
+    window.addEventListener('pagehide', () => {
+      sessionStorage.setItem(GIFT_KEEP, JSON.stringify({ giftCodes: db.giftCodes, giftMarks: db.giftMarks, giftHits: db.giftHits, nextGiftId: db.nextGiftId }));
+    });
+  }
+  const GIFT_DAY = 86400000;
+  const utcToday = () => new Date().toISOString().slice(0, 10);
+  const giftSync = () => {
+    db.giftCodes = db.giftCodes.filter((g) => db.convos.has(g.conversation_id)
+      && (g.message_id === null || db.messages.some((m) => m.id === g.message_id && !m.deleted_at)));
+    const live = new Map(db.giftCodes.map((g) => [g.id, g]));
+    db.giftMarks = db.giftMarks.filter((k) => live.has(k.code_id) && db.profiles.has(k.user_id) && isMember(live.get(k.code_id).conversation_id, k.user_id));
+  };
+  db.giftSync = giftSync;
+  /** chat_gift_ended: marked ended, or past its end date (a UTC day; it still works on that day). */
+  const giftEnded = (g) => g.ended_at !== null || (!!g.ends_on && g.ends_on < utcToday());
+  const giftOf = (id) => db.giftCodes.find((g) => g.id === id) || null;
+  /** chat_gift_rows: one code as person `me` sees it. */
+  const giftRow = (g, me) => {
+    const ks = db.giftMarks.filter((k) => k.code_id === g.id);
+    const failed = (r) => ks.filter((k) => k.status === 'failed' && k.reason === r).length;
+    const lastGot = ks.filter((k) => k.status === 'got').map((k) => k.marked_at).sort().pop() || null;
+    const mk = ks.find((k) => k.user_id === me) || null;
+    const m = db.messages.find((x) => x.id === g.message_id);
+    return {
+      code_id: g.id, conversation_id: g.conversation_id, message_id: g.message_id, code: g.code, ends_on: g.ends_on, ended: giftEnded(g),
+      posted_at: g.posted_at, note: g.note, posted_by: g.posted_by,
+      got: ks.filter((k) => k.status === 'got').length, failed_expired: failed('expired'), failed_not_found: failed('not_found'),
+      failed_limit: failed('limit'), failed_other: failed(null), failed_had_it: failed('had_it'),
+      failed_since_got: ks.filter((k) => k.status === 'failed' && k.reason !== 'had_it' && (lastGot === null || k.marked_at > lastGot)).length,
+      mine: mk ? mk.status : null, mine_reason: mk ? mk.reason : null,
+      can_end: g.posted_by === me || rankIn(g.conversation_id, me) >= 4,
+      seq: m ? m.seq : null,
+    };
+  };
+  const STATUS_COLS = ['code_id', 'code', 'ends_on', 'ended', 'posted_at', 'got', 'failed_expired', 'failed_not_found', 'failed_limit', 'mine', 'mine_reason',
+    'note', 'failed_other', 'failed_had_it', 'failed_since_got', 'can_end', 'seq'];
+  const LIST_COLS = ['code_id', 'conversation_id', 'group_name', 'is_alliance', 'alliance_tag', 'message_id', 'code', 'ends_on', 'ended', 'posted_at', 'note',
+    'posted_by_name', 'got', 'failed_expired', 'failed_not_found', 'failed_limit', 'failed_other', 'failed_had_it', 'failed_since_got', 'mine', 'mine_reason',
+    'can_end', 'pending'];
+  const cols = (row, names) => Object.fromEntries(names.map((k) => [k, row[k]]));
+  /** my_conversations.gift_pending: posted here after I joined, under 14 days old, not ended, not marked by
+   *  me, not posted by me, not from someone I blocked — at most 9. */
+  const giftPending = (me, cid) => {
+    const mem = db.members.find((m) => m.conversation_id === cid && m.user_id === me);
+    if (!mem) return 0;
+    return Math.min(9, db.giftCodes.filter((g) => g.conversation_id === cid && g.posted_at > mem.joined_at && g.posted_by !== me
+      && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY && !giftEnded(g)
+      && !db.giftMarks.some((k) => k.code_id === g.id && k.user_id === me) && !iBlockedThem(me, g.posted_by)).length);
+  };
+  if (!noGifts) {
+    const convosBefore = RPC.my_conversations;
+    RPC.my_conversations = (me, args) => {
+      const rows = convosBefore(me, args);
+      giftSync();
+      return rows.map((row) => ({ ...row, gift_pending: giftPending(me, row.id) }));
+    };
+    // leaving, removal and bans drop that person's marks; deleting a message deletes its code (the triggers)
+    for (const name of ['leave_conversation', 'remove_group_member', 'admin_remove_from_group', 'delete_message', 'admin_delete_message']) {
+      const before = RPC[name];
+      RPC[name] = (me, args) => { try { return before(me, args); } finally { giftSync(); } };
+    }
+    Object.assign(RPC, {
+      share_gift_code(me, { p_conversation, p_code, p_ends_on = null, p_note = null }) {
+        requireMember(me);
+        giftSync();
+        const c = db.convos.get(p_conversation);
+        if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+        if (!c.is_group) throw fail('Gift codes are only for groups', '22023');
+        if (c.leaders_only && rankIn(p_conversation, me) < 4) throw fail(c.is_alliance ? 'Only R5/R4 can write here' : 'Only the owner and leaders can write here', '42501');
+        const code = String(p_code ?? '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+        if (!code) throw fail('Type the gift code', '22023');
+        if (!/^[A-Za-z0-9]{4,24}$/.test(code)) throw fail('A gift code is 4 to 24 letters and numbers (no spaces)', '22023');
+        if (p_ends_on !== null && p_ends_on !== undefined) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p_ends_on))) throw fail(`invalid input syntax for type date: "${p_ends_on}"`, '22007');
+          if (p_ends_on < utcToday() || p_ends_on > new Date(Date.now() + 60 * GIFT_DAY).toISOString().slice(0, 10)) throw fail('Pick an end date from today to 60 days ahead', '22023');
+        }
+        const note = pollText(p_note);
+        if (note && [...note].length > 140) throw fail('Notes can be up to 140 characters', '22001');
+        // the same code without regard to capitals (lower(code)); the code itself is kept as typed
+        if (db.giftCodes.some((g) => g.conversation_id === p_conversation && g.code.toLowerCase() === code.toLowerCase() && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY)) {
+          throw fail('This code was already shared here', '23505');
+        }
+        if (!hit(db.giftHits.share, me, 10, GIFT_DAY)) throw fail('Up to 10 gift codes a day — try again tomorrow', '54000');
+        const g = { id: db.nextGiftId++, conversation_id: p_conversation, message_id: null, code, ends_on: p_ends_on || null, ended_at: null, note: note || null, posted_by: me, posted_at: iso() };
+        db.giftCodes.push(g);
+        const row = { id: db.nextId++, conversation_id: p_conversation, sender_id: me, body: `🎁 ${code}${note ? ` — ${note}` : ''}`, art_id: null, art_title: null, art_text: null,
+          created_at: iso(), deleted_at: null, reply_to: null, mentions: null, pinned_at: null, pinned_by: null, client_id: null, card_kind: 'gift', card_id: g.id };
+        row.announced_at = c.leaders_only ? iso() : null;              // a leaders-only chat: an announcement, like everything leaders write there
+        row.announced_by = c.leaders_only ? me : null;
+        db.messages.push(row);
+        g.message_id = row.id;
+        c.last_message_at = row.created_at;
+        touch(row);
+        return row.id;
+      },
+      mark_gift_code(me, { p_code, p_status, p_reason = null }) {
+        requireMember(me);
+        giftSync();
+        const g = giftOf(p_code);
+        // a missing code and another group's code: the same answer (no telling which ids exist)
+        if (!g || !isMember(g.conversation_id, me)) throw fail('That gift code is gone', '22023');
+        if (!['got', 'failed', 'hidden', 'none', 'ended'].includes(p_status)) throw fail('Pick what happened with the code', '22023');
+        const reason = p_reason ?? null;
+        if (reason !== null && p_status !== 'failed') throw fail('A reason only goes with “Didn\'t work”', '22023');
+        if (reason !== null && !['expired', 'not_found', 'limit', 'had_it'].includes(reason)) throw fail('Pick one of the reasons', '22023');
+        if (p_status === 'ended') {
+          if (!(g.posted_by === me || rankIn(g.conversation_id, me) >= 4)) {
+            throw fail(db.convos.get(g.conversation_id)?.is_alliance ? 'Only the poster or R5/R4 can mark a code as ended' : 'Only the poster, the owner or leaders can mark a code as ended', '42501');
+          }
+          if (g.ended_at === null) {
+            g.ended_at = iso();
+            const m = db.messages.find((x) => x.id === g.message_id);
+            if (m) touch(m, false);                                     // once: every phone re-reads that card
+          }
+          return null;
+        }
+        const old = db.giftMarks.find((k) => k.code_id === g.id && k.user_id === me) || null;
+        if ((old && old.status === p_status && old.reason === reason) || (!old && p_status === 'none')) return null;   // nothing changed: no cost
+        if (!hit(db.giftHits.mark, me, 120, 3600000)) throw fail('Up to 120 taps on gift codes an hour — try again later', '54000');
+        if (p_status === 'none') db.giftMarks = db.giftMarks.filter((k) => k !== old);
+        else if (old) Object.assign(old, { status: p_status, reason, marked_at: iso() });
+        else db.giftMarks.push({ code_id: g.id, user_id: me, status: p_status, reason, marked_at: iso() });
+        return null;                                                     // (no live signal)
+      },
+      gift_code_status(me, { p_ids = null }) {
+        // the size first, before anything else (cardinality > 200, or a nested array)
+        if ((p_ids || []).flat(Infinity).length > 200 || (p_ids || []).some(Array.isArray)) throw fail('Up to 100 codes at a time', '22023');
+        requireMember(me);
+        giftSync();
+        const ids = [...new Set((p_ids || []).filter((x) => x !== null && x !== undefined))];
+        if (ids.length > 100) throw fail('Up to 100 codes at a time', '22023');
+        return db.giftCodes.filter((g) => ids.includes(g.id) && isMember(g.conversation_id, me)).sort((a, b) => a.id - b.id)
+          .map((g) => cols(giftRow(g, me), STATUS_COLS));
+      },
+      my_gift_codes(me) {
+        requireMember(me);
+        giftSync();
+        // codes still to redeem (pending) first, so the cap of 100 never cuts one off; then newest first
+        return db.giftCodes.filter((g) => isMember(g.conversation_id, me) && Date.parse(g.posted_at) > Date.now() - 14 * GIFT_DAY && !iBlockedThem(me, g.posted_by))
+          .map((g) => {
+            const r = giftRow(g, me);
+            const c = db.convos.get(g.conversation_id);
+            const mem = db.members.find((m) => m.conversation_id === g.conversation_id && m.user_id === me);
+            const p = g.posted_by ? db.profiles.get(g.posted_by) : null;
+            return cols({ ...r, group_name: c.name, is_alliance: !!c.is_alliance, alliance_tag: c.alliance_tag || null,
+              posted_by_name: p ? (p.display_name || p.username) : null,
+              pending: g.posted_at > mem.joined_at && !r.ended && r.mine === null && g.posted_by !== me }, LIST_COLS);
+          })
+          .sort((a, b) => Number(b.pending) - Number(a.pending) || b.posted_at.localeCompare(a.posted_at) || b.code_id - a.code_id).slice(0, 100);
+      },
+    });
+  }
+
+  /* ---------- the activity chart (Wave 4 step 6: supabase/migrations/20261217000000_chat_activity.sql) ----------
+   * Seed noActivity: true — the database before this update: alliance_activity does not exist (PGRST202) and
+   * mark_read keeps no hour bits. Every older database (noGifts and older) has none either.
+   * State: db.activity [{ conversation_id, user_id, day ('YYYY-MM-DD', a UTC day), mask (bit h = UTC hour h) }],
+   * db.activityWrites (how many times mark_read wrote: the database writes only when the hour's bit is new),
+   * db.activityHits (the limit). db.seedActivity(groupId, [[username or id, 'YYYY-MM-DD', [hours]], …]) plants
+   * rows as they are (also for people outside the group). db.joinedDaysAgo(groupId, days, [usernames] | null)
+   * moves joins back (null: everyone) — only members in for a week count, as in the database. Leaving, removal
+   * and bans delete that person's rows for the group (the trigger), deleting an account all of theirs; mirrored
+   * by activitySync(); alliance_activity counts current members in for a week only, over the 28 complete UTC days
+   * before today. */
+  const noActivity = !!(seed.noActivity || noGifts);
+  Object.assign(db, { activity: [], activityWrites: 0, activityHits: {} });
+  const activityDay = (day, add) => new Date(Date.parse(`${day}T00:00:00Z`) + add * GIFT_DAY).toISOString().slice(0, 10);
+  // "settled": joined at least 7 days before the start of today (UTC) — a day line, like the database's
+  const settled = (m) => Date.parse(m.joined_at) <= Date.parse(`${activityDay(utcToday(), -7)}T00:00:00Z`);
+  const settledCount = (cid) => membersOf(cid).filter(settled).length;
+  db.joinedDaysAgo = (cid, days, names = null) => {
+    const ids = names && new Set(names.map((n) => profileByName(n)?.id || n));
+    const t = new Date(Date.now() - days * GIFT_DAY).toISOString();
+    for (const m of db.members) if (m.conversation_id === cid && (!ids || ids.has(m.user_id))) m.joined_at = t;
+  };
+  const activitySync = () => { db.activity = db.activity.filter((a) => db.convos.has(a.conversation_id) && db.profiles.has(a.user_id)); };
+  db.seedActivity = (cid, list) => {
+    for (const [who, day, hours] of list) {
+      const uid = profileByName(who)?.id || who;
+      const bits = hours.reduce((m, hr) => m | (1 << hr), 0);
+      const row = db.activity.find((a) => a.conversation_id === cid && a.user_id === uid && a.day === day);
+      if (row) row.mask |= bits; else db.activity.push({ conversation_id: cid, user_id: uid, day, mask: bits });
+    }
+  };
+  if (!noActivity) {
+    // mark_read: its work unchanged, then (a member of an alliance of 10+ members in for a week) this UTC hour's
+    // bit, written only when new (the database decides that first, with plain reads, and never fails on it)
+    const markReadBefore = RPC.mark_read;
+    RPC.mark_read = (me, args) => {
+      const out = markReadBefore(me, args);
+      const cid = args.p_conversation;
+      if (isMember(cid, me) && db.convos.get(cid)?.is_alliance) {
+        const now = new Date();
+        const day = now.toISOString().slice(0, 10);
+        const bit = 1 << now.getUTCHours();
+        const row = db.activity.find((a) => a.conversation_id === cid && a.user_id === me && a.day === day);
+        if (!(row && (row.mask & bit)) && settledCount(cid) >= 10) {
+          if (row) row.mask |= bit; else db.activity.push({ conversation_id: cid, user_id: me, day, mask: bit });
+          db.activityWrites += 1;
+        }
+      }
+      return out;
+    };
+    // leaving, removal and bans delete that person's rows for that group (the trigger)
+    for (const name of ['leave_conversation', 'remove_group_member', 'admin_remove_from_group']) {
+      const before = RPC[name];
+      RPC[name] = (me, args) => {
+        const gone = new Set(db.members.map((m) => `${m.conversation_id}|${m.user_id}`));
+        try { return before(me, args); } finally {
+          for (const m of db.members) gone.delete(`${m.conversation_id}|${m.user_id}`);
+          db.activity = db.activity.filter((a) => !gone.has(`${a.conversation_id}|${a.user_id}`));
+        }
+      };
+    }
+    Object.assign(RPC, {
+      alliance_activity(me, { p_conversation }) {
+        requireMember(me);
+        activitySync();
+        const c = db.convos.get(p_conversation);
+        if (!c || !isMember(p_conversation, me)) throw fail('You are not in this chat', '42501');
+        if (!c.is_alliance) throw fail('This chart is only for alliances', '22023');
+        if (rankIn(p_conversation, me) < 4) throw fail('Only R5/R4 can see when members read the chat', '42501');
+        if (settledCount(p_conversation) < 10) throw fail('The chart is for alliances of 10 or more members who joined at least a week ago', '22023');
+        if (!hit(db.activityHits, me, 30, 3600000)) throw fail('Up to 30 looks an hour — try again later', '54000');
+        const today = utcToday();
+        const first = activityDay(today, -28);                 // the 28 complete UTC days before today
+        const counted = new Set(membersOf(p_conversation).filter(settled).map((m) => m.user_id));
+        const people = Array.from({ length: 168 }, () => new Set());
+        for (const a of db.activity) {
+          if (a.conversation_id !== p_conversation || a.day < first || a.day >= today || !counted.has(a.user_id)) continue;
+          const dow = new Date(`${a.day}T00:00:00Z`).getUTCDay();
+          for (let hr = 0; hr < 24; hr++) if (a.mask & (1 << hr)) people[dow * 24 + hr].add(a.user_id);
+        }
+        return people.map((s, i) => ({ dow: Math.floor(i / 24), hour: i % 24, people: s.size < 5 ? null : Math.round(s.size / 5) * 5, hidden: s.size < 5 }));
+      },
+    });
+  }
+
   function runOrError(fn) {
     try { return { data: fn() ?? null, error: null }; } catch (e) { return { data: null, error: { message: e.message, code: e.code, details: null, hint: null } }; }
   }
@@ -1077,7 +1540,8 @@
     db.calls.push({ uid, name, args });
     const injected = db.failNext.get(name);
     if (injected) { db.failNext.delete(name); throw fail(injected.message, injected.code || 'P0001'); }
-    const fn = (noAnnounce && ANNOUNCE_FNS.has(name)) || (seed.noEvents && EVENT_FNS.has(name)) || (noReminders && REMINDER_FNS.has(name)) ? null : RPC[name];
+    const fn = (noAnnounce && ANNOUNCE_FNS.has(name)) || (seed.noEvents && EVENT_FNS.has(name)) || (noReminders && REMINDER_FNS.has(name))
+      || (noPolls && POLL_FNS.has(name)) ? null : RPC[name];
     if (!fn) throw fail(`Could not find the function public.${name}`, 'PGRST202');
     if (!uid) throw fail(`permission denied for function ${name}`, '42501');
     return fn(uid, args || {});
@@ -1157,7 +1621,12 @@
         if (!wait) return run();
         // like the real database: the answer is as of the moment it was asked, it just arrives late
         const answer = JSON.parse(JSON.stringify(runOrError(() => runRpc(currentUid(), name, args))));
-        return new Promise((r) => setTimeout(() => r(answer.error ? { data: null, error: answer.error } : { data: answer.data, error: null }), wait));
+        db.out[name] = (db.out[name] || 0) + 1;
+        db.outPeak[name] = Math.max(db.outPeak[name] || 0, db.out[name]);
+        return new Promise((r) => setTimeout(() => {
+          db.out[name] -= 1;
+          r(answer.error ? { data: null, error: answer.error } : { data: answer.data, error: null });
+        }, wait));
       },
       from: (table) => {
         const q = { filters: [] };
@@ -1290,6 +1759,7 @@
         if (m.pinned_by === target) m.pinned_by = null;
         if (m.announced_by === target) m.announced_by = null;
       }
+      db.activity = db.activity.filter((a) => a.user_id !== target);     // (the activity rows' foreign key)
       db.profiles.delete(target);
       db.users.delete(target);
       return reply(200, { ok: true });
@@ -1301,7 +1771,7 @@
   // seed.persist: keep the backend across page reloads in this tab ("the phone closed the app")
   const PERSIST = '__fakeChatDb';
   const MAPS = ['users', 'profiles', 'invites', 'convos'];
-  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log', 'joinRequests', 'chatEvents', 'pushDevices', 'reminders', 'pushQueue'];
+  const LISTS = ['friendships', 'blocks', 'members', 'messages', 'reports', 'events', 'reactions', 'log', 'joinRequests', 'chatEvents', 'pushDevices', 'reminders', 'pushQueue', 'polls'];
   let saved = null;
   if (seed.persist) {
     try { saved = JSON.parse(sessionStorage.getItem(PERSIST) || 'null'); } catch { saved = null; }
