@@ -95,7 +95,9 @@ apps/text-art-library/
 ├── README.md
 │
 ├── chat/                 # Frostline chat (browser side) — see "Chat" below
-├── tools/                # ☰ Game tools (no account): Game time & events — see "Chat" below
+├── tools/                # ☰ Game tools (no account): Game time & events — see "Chat" below;
+│                         #   also ☰ › My look (my-look.js / .css) — see "My look" below
+├── scripts/look-diff.mjs # screenshot diff of the default look between two versions
 ├── vendor/               # pinned third-party files (Supabase browser library)
 ├── supabase/             # chat backend: migrations/ (database) + functions/ (Edge Function)
 │
@@ -174,6 +176,8 @@ the menu (☰), for everyone; the ☰ button shows a red count for unread messag
   sign out) and **Chat admin** (chat admins only).
 - **Art** — Favorites (grey count), Submit art, My art, Drafts (gallery editor), Share Frostline
   (copies the site link). None of these ever needs a sign-in.
+- **Game tools** — Game time & events, Speedup calculator (no sign-in).
+- **🎨 My look** (wos135) — this device's own colours and text size (see "My look" below).
 - **Send Feedback**, then **Editor tools** (gallery editor only): Bug Inbox, Analytics, Character
   Palette, Site Text, Change Password.
 
@@ -597,6 +601,92 @@ alliance fields. Red counts always mean "new for you" in chat; gallery counts ar
   about a week with very little use (it emails the owner a week before); a paused project is resumed
   from the Supabase dashboard (Resume project) within 90 days with everything intact.
 
+## My look (wos135)
+
+**☰ › 🎨 My look** (its own row, between Game tools and Send Feedback; for everyone, no sign-in)
+lets each person pick how Frostline looks **on their device**. It opens in the Game tools overlay
+(Back and Esc close it) and every change shows at once — the screen has a small sample at the top.
+
+- **Ready-made looks** (a radio group; arrow keys move and choose): **Frostline** (the site's own
+  look, i.e. whatever the editor set with the site-wide look), **Frostfire**, **Aurora**,
+  **Monochrome** (the editor's moods, with matching dark backgrounds), **Midnight** (darker),
+  **Light** and **High contrast** (black, white and yellow; 7:1 for all text).
+- **Accent colour** and **Background colour**: the look's own (the "A" swatch), 8 swatches each
+  (accent: Ice blue, Teal, Green, Gold, Orange, Red, Pink, Purple; background: Navy, Midnight,
+  Charcoal, Forest, Plum, Cocoa, Mist, White) and **Custom…** (the phone's colour picker).
+  Picking a ready-made look clears the two pickers.
+- **Readable text, automatically:** text, softer text and grey text are worked out for the chosen
+  background so they reach **4.5:1** on every panel (7:1 in High contrast); so are the warning,
+  error and "done" colours, the chat names and the accent when it is used as text. A pick that
+  would make the accent unreadable as a button (white or dark text on it under 4.5:1) or invisible
+  on the panels (under 3:1) is moved to the nearest colour that works, and a quiet line says
+  *"Adjusted slightly so text stays readable"*. (A background so close to the middle grey that no
+  text colour works is moved a little too.)
+- **Text size:** Smaller / Normal / Larger (0.9 / 1 / 1.15). Every px font size in the site, chat and
+  tools is `calc(N px * var(--text-scale, 1))`; the art previews keep their own sizes (they are fitted
+  to their boxes and must match the game). Nothing scrolls sideways at 320px with Larger.
+- **Reset to Frostline default** always works: it forgets this device's look.
+- Saved per device in `localStorage` as `frostline:look:v1` = `{ "v": 1, "preset", "accent", "bg",
+  "text" }` (`accent` / `bg`: `"#rrggbb"` or `null`; `text`: `smaller` | `normal` | `larger`). The
+  default look is not stored at all. A broken or blocked value is ignored. Another tab's change is
+  followed.
+
+**How it works.** Every colour in `style.css`, `chat/chat.css`, `tools/*.css` and the `<style>`
+blocks of `index.html` names a `--look-*` setting and keeps Frostline's own colour as its fallback —
+`color: var(--look-text, #fff)`, `background: rgba(var(--look-accent-rgb, 74, 159, 212), 0.16)` — so
+when no personal look is chosen nothing is defined and the site looks exactly as before (checked
+pixel by pixel, see below). The settings (each also as `-rgb` for see-through uses):
+
+| Setting | What it colours |
+|---|---|
+| `--look-page` | the page under the winter backdrop (and its veil, `--look-veil-1..3`) |
+| `--look-surface-0` … `-3` | panels, from the deepest (sheets, chat) to raised (inputs, bubbles) |
+| `--look-text`, `--look-text-soft`, `--look-text-muted` | text on the panels |
+| `--look-accent`, `--look-accent-strong`, `--look-on-accent` | buttons, tabs, my chat bubbles, and text on them |
+| `--look-accent-soft` | the accent as text, icons and icy rims on the panels |
+| `--look-border` | lines and outlines |
+| `--look-success`, `--look-warn`, `--look-danger-text` (+ `-bg` boxes), `--look-danger` | done / warning / error text, their tinted boxes, red badges |
+| `--look-overlay-rgb`, `--look-focus` | dimming behind sheets; the keyboard focus ring |
+| `--look-name-0` … `-11` | the 12 chat name colours (`chat/chat-dom.js` `nameColor()`) |
+
+The `<head>` script in `index.html` (before the first paint, so there is no flash) reads the key,
+works the colours out and writes them into `<style id="frostline-look">` with `!important`, so a
+personal look sits on top of the editor's site-wide look (`window.FROSTLINE_TWEAKS`), which stays
+underneath as the default: settings a look does not touch (card shape, chunkiness, font, snow…)
+keep the editor's choice. It also sets the editor's own `--accent` / `--btn-grad-*` / `--bar-grad-*`
+from the chosen accent the way the tweaks engine does, `<html data-look="preset">` (a look is on),
+`data-look-mode="dark|light|contrast"` (its background is in use), the class
+`look-text-smaller` / `look-text-larger`, and the phone's status-bar colour (`<meta name="theme-color">`,
+back to `#07111e` for Frostline). The end of `style.css` has the few rules a look needs on
+top (the panel inside the ice frames, the card text the tweaks engine paints with `!important`).
+
+**Left as they are, on purpose** (192 colour values; 943 moved): the game-true art previews (WoS bubble green
+and ink, the lime tray, chat's art boxes), black and white shadows and glossy highlights, snow,
+sparkles, smoke and icicles, the editor's tweak variables (`--accent`, `--btn-grad-*`,
+`--bar-grad-*`, `--bg`, `--bg-card` — a look sets them itself), the light-surface ink `--ink-card*`,
+the masks of the tag strip, the text on the ice buttons (they are pictures), the chat avatar colours
+and the "A" on the swatch. The ice frames, ice buttons, wordmark and winter backdrop are pictures and
+keep their colours; in a look the backdrop is veiled in the chosen background.
+
+**For step 2 (sync to the chat account):** `window.FrostlineLook`
+- `get()` → the look this device uses, `{ v: 1, preset, accent, bg, text }`.
+- `set(look)` → cleans it, saves it on this device, shows it; returns `{ look, adjusted, mode }`.
+- `apply(look)` → shows a look without saving it (a preview); same return.
+- `reset()` → back to the Frostline default (forgets the device's look).
+- `onChange(fn)` → `fn(look)` after every `set` / `reset` (and when another tab changes it);
+  returns a function that stops listening.
+- also `presets` (the ids), `compute(look)` (the settings it would write) and `contrast(a, b)`.
+
+**Checking the default look:** `node --import ./tests/gallery/_helpers/register.mjs
+scripts/look-diff.mjs --before <commit>` shoots the gallery, ☰, the picture view, chat sign-in, a
+chat with messages and cards (fake Supabase), Game time and the calculator at 360px and 1280px from
+the older commit and from the working tree and compares them pixel by pixel. wos135 against wos134:
+every screen identical except ☰, which has the new My look row (Send Feedback moves down one row);
+☰ with that row hidden is identical too. Tests: `tests/gallery/look.test.mjs`.
+
+**Version bump checklist** (unchanged, for reference): `sw.js` CACHE and SHELL (new files), `app.js`
+`APP_VERSION`, `version.json`, every `?v=` in `index.html`, and the reminders self-heal test's pin.
+
 ## Tests (site)
 
 Browser tests run the real function files against an in-memory Blobs stand-in (no network, no real data):
@@ -616,6 +706,9 @@ PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres tests/chat-db/run.sh         # the 
 ```
 
 They need Playwright (preinstalled in the cloud sandbox; the browser tests skip themselves without it).
+`tests/gallery/look.test.mjs` covers ☰ › My look (its contrast checks use `tests/gallery/_helpers/contrast-audit.js`,
+which measures the text the browser actually draws); `scripts/look-diff.mjs` compares the default look of two
+versions pixel by pixel (see "My look").
 
 ## WoS rules (cheat-sheet)
 
