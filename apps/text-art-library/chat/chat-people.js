@@ -3,7 +3,6 @@
 import { friendlyError, normUsername, USERNAME_RE } from './chat-api.js';
 import { h, clear, add, avatar, nameOf, shortTime, field, busy, copyText } from './chat-dom.js';
 import { conversationScreen } from './chat-convo.js';
-import { artLabel } from './chat-message.js';
 import { allianceTitle, joinUrl, joinMessage, groupLogSheet } from './chat-alliance.js';
 import { remindersSection } from './chat-reminders.js';
 
@@ -537,10 +536,8 @@ export function adminScreen(app, { tab = 'invites' } = {}) {
       if (!r.resolved_at) {
         actions.append(h('button', { class: 'chat-btn small', type: 'button', text: 'Mark done', onclick: async () => { try { await api.resolveReport(r.id); draw(); } catch (e) { app.toast(friendlyError(e)); } } }));
       }
-      // wos135: a report keeps only the art's title — no art to check against the gallery — so
-      // until this device has confirmed the 18+ check it is just "🎨 Art"
       const what = r.message_id
-        ? (r.message_deleted ? '(message deleted)' : r.message_body || (r.message_art_title ? artLabel({ art_title: r.message_art_title }, !app.adultOk()) : '(message gone)'))
+        ? (r.message_deleted ? '(message deleted)' : r.message_body || (r.message_art_title ? `🎨 ${r.message_art_title}` : '(message gone)'))
         : '(about the member)';
       listEl.append(h('div', { class: `chat-report${r.resolved_at ? ' is-done' : ''}` },
         h('div', { class: 'chat-report-head', text: `@${r.reporter_username || 'someone'} reported @${r.reported_username || 'a removed member'} · ${shortTime(r.created_at)}${r.resolved_at ? ' · done' : ''}` }),

@@ -99,7 +99,7 @@ siteSuite('chat', (env) => {
     assert.equal(await page.isVisible('#btn-chat'), true);
     // (the whole menu, row by row, is covered in menu.test.mjs)
     const menuItems = await page.$$eval('#btn-chat, #drawer-sections .drawer-row, #drawer-sections .drawer-section-head', (els) => els.filter((e) => e.offsetParent !== null).map((e) => (e.querySelector('.drawer-row-label, .drawer-chat-title') || e).textContent.replace(/\s+/g, ' ').trim()));
-    assert.deepEqual(menuItems, ['Chat', 'I have a code', 'Favorites', 'Submit art', 'Share Frostline', 'Hide 18+ art on this device', 'Game time & events', 'Speedup calculator', 'Send Feedback'], 'a visitor\'s menu: Chat first, then the Art rows, the Game tools rows and Send Feedback');
+    assert.deepEqual(menuItems, ['Chat', 'I have a code', 'Favorites', 'Submit art', 'Share Frostline', 'Game time & events', 'Speedup calculator', 'Send Feedback'], 'a visitor\'s menu: Chat first, then the Art rows, the Game tools rows and Send Feedback');
     await page.click('#drawer-close');
     const loaded = () => env.server.hits.filter((h) => /chat-ui|chat-convo|chat-people|vendor\/supabase/.test(h));
     assert.deepEqual(loaded(), [], 'the chat screens and the Supabase library are not downloaded with the gallery');

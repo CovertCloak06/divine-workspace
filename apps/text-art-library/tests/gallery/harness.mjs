@@ -63,12 +63,8 @@ export function resetBackend({ tabs, library = SEED } = {}) {
   if (tabs !== undefined) __seed('frostline', 'config/theme-tags', tabs);
 }
 
-/* One browser context + page. unlocked → the editor is signed in from the first paint.
- * age (wos135): true → this device already confirmed the 18+ check ('frostline:age18', as every
- * test before wos135 assumed); false → a visitor who never did (18+ art is hidden). `ready` is
- * what to wait for before the test starts (default: a card — or, without the age check, the
- * quiet "18+ art is hidden" row when nothing is marked All ages). */
-export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, age = true, ready = null, likes = null, storage = null, clipboard = false, serviceWorkers = 'block', init = [], timezoneId = undefined, locale = undefined, acceptDownloads = true } = {}) {
+/* One browser context + page. unlocked → the editor is signed in from the first paint. */
+export async function openApp(browser, server, { width = 360, height = 780, unlocked = true, likes = null, storage = null, clipboard = false, serviceWorkers = 'block', init = [], timezoneId = undefined, locale = undefined, acceptDownloads = true } = {}) {
   const phone = width < 700;
   const ctx = await browser.newContext({
     viewport: { width, height },
@@ -81,9 +77,9 @@ export async function openApp(browser, server, { width = 360, height = 780, unlo
     ...(locale ? { locale } : {}),
     acceptDownloads,
   });
-  await ctx.addInitScript(({ pw, unlock, liked, extra, adult }) => {
+  await ctx.addInitScript(({ pw, unlock, liked, extra }) => {
     try {
-      if (adult) localStorage.setItem('frostline:age18', '1');
+      localStorage.setItem('frostline:age18', '1');
       if (unlock) localStorage.setItem('frostline:remember', pw);
       if (liked) localStorage.setItem('frostline:liked-art', JSON.stringify(liked));
       // `extra` is applied once per browser context, on the first page load only, so a test can
@@ -93,7 +89,7 @@ export async function openApp(browser, server, { width = 360, height = 780, unlo
         sessionStorage.setItem('__site-test-seeded', '1');
       }
     } catch { /* storage unavailable */ }
-  }, { pw: PASSWORD, unlock: unlocked, liked: likes, extra: storage, adult: age });
+  }, { pw: PASSWORD, unlock: unlocked, liked: likes, extra: storage });
   // Extra page set-up that must exist before the app's own scripts run (e.g. the fake Supabase
   // for the chat tests): [{ path }] files, or [{ fn, arg }] functions, in order.
   for (const s of init) {
@@ -114,7 +110,7 @@ export async function openApp(browser, server, { width = 360, height = 780, unlo
   const requests = [];
   page.on('request', (r) => requests.push({ method: r.method(), url: r.url(), body: r.postData() }));
   await page.goto(`${server.url}/index.html`, { waitUntil: 'load' });
-  await page.waitForSelector(ready || (age ? '.grid .card' : '.grid .card, #age-row:not([hidden])'), { timeout: 20000 });
+  await page.waitForSelector('.grid .card', { timeout: 20000 });
   if (unlocked) await page.waitForSelector('body.editor', { timeout: 15000 });
   await page.waitForTimeout(300);
   return { ctx, page, errors, requests };

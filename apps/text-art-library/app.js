@@ -581,8 +581,6 @@ const API = {
       });
       if (res.ok) return { ok: true };
       if (res.status === 401) return { ok: false, error: 'Wrong password' };
-      // wos135: too many wrong passwords from here lately — not a verdict on this one
-      if (res.status === 429) return { ok: false, limited: true, error: 'Too many wrong passwords — wait 15 minutes and try again' };
       if (res.status === 404) throw new Error('not deployed');
       return { ok: false, error: 'Server error' };
     } catch {
@@ -725,8 +723,7 @@ function liveLikedCount() {
   if (!lib.length) return ids.length;
   const set = new Set(ids);
   let n = 0;
-  // wos135: count what the Favorites view can show on this device (18+ only once confirmed)
-  for (const p of lib) if (p && !p.draft && set.has(p.id) && showable(p)) n++;
+  for (const p of lib) if (p && !p.draft && set.has(p.id)) n++;
   return n;
 }
 
@@ -872,9 +869,8 @@ async function boot() {
         render();
         showToast('Editor mode restored');
         loadBugInbox();   // wos96: badge the inbox count for the session
-      } else if (!r.limited) {
-        // password no longer valid — drop it silently (wos135: but not while the server is
-        // only turning tries away for a while — the remembered one may be right)
+      } else {
+        // password no longer valid — drop it silently
         try { localStorage.removeItem(REMEMBER_KEY); } catch {}
       }
     }).catch(() => { /* offline / 404 — try again next load */ });
@@ -892,7 +888,6 @@ async function boot() {
   state.booted = true;
   recomputeMerged();
   render();
-  libraryArrived();   // wos135: chat art cards drawn before the library loaded look again
 
   // Count this visit (anonymous, deduped per tab-session) for the admin panel.
   trackVisit();
@@ -1062,13 +1057,6 @@ function cacheNow() {
   writeCache(state.library, [...state.deletedIds]);
 }
 
-/* wos135: the library arrived (or was refreshed). Chat art cards are covered until the gallery
- * knows their piece is All ages, so a chat opened before the library loaded (a join or events
- * link) redraws its cards now. */
-function libraryArrived() {
-  window.dispatchEvent(new CustomEvent('frostline:library'));
-}
-
 // Pull the authoritative library from the shared store so this device converges
 // with edits made elsewhere. Safe to call any time after boot.
 let _refreshing = false;
@@ -1082,262 +1070,11 @@ async function refresh() {
       adoptServerThemes(Array.isArray(data.themeTags) ? data.themeTags : []); // wos108 / wos120
       recomputeMerged();
       render();
-      libraryArrived();
     }
   } finally {
     _refreshing = false;
   }
 }
-
-/* ============ wos135: 18+ only where it's needed ============
- * Nothing is gated on load any more. Each piece carries its own marker, `adult`:
- *   false   → All ages (only a curator — the unlocked editor — sets this; server-checked)
- *   true    → 18+ (the curator, or a submitter for their own art)
- *   missing → not sorted yet, which COUNTS AS 18+ (every piece from before wos135 and
- *             every new submission, until the curator decides — submissions are not reviewed)
- * A device that has not confirmed its age sees only All-ages art: every gallery view,
- * search, favorites and the New/Popular rails leave 18+ pieces out (one quiet row says so),
- * the picture view covers them, Copy asks first, and the chat covers 18+ art cards
- * (chat/chat-message.js, through FrostlineHost below). Confirming is the SAME self-declared
- * birth-year check as before (#content-gate in index.html; the boundary year is refused),
- * remembered per device under the same key, 'frostline:age18' — anyone who confirmed under
- * wos93 is not asked again. This is NOT server-side age verification: 18+ pieces are still in
- * the public get-art data (and art.js); hiding them is the app's job (README › 18+ art). */
-const AGE_KEY = 'frostline:age18';
-// Confirmed in THIS page only because the browser would not store it (storage blocked or full).
-// It is set ONLY when writing the key failed: whenever storage works, the key is the one truth,
-// so "Hide 18+ art" in another tab (or clearing site data) re-covers this page too.
-let ageOkHere = false;
-function adultOk() {
-  try { if (localStorage.getItem(AGE_KEY)) return true; } catch { /* storage blocked */ }
-  return ageOkHere;
-}
-const isAllAges = (p) => !!p && p.adult === false;
-/** May this device see this piece? All-ages art always; 18+ (and not-yet-sorted) art once confirmed. */
-const canSee = (p) => isAllAges(p) || adultOk();
-/** …in the gallery itself: also the device owner's OWN pieces (My art, their cards, the picture
- *  view) — they made it and its text is already on this device, so nothing leaks. Chat and the
- *  analytics use the stricter canSee. */
-const showable = (p) => canSee(p) || (!!p && isMine(p.id));
-const isSorted = (p) => !!p && typeof p.adult === 'boolean';
-
-/* wos135: the chat's art cards. A card counts as All ages only when it IS an All-ages piece as the
- * gallery has it NOW: its id is marked All ages AND its text — normalised the way the app saves art
- * (NFC, spaces → NBSP, no trailing blank rows) — and its title match that piece's current art and
- * title. The chat server stores whatever text and title a member sent alongside an id, and a message
- * keeps the text it was sent with — so a card with an All-ages id but other text (forged, or an
- * old copy from before the piece changed) stays covered. The art drawer sends the piece as it is,
- * so ordinary cards uncover. */
-const normArtText = (s) => trimTrailingBlankRows(spacesToNbsp(String(s ?? '').normalize('NFC')));
-// the chat stores titles trimmed and cut to 80 characters (send_message: left(btrim(title), 80))
-const normArtTitle = (s) => [...String(s ?? '').normalize('NFC').trim()].slice(0, 80).join('').trim();
-function isAllAgesArt(id, text, title) {
-  if (!id || typeof text !== 'string') return false;
-  const p = (state.merged || []).find((x) => x && x.id === id);
-  if (!isAllAges(p) || typeof p.art !== 'string') return false;
-  return normArtText(text) === normArtText(p.art) && normArtTitle(title) === normArtTitle(p.title);
-}
-
-function setAdultOk(on) {
-  ageOkHere = false;
-  try {
-    if (on) localStorage.setItem(AGE_KEY, '1');
-    else localStorage.removeItem(AGE_KEY);
-  } catch {
-    if (on) ageOkHere = true;   // storage blocked — this page remembers it until it is closed
-  }
-  onAgeChange();
-}
-/* Everything that depends on the answer follows it at once: the gallery, the menu row, an
- * open picture (covered ↔ shown) and — through the 'frostline:age' event — the chat. */
-function onAgeChange() {
-  if (state.booted) render();
-  syncAgeMenu();
-  if (els.lightbox.classList.contains('open')) {
-    const p = state.merged.find((x) => x && x.id === els.lightbox.dataset.openId);
-    if (p) openLightbox(p);
-  }
-  if (!adultOk() && sortIsOpen()) closeSortArt();
-  if (analyticsStats && document.getElementById('analytics-content')?.childElementCount) renderAnalytics(analyticsStats);
-  window.dispatchEvent(new CustomEvent('frostline:age', { detail: { ok: adultOk() } }));
-}
-// Another open tab of the app confirmed (or hid) 18+ art, or site data was cleared — follow it.
-window.addEventListener('storage', (e) => {
-  if (e.key !== AGE_KEY && e.key !== null) return;
-  let stored = false;
-  try { stored = !!localStorage.getItem(AGE_KEY); } catch { /* blocked */ }
-  if (!stored) ageOkHere = false;   // the confirmation is gone: this page forgets it too
-  onAgeChange();
-});
-
-/* ---- the check itself (#content-gate) ---- */
-const ageGate = {
-  el: document.getElementById('content-gate'),
-  year: document.getElementById('cg-year'),
-  err: document.getElementById('cg-error'),
-  enter: document.getElementById('cg-enter'),
-  leave: document.getElementById('cg-leave'),
-};
-let agePending = null;    // { promise, resolve } while the check is open
-let ageBack = null;       // the thing that opened the check (focus goes back to it if it is still there)
-let ageBackHost = null;   // the open window it was in (chat, the picture view, a dialog) — the fallback
-let ageInerted = [];      // what the open check put out of reach
-let ageTimer = null;
-
-/* Focus helpers (wos135): can this element take focus right now, and focus it without scrolling. */
-function focusable(el) {
-  // (aria-hidden: a closing menu is still sliding away for a moment, but it is already gone)
-  return !!el && el.isConnected && el !== document.body && !el.disabled
-    && !el.closest('[hidden], [inert], [aria-hidden="true"]') && el.getClientRects().length > 0;
-}
-function focusQuietly(el) {
-  if (!el) return false;
-  try { el.focus({ preventScroll: true }); } catch { return false; }
-  return document.activeElement === el;
-}
-const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-/** After the check closes: back to what opened it if it is still there; else (a cover the art has
- *  replaced, the "18+ art is hidden" row that went away) into the window it was in, else the
- *  gallery — never left on <body>. */
-function ageReturnFocus(back, host) {
-  if (focusable(back) && focusQuietly(back)) return;
-  if (host && host.isConnected && host.classList.contains('open') && !host.closest('[hidden], [inert]')) {
-    const first = [...host.querySelectorAll(FOCUSABLE)].find(focusable);
-    if (first && focusQuietly(first)) return;
-  }
-  const grid = els.grid;
-  if (!grid) return;
-  if (!grid.hasAttribute('tabindex')) grid.setAttribute('tabindex', '-1');   // a place to land, not a tab stop
-  focusQuietly(grid);
-}
-
-function setAgeBusy(busy) {
-  if (ageGate.year) ageGate.year.disabled = busy;
-  if (ageGate.enter) ageGate.enter.disabled = busy;
-}
-/** Open the birth-year check. Resolves true once this device has confirmed 18+, false when
- *  the person closes it (or is under 18). Already confirmed → true at once. */
-function askAge() {
-  if (adultOk()) return Promise.resolve(true);
-  if (agePending) return agePending.promise;
-  const g = ageGate;
-  if (!g.el || !g.year) return Promise.resolve(false);
-  let resolve;
-  const promise = new Promise((r) => { resolve = r; });
-  agePending = { promise, resolve };
-  ageBack = document.activeElement;
-  ageBackHost = ageBack && ageBack.closest ? ageBack.closest('#chat-overlay, #lightbox, .modal-overlay') : null;
-  g.year.value = '';
-  g.year.max = String(new Date().getFullYear());
-  g.err.textContent = '';
-  g.err.hidden = true;
-  setAgeBusy(false);
-  g.el.hidden = false;
-  document.documentElement.classList.add('gate-open');   // locks page scroll
-  // A real modal: the gallery, an open chat or tool are out of reach until it closes.
-  ageInerted = [];
-  for (const el of document.body.children) {
-    if (el === g.el || el.id === 'session-toast' || el.tagName === 'SCRIPT' || el.inert) continue;
-    el.inert = true;
-    ageInerted.push(el);
-  }
-  requestAnimationFrame(() => { try { g.year.focus({ preventScroll: true }); } catch { /* gone */ } });
-  return promise;
-}
-function closeAge(ok) {
-  if (!agePending) return;
-  clearTimeout(ageTimer);
-  const { resolve } = agePending;
-  agePending = null;
-  ageGate.el.hidden = true;
-  document.documentElement.classList.remove('gate-open');
-  for (const el of ageInerted) el.inert = false;
-  ageInerted = [];
-  if (ok) setAdultOk(true);
-  ageReturnFocus(ageBack, ageBackHost);
-  ageBack = null;
-  ageBackHost = null;
-  resolve(!!ok);
-}
-function ageRefuse(msg) {
-  ageGate.err.textContent = msg;
-  ageGate.err.hidden = false;
-}
-function ageSubmit() {
-  if (!agePending) return;
-  const raw = (ageGate.year.value || '').trim();
-  const year = parseInt(raw, 10);
-  const nowYear = new Date().getFullYear();
-  if (!raw || isNaN(year) || year < 1900 || year > nowYear) {
-    ageRefuse('Please enter your 4-digit birth year to continue.');
-    return;
-  }
-  // Age from the year alone: someone born in (nowYear - 18) may still be 17 if their
-  // birthday hasn't happened yet — so the BOUNDARY YEAR IS REFUSED (wos93's rule, unchanged).
-  // Only birth years strictly more than 18 back are accepted.
-  if (nowYear - year <= 18) {
-    ageRefuse('You must be 18 or older to see 18+ art.');
-    setAgeBusy(true);
-    // focus stays inside the check (the year box and the "Show" button are disabled now)
-    focusQuietly(ageGate.leave);
-    // shown, then the check closes — 18+ art stays hidden (nobody is sent away from the site)
-    ageTimer = setTimeout(() => closeAge(false), 1600);
-    return;
-  }
-  closeAge(true);
-}
-ageGate.enter?.addEventListener('click', ageSubmit);
-ageGate.leave?.addEventListener('click', () => closeAge(false));
-ageGate.year?.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); ageSubmit(); }
-});
-// Esc closes the check (before chat's or the gallery's own Esc handling); Tab stays inside it.
-window.addEventListener('keydown', (e) => {
-  if (!agePending) return;
-  if (e.key === 'Escape') {
-    e.stopImmediatePropagation();
-    e.preventDefault();
-    closeAge(false);
-    return;
-  }
-  if (e.key !== 'Tab') return;
-  const items = [ageGate.year, ageGate.leave, ageGate.enter].filter((x) => x && !x.disabled);
-  if (!items.length) return;
-  const i = items.indexOf(document.activeElement);
-  const next = e.shiftKey ? (i <= 0 ? items.length - 1 : i - 1) : (i < 0 || i === items.length - 1 ? 0 : i + 1);
-  e.preventDefault();
-  items[next].focus();
-}, true);
-
-/* ---- the quiet row above the gallery, the picture cover, and ☰ › Show / Hide 18+ art ---- */
-/** How many pieces the gallery leaves out on this device right now (0 once confirmed). */
-function hiddenAdultCount() {
-  if (adultOk()) return 0;
-  let n = 0;
-  for (const p of state.merged) if (p && (!p.draft || state.editor) && !showable(p)) n++;
-  return n;
-}
-function syncAgeRow() {
-  const row = document.getElementById('age-row');
-  if (row) row.hidden = !state.booted || hiddenAdultCount() === 0;
-}
-function syncAgeMenu() {
-  const label = document.querySelector('#drawer-age-btn .drawer-row-label');
-  if (label) label.textContent = adultOk() ? 'Hide 18+ art on this device' : 'Show 18+ art';
-}
-document.getElementById('age-row-btn')?.addEventListener('click', () => askAge());
-document.getElementById('lb-cover-btn')?.addEventListener('click', () => askAge());
-document.getElementById('drawer-age-btn')?.addEventListener('click', () => {
-  closeDrawer();
-  if (adultOk()) {
-    setAdultOk(false);
-    showToast('18+ art is hidden on this device');
-  } else {
-    askAge();
-  }
-});
-syncAgeMenu();
-/* ============ end wos135 (the check) ============ */
 
 /* ============ 05  Rendering ============ */
 function buildTagStrip() {
@@ -1645,7 +1382,7 @@ function revertEdit(id, burst, why) {
     syncDraftTabs(id, burst.base.tabs);
     recomputeMerged();
     cacheNow();
-    try { paintCatPicker(); if (sortIsOpen()) paintSort(); render(); } catch { /* the message below still tells the truth */ }
+    try { paintCatPicker(); render(); } catch { /* the message below still tells the truth */ }
   }
   showToast('Couldn’t save that — ' + why);
 }
@@ -1759,262 +1496,6 @@ function syncSheetCats() {
   const note = document.getElementById('edit-cats-draft');
   if (note) note.hidden = !(els.editDraftInput && els.editDraftInput.checked);
 }
-
-/* ============ wos135: curator tools — All ages / 18+ ============
- * Only the unlocked editor (the curator) gets these, and save-art refuses anyone without the
- * editor password, so a visitor's browser can never mark art All ages. Three places:
- *   • the "All ages / 18+" chip on every card (saves at once, like 🏷 tabs)
- *   • "Who can see it" in the save sheet
- *   • ☰ › Sort art for all ages: one piece at a time — All ages / 18+ / Skip — and "N left"
- * Nothing ships pre-marked: every piece starts not sorted (18+) until the curator decides.
- * Saves go through editPieceNow (one at a time per piece; a refused save puts the old copy back). */
-function paintAgeChip(chip, p) {
-  const all = isAllAges(p);
-  const sorted = isSorted(p);
-  chip.textContent = all ? 'All ages' : '18+';
-  chip.classList.toggle('is-all', all);
-  chip.classList.toggle('is-unsorted', !sorted);
-  chip.setAttribute('aria-pressed', String(all));
-  const msg = all ? 'All ages — tap to mark it 18+'
-    : sorted ? '18+ — tap to mark it All ages'
-      : 'Not sorted yet, so it shows as 18+ — tap to mark it All ages';
-  chip.title = msg;
-  chip.setAttribute('aria-label', msg);
-}
-function ageChip(p) {
-  const chip = document.createElement('button');
-  chip.type = 'button';
-  chip.className = 'chip chip-age';
-  chip.dataset.id = p.id;
-  paintAgeChip(chip, p);
-  chip.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (!state.editor) return;
-    editPieceNow(p.id, (q) => { q.adult = isAllAges(q); return q; });   // All ages → 18+ (true); 18+ / not sorted → All ages (false)
-    const cur = state.library.find((x) => x && x.id === p.id);
-    if (cur) paintAgeChip(chip, cur);
-    if (cur && !canSee(cur)) render();   // marked 18+ on a device that has not confirmed: it leaves the view
-    else { syncAgeRow(); syncSortCount(); }
-  });
-  return chip;
-}
-
-/* ---- "Who can see it" in the save sheet ---- */
-let sheetAge = null;   // the editor's choice: 'all' | 'adult' | null (not sorted — shows as 18+)
-function sheetAgeOf(p) {
-  return p && p.adult === false ? 'all' : p && p.adult === true ? 'adult' : null;
-}
-function syncSheetAge() {
-  const editorBox = document.getElementById('edit-age-editor');
-  const own = document.getElementById('edit-age-own');
-  const note = document.getElementById('edit-age-note');
-  if (!editorBox || !own || !note) return;
-  const curator = state.editor && !submitMode;
-  editorBox.hidden = !curator;
-  own.hidden = curator;
-  for (const b of editorBox.querySelectorAll('.age-opt')) {
-    const on = b.dataset.age === sheetAge;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-pressed', String(on));
-  }
-  if (curator) {
-    note.textContent = sheetAge === 'all' ? 'Everyone sees it.'
-      : sheetAge === 'adult' ? 'Only people who confirmed they are 18+ see it.'
-        : 'Not sorted yet — it shows as 18+ until you pick.';
-  } else {
-    note.textContent = ownerSheetNote(!!editingSubmission);
-  }
-}
-/* wos135: what a submitter is told — plainly, without curator words. Every save of their own art
- * goes live at once and is not sorted (18+) until the site owner has looked at it, so people who
- * have not confirmed they're 18+ do not see it (the owner always sees their own). */
-const OWNER_WAIT = "People who haven't confirmed they're 18+ won't see it until the site owner has looked at it.";
-function ownerLiveNote(updated, markedAdult) {
-  if (markedAdult) return `${updated ? 'Your art was updated' : 'Your art is live'}. You marked it 18+, so only people who have confirmed they're 18+ will see it.`;
-  return `${updated ? 'Your art was updated' : 'Your art is live'}. ${OWNER_WAIT}`;
-}
-function ownerSheetNote(updating) {
-  return `${updating ? 'Your changes go live at once' : 'Your art goes live at once'}. ${OWNER_WAIT}`;
-}
-for (const b of document.querySelectorAll('#edit-age-editor .age-opt')) {
-  b.addEventListener('click', () => { sheetAge = b.dataset.age; syncSheetAge(); });
-}
-
-/* ---- ☰ › Sort art for all ages ----
- * One piece at a time. A tap decides and moves on; taps in the next ~400 ms are ignored (a
- * double tap must never decide the NEXT piece too). "↩ Undo last" puts the previous piece back
- * the way it was, through the same save (editPieceNow), and shows it again. A refused save puts
- * that piece back (revertEdit, with a toast) but never moves the screen off the piece on it.
- * Focus stays inside while it is open and goes back where it was when it closes. */
-const SORT_TAP_GAP_MS = 400;
-let sortSkipped = new Set();   // skipped in this round (still not sorted, so still 18+)
-let sortCurId = null;          // the piece on screen
-let sortHistory = [];          // [{ id, kind: 'decide' | 'skip', had }] — newest last, for ↩ Undo last
-let sortQuietUntil = 0;        // taps before this time are ignored
-let sortQuietTimer = null;
-let sortBack = null;           // where focus goes back to
-const sortModalEl = () => document.getElementById('sort-modal');
-function sortIsOpen() { return !!sortModalEl()?.classList.contains('open'); }
-/** Every piece not sorted yet, in gallery order — published art first, drafts last. */
-function unsortedPieces() {
-  const list = (state.merged || []).filter((p) => p && !isSorted(p));
-  return [...list.filter((p) => !p.draft), ...list.filter((p) => p.draft)];
-}
-function syncSortCount() {
-  const c = document.querySelector('#drawer-sort-btn .drawer-row-count');
-  if (!c) return;
-  const n = state.editor ? unsortedPieces().length : 0;
-  c.textContent = n > 999 ? '999+' : String(n);
-  c.hidden = n === 0;
-}
-/** True (and starts the quiet time) when a tap may act now; false during the quiet time. */
-function sortTapOk() {
-  const now = Date.now();
-  if (now < sortQuietUntil) return false;
-  sortQuietUntil = now + SORT_TAP_GAP_MS;
-  const m = sortModalEl();
-  m?.classList.add('is-busy');
-  clearTimeout(sortQuietTimer);
-  sortQuietTimer = setTimeout(() => m?.classList.remove('is-busy'), SORT_TAP_GAP_MS);
-  return true;
-}
-function paintSort() {
-  const all = unsortedPieces();
-  const skipped = all.filter((p) => sortSkipped.has(p.id)).length;
-  const left = all.length - skipped;
-  // the piece on screen stays while it still needs a decision (a refused save of ANOTHER piece,
-  // a refresh): only a decision, Skip or Undo moves the screen
-  const here = sortCurId ? all.find((p) => p.id === sortCurId && !sortSkipped.has(p.id)) : null;
-  const next = here || all.find((p) => !sortSkipped.has(p.id)) || null;
-  sortCurId = next ? next.id : null;
-  document.getElementById('sort-count').textContent = `${left} left` + (skipped ? ` · ${skipped} skipped` : '');
-  document.getElementById('sort-piece').hidden = !next;
-  document.getElementById('sort-done').hidden = !!next;
-  const undo = document.getElementById('sort-undo');
-  if (undo) undo.hidden = !sortHistory.length;
-  syncSortCount();
-  if (!next) {
-    document.getElementById('sort-done-text').textContent = skipped
-      ? `You skipped ${skipped === 1 ? '1 piece' : `${skipped} pieces`} — still 18+ until sorted.`
-      : 'All sorted ✓ Every piece is marked All ages or 18+.';
-    document.getElementById('sort-again').hidden = !skipped;
-    return;
-  }
-  const name = document.getElementById('sort-name');
-  name.textContent = next.title || 'Untitled';
-  if (next.draft) {
-    const pill = document.createElement('span');
-    pill.className = 'draft-pill';
-    pill.textContent = 'DRAFT';
-    name.appendChild(pill);
-  }
-  const box = document.getElementById('sort-art');
-  box.textContent = '';
-  const frozen = artFrozenPreview(next, 'flat');
-  box.appendChild(frozen);
-  fitFrozen(frozen);
-}
-/** The first button that can take focus in the review screen (a decision, or "Go through…"). */
-function sortFirstButton() {
-  return [...document.querySelectorAll('#sort-modal .sort-btn, #sort-modal #sort-again, #sort-modal #sort-undo, #sort-modal #sort-close')].find(focusable) || null;
-}
-async function openSortArt() {
-  if (!state.editor) return;
-  sortBack = document.activeElement;
-  // 18+ art stays behind the same check — the curator confirms their age like everyone else.
-  if (!(await askAge())) return;
-  if (!state.editor) return;
-  sortSkipped = new Set();
-  sortHistory = [];
-  sortCurId = null;
-  sortQuietUntil = 0;
-  sortModalEl()?.classList.add('open');
-  paintSort();
-  requestAnimationFrame(() => focusQuietly(sortFirstButton()));
-}
-function closeSortArt() {
-  if (!sortIsOpen()) return;
-  sortModalEl().classList.remove('open', 'is-busy');
-  sortCurId = null;
-  sortHistory = [];
-  render();   // the cards show their new All ages / 18+ chips
-  const back = sortBack;
-  sortBack = null;
-  // back where it was; the menu row that opened it is gone with the menu, so then the ☰ button
-  if (!(focusable(back) && focusQuietly(back))) focusQuietly(els.hamburger);
-}
-/** Keep the focus on the buttons the screen still shows (a decision hides nothing, but the last
- *  one swaps the buttons for "All sorted"). */
-function sortKeepFocus() {
-  if (!sortIsOpen()) return;
-  const m = sortModalEl();
-  if (!m.contains(document.activeElement) || !focusable(document.activeElement)) focusQuietly(sortFirstButton());
-}
-function sortDecide(adult) {
-  if (!sortCurId || !state.editor || !sortTapOk()) return;
-  const id = sortCurId;
-  const was = state.library.find((x) => x && x.id === id);
-  sortHistory.push({ id, kind: 'decide', had: was ? was.adult : undefined });
-  editPieceNow(id, (q) => { q.adult = adult; return q; });
-  sortCurId = null;
-  paintSort();
-  sortKeepFocus();
-}
-function sortSkip() {
-  if (!sortCurId || !sortTapOk()) return;
-  sortHistory.push({ id: sortCurId, kind: 'skip' });
-  sortSkipped.add(sortCurId);
-  sortCurId = null;
-  paintSort();
-  sortKeepFocus();
-}
-/** ↩ Undo last: the previous piece goes back to how it was (saved the same way) and is shown again. */
-function sortUndo() {
-  if (!sortHistory.length || !state.editor || !sortTapOk()) return;
-  const last = sortHistory.pop();
-  if (last.kind === 'skip') sortSkipped.delete(last.id);
-  else {
-    const cur = state.library.find((x) => x && x.id === last.id);
-    if (cur && cur.adult !== last.had) {
-      editPieceNow(last.id, (q) => {
-        if (last.had === undefined) delete q.adult; else q.adult = last.had;
-        return q;
-      });
-    }
-  }
-  sortSkipped.delete(last.id);
-  sortCurId = last.id;
-  paintSort();
-  sortKeepFocus();
-}
-(() => {
-  const m = sortModalEl();
-  if (!m) return;
-  document.getElementById('sort-close')?.addEventListener('click', closeSortArt);
-  m.addEventListener('click', (e) => { if (e.target === m) closeSortArt(); });
-  document.getElementById('sort-all')?.addEventListener('click', () => sortDecide(false));
-  document.getElementById('sort-adult')?.addEventListener('click', () => sortDecide(true));
-  document.getElementById('sort-skip')?.addEventListener('click', sortSkip);
-  document.getElementById('sort-undo')?.addEventListener('click', sortUndo);
-  document.getElementById('sort-again')?.addEventListener('click', () => {
-    sortSkipped = new Set();
-    sortCurId = null;
-    paintSort();
-    sortKeepFocus();
-  });
-  document.getElementById('drawer-sort-btn')?.addEventListener('click', () => { closeDrawer(); openSortArt(); });
-  // Tab and Shift+Tab go round the screen's own buttons only (wherever focus happens to be)
-  window.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab' || !sortIsOpen() || agePending) return;
-    const items = [...m.querySelectorAll(FOCUSABLE)].filter(focusable);
-    if (!items.length) return;
-    const i = items.indexOf(document.activeElement);
-    const to = e.shiftKey ? (i <= 0 ? items.length - 1 : i - 1) : (i < 0 || i === items.length - 1 ? 0 : i + 1);
-    e.preventDefault();
-    focusQuietly(items[to]);
-  }, true);
-})();
-/* ============ end wos135 curator tools ============ */
 
 /* wos51: scroll a horizontal strip via click-drag, arrow buttons, mouse
    wheel, or touch swipe — no visible scrollbar (per user). Injects a wrapper
@@ -2175,21 +1656,19 @@ function syncActiveThemeChip() {
  * for UI labels produces a "flagged (39)" badge that doesn't match the 6
  * cards the user actually sees in the flagged view. This helper intersects
  * flags with the actual rendered library so the label matches reality. */
-function liveFlagCount({ visible = false } = {}) {
+function liveFlagCount() {
   const flags = state.flags || {};
   const library = state.merged || [];
   if (library.length === 0) return 0;
   let n = 0;
-  // wos135: visible → what the flagged view shows on this device (published, and 18+ only once confirmed)
-  for (const p of library) if (p && p.id in flags && (!visible || (!p.draft && showable(p)))) n++;
+  for (const p of library) if (p && p.id in flags) n++;
   return n;
 }
 
 function syncFlaggedTab() {
   let existing = els.tagStrip.querySelector('.tag.flagged-tab');
-  // wos135: the tab is there while anything is flagged; its number is what it can show here
-  const flagCount = liveFlagCount({ visible: true });
-  const shouldShow = state.editor && liveFlagCount() > 0;
+  const flagCount = liveFlagCount();
+  const shouldShow = state.editor && flagCount > 0;
   if (shouldShow) {
     if (!existing) {
       existing = document.createElement('button');
@@ -2234,10 +1713,10 @@ function syncFlaggedTab() {
 
 /* wos35: admin-only "Drafts" tab. Mirror of syncFlaggedTab but for in-progress
  * art. Counts non-deleted pieces with .draft truthy. */
-function liveDraftCount({ visible = false } = {}) {
+function liveDraftCount() {
   const library = state.merged || [];
   let n = 0;
-  for (const p of library) if (p && p.draft && (!visible || showable(p))) n++;   // wos135: visible → 18+ only once confirmed
+  for (const p of library) if (p && p.draft) n++;
   return n;
 }
 /* wos38: Drafts is its own ADMIN DESTINATION, not a tag in the tag strip.
@@ -2249,9 +1728,8 @@ function liveDraftCount({ visible = false } = {}) {
  *     knows they're in a separate WIP section (with a Back-to-library link).
  * Anything that used to push Drafts into the tag strip is removed. */
 function syncDraftsTab() {
-  // wos135: the row is there while any draft exists; its number is what the Drafts view shows here
-  const count = liveDraftCount({ visible: true });
-  const shouldShow = state.editor && liveDraftCount() > 0;
+  const count = liveDraftCount();
+  const shouldShow = state.editor && count > 0;
 
   // Remove any stale tag-strip entry (this used to live here in wos35).
   if (els.tagStrip) {
@@ -2304,19 +1782,7 @@ function renderEmpty(msg) {
   els.grid.innerHTML = `<div class="grid-empty">${escapeHtml(msg)}</div>`;
 }
 
-/* wos135: what the current view shows on THIS device. Every view (all tabs, search, Favorites,
- * My art, Drafts, flagged) leaves out art that is not All ages until the age check is confirmed;
- * viewHidden says how many it left out, for the empty-gallery message. */
-let viewHidden = 0;
 function filtered() {
-  const list = viewList();
-  if (adultOk()) { viewHidden = 0; return list; }
-  const shown = list.filter(showable);   // All ages, and this device's own art (My art, YOURS cards)
-  viewHidden = list.length - shown.length;
-  return shown;
-}
-
-function viewList() {
   let list = state.merged;
   // wos35: drafts are private WIPs — never shown to non-admins, hidden by
   // default in admin view too. Visible only in the admin-only "__drafts" tab.
@@ -2351,8 +1817,9 @@ function viewList() {
       return hay.includes(q);
     });
   }
-  // wos93: Safe Mode is gone for good. wos135: 18+ art is left out in filtered() above (by the
-  // per-piece `adult` marker, not by flags). Flags remain purely REPORTS for admin review.
+  // wos93: Safe Mode removed — Frostline is an adult-only gallery behind the
+  // 18+ age gate, so nothing is content-hidden from verified visitors. Flags
+  // remain purely as REPORTS for admin review (the __flagged tab above).
   return list;
 }
 
@@ -2367,7 +1834,7 @@ let popularIds = [];   // [{id,n}] fetched once at boot
 
 function newestPieces(limit = 10) {
   return state.merged
-    .filter((p) => p && !p.draft && /^user-/.test(p.id) && showable(p))   // wos135: no 18+ before the check (your own art shows)
+    .filter((p) => p && !p.draft && /^user-/.test(p.id))
     .map((p) => ({ p, ts: parseInt(String(p.id).split('-')[1], 36) || 0 }))
     .filter((x) => x.ts > 0)
     .sort((a, b) => b.ts - a.ts)
@@ -2378,7 +1845,7 @@ function popularPieces(limit = 10) {
   const out = [];
   for (const { id } of popularIds) {
     const p = state.merged.find((q) => q && q.id === id && !q.draft);
-    if (p && showable(p)) out.push(p); // deleted/unknown ids skipped silently; wos135: 18+ too, until the check
+    if (p) out.push(p);              // deleted/unknown ids skipped silently
     if (out.length >= limit) break;
   }
   return out;
@@ -2442,16 +1909,12 @@ function render() {
   syncFlaggedTab();
   syncDraftsTab();
   syncMineTab();      // wos94
-  syncAgeRow();       // wos135: the quiet "18+ art is hidden" row
-  syncSortCount();    // wos135: ☰ › Sort art for all ages (editor)
   const list = filtered();
   if (!list.length) {
     // wos110: while the library is still loading, stay warm and reassuring —
     // never claim the gallery is empty before the data has arrived.
     renderEmpty(!state.booted
       ? '❄ Gathering the gallery — one snowflake at a time…'
-      : viewHidden > 0
-      ? 'All the art here is 18+ for now. Tap Show 18+ art to see it.'   // wos135: the row above offers it
       : (state.activeTag === '__favs' && !state.query.trim()
         ? 'No favorites yet — tap the thumbs-up on any art to save it here. ❄'
         : (!state.query.trim() && state.editor && TAGS.includes(state.activeTag) && state.activeTag !== 'all'
@@ -2569,7 +2032,6 @@ function renderCard(p) {
       add.setAttribute('aria-label', 'Put this art in tabs');
       add.addEventListener('click', (e) => { e.stopPropagation(); openCatPicker(p); });
       chips.appendChild(add);
-      chips.appendChild(ageChip(p));   // wos135: All ages / 18+ — tap to switch (saves at once)
     }
     for (const t of cats) {
       const c = document.createElement('span');
@@ -3186,11 +2648,8 @@ function renderAnalytics(stats) {
 
   // Resolve titles for the most-copied pieces from the loaded library.
   const lib = (state.merged && state.merged.length ? state.merged : state.library) || [];
-  // wos135: an 18+ piece on a device that has not confirmed the age check shows as "🔞 18+ art"
-  // with a plain placeholder thumbnail — never its title or its art.
   const titleFor = (id) => {
     const p = lib.find((q) => q && q.id === id);
-    if (p && !canSee(p)) return '🔞 18+ art';
     return p ? (p.title || id) : id;
   };
   // wos106: each row is a drill-down target and carries a tiny true-render
@@ -3238,7 +2697,6 @@ function renderAnalytics(stats) {
   // wos106: fill the most-copied thumbnails with true renders of the art.
   contentEl.querySelectorAll('.an-thumb[data-thumb]').forEach((box) => {
     const p = lib.find((q) => q && q.id === box.getAttribute('data-thumb'));
-    if (p && !canSee(p)) { box.textContent = '🔞'; box.classList.add('is-hidden-art'); return; }   // wos135
     if (!p || !p.art) { box.textContent = '?'; return; }
     const frozen = artFrozenPreview(p, 'flat');   // wos114: frozen thumb
     box.appendChild(frozen);
@@ -3331,9 +2789,7 @@ function showPieceDrill(id) {
   const total = analyticsStats.copyTotal || 0;
   let body = anDrillRow('Copies', entry.n) + anDrillRow('Rank', '#' + rank + ' most copied');
   if (total > 0) body += anDrillRow('Share of all copies', ((entry.n / total) * 100).toFixed(1) + '%');
-  if (p && !canSee(p)) {
-    body += anDrillRow('Art', '🔞 18+ — hidden on this device until the age check is confirmed');   // wos135
-  } else if (p) {
+  if (p) {
     const artText = displayArt(p.art || '');
     const lines = artText ? artText.split('\n').length : 0;
     body += anDrillRow('Size', lines + ' line' + (lines === 1 ? '' : 's') + (p.width ? ' × ' + p.width + ' wide' : ''));
@@ -3343,8 +2799,8 @@ function showPieceDrill(id) {
   } else {
     body += anDrillRow('Note', 'not in the current library (deleted or draft)');
   }
-  drill.innerHTML = `<div class="an-drill-h">${escapeHtml(p && canSee(p) ? (p.title || id) : id)}</div>` + body;
-  if (p && canSee(p)) {
+  drill.innerHTML = `<div class="an-drill-h">${escapeHtml(p ? (p.title || id) : id)}</div>` + body;
+  if (p) {
     const box = drill.querySelector('.an-drill-prev');
     box.textContent = '';
     const dFrozen = artFrozenPreview(p, 'flat');   // wos114: frozen preview
@@ -3366,7 +2822,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos135';
+const APP_VERSION = 'wos134';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -3545,32 +3001,6 @@ setTimeout(updateStripArrows, 500);
 /* ============ 07  Lightbox ============ */
 function openLightbox(p) {
   els.lightbox.dataset.openId = p.id;
-  // wos135: an 18+ piece on a device that has not confirmed its age (a remembered picture, a
-  // chat "Open in gallery", an admin "View art"…) shows a cover — the art, its title, its size and
-  // the Copy / Send buttons never reach the page until the check is confirmed (onAgeChange
-  // re-opens it then).
-  const covered = !showable(p);   // (the owner's own piece always opens: it is theirs)
-  const modalBox = els.lightbox.querySelector('.modal');
-  if (modalBox) modalBox.classList.toggle('is-covered', covered);
-  const cover = document.getElementById('lb-cover');
-  if (cover) cover.hidden = !covered;
-  const wosBox = els.lbPre.closest('.wos-preview');
-  if (wosBox) wosBox.hidden = covered;
-  const meta = els.lbDim.closest('.modal-meta');
-  if (meta) meta.hidden = covered;
-  els.lbCopy.hidden = covered;
-  if (els.lbSend) els.lbSend.hidden = covered;
-  if (covered) {
-    els.lbTitle.textContent = '🔞 18+ art';
-    els.lbPre.textContent = '';
-    els.lbPills.innerHTML = '';
-    els.lbDim.textContent = '';
-    els.lbCopy.onclick = null;
-    if (els.lbSend) els.lbSend.onclick = null;
-    els.lightbox.classList.add('open');
-    saveSession();
-    return;
-  }
   els.lbTitle.textContent = p.title || 'Untitled';
   // wos106 GAME VIEW: render exactly like the WoS message box instead of
   // shrinking to fit — the bubble is a fixed 17.5em column (--wos-cols,
@@ -3623,7 +3053,6 @@ els.lightbox.addEventListener('click', (e) => { if (e.target === els.lightbox) c
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (els.lightbox.classList.contains('open')) closeLightbox();
-    else if (sortIsOpen()) closeSortArt();                                                          // wos135
     else if (document.getElementById('cat-modal')?.classList.contains('open')) closeCatPicker();    // wos120
     else if (document.getElementById('tags-modal')?.classList.contains('open')) closeTagsManager();  // wos108
     else if (els.edit.classList.contains('open')) closeEdit();
@@ -3694,11 +3123,6 @@ async function quickReportArt(p) {
 
 /* ============ 08  Copy with NBSP ============ */
 async function copyArt(text, btn, isLightbox, id) {
-  // wos135: no copying 18+ art before the age check (the check opens instead)
-  if (id) {
-    const piece = state.merged.find((x) => x && x.id === id);
-    if (piece && !showable(piece)) { askAge(); return; }
-  }
   if (id) trackEvent('copy', id);   // anonymous most-copied counter (admin stats)
   const normalized = spacesToNbsp(text);
   try {
@@ -3748,20 +3172,11 @@ window.FrostlineHost = {
   },
   // wos124: the chat's 🎨 art drawer — published art (gallery order), the theme tabs
   // and this device's Favorites (newest first). Plain copies: the chat never edits art.
-  // wos135: only what this device may see (18+ art once the age check is confirmed).
   listArt: () => (state.merged || [])
-    .filter((p) => p && !p.draft && typeof p.art === 'string' && p.art && canSee(p))
+    .filter((p) => p && !p.draft && typeof p.art === 'string' && p.art)
     .map((p) => ({ id: p.id, title: p.title || '', art: p.art, tags: [...(p.tags || [])], tabs: (p.tabs || []).map(normTag) })),
   artTabs: () => TAGS.filter((t) => t !== 'all'),
   favoriteIds: () => likedIds().slice().reverse(),
-  // wos135: 18+ art in chat. A chat art card stays covered unless this device has confirmed the
-  // age check, or the card is exactly an All-ages piece as the gallery has it now — its id, its
-  // text and its title (isAllAgesArt). Unknown art counts as 18+. The chat redraws on the
-  // 'frostline:age' and 'frostline:library' events.
-  adultOk: () => adultOk(),
-  isAllAgesArt: (id, text, title) => isAllAgesArt(id, text, title),
-  askAge: () => askAge(),
-  hiddenArtCount: () => (adultOk() ? 0 : (state.merged || []).filter((p) => p && !p.draft && !canSee(p)).length),
 };
 
 /* ============ 09  Share bar ============ */
@@ -3853,7 +3268,6 @@ function lockEditor() {
   try { localStorage.removeItem(REMEMBER_KEY); } catch {}
   // Re-render so per-card edit/delete buttons + flagged tab disappear.
   if (state.activeTag === '__flagged') state.activeTag = 'all';
-  if (sortIsOpen()) sortModalEl().classList.remove('open');   // wos135: the review screen is the editor's
   render();
   showToast('Editor locked');
 }
@@ -3869,9 +3283,6 @@ let editing = null; // null = adding new
 
 function openAdd() {
   editing = null;
-  sheetAge = null;   // wos135: new art starts not sorted (shows as 18+) — set before setSubmitMode repaints
-  const ownAge = document.getElementById('edit-age-own-input');
-  if (ownAge) ownAge.checked = false;
   setSubmitMode(false);   // wos93: admin path unless openSubmit() flips it on
   els.editTitle.textContent = 'Add new art';
   els.editTitleInput.value = '';
@@ -3922,9 +3333,6 @@ for (const opt of document.querySelectorAll('.status-opt')) {
 
 function openEdit(p) {
   editing = p;
-  sheetAge = sheetAgeOf(p);   // wos135: its All ages / 18+ marker (none = not sorted)
-  const ownAge = document.getElementById('edit-age-own-input');
-  if (ownAge) ownAge.checked = p.adult === true;
   setSubmitMode(false);   // wos93: admin path unless openSubmitEdit() flips it on
   els.editTitle.textContent = 'Edit art';
   els.editTitleInput.value = p.title || '';
@@ -5595,8 +5003,7 @@ function newId() {
    Title/Tags fields out of the drawing view so the canvas + palette own it. */
 /* ============ wos94 — USER SUBMISSIONS (direct publish) ============
  * Visitors create art in the SAME editor and it goes STRAIGHT into the public
- * gallery — no review queue (wos135: so it shows as 18+ until a curator marks it
- * All ages; a submitter may mark their own art 18+, never All ages). Ownership:
+ * gallery — no review queue (adult gallery behind the 18+ gate). Ownership:
  * this device holds a secret random token ('frostline:owner'); the server
  * stores sha256(token) per piece and refuses update/delete unless the
  * presented token matches (or the admin password is used) — so users can
@@ -5627,7 +5034,6 @@ function setSubmitMode(on) {
   const confirmBtn = document.getElementById('save-confirm');
   if (confirmBtn) confirmBtn.textContent = submitMode ? 'Publish art' : 'Save art';
   syncSheetUnlockHint();   // wos111
-  syncSheetAge();          // wos135: the curator's All ages / 18+, or the submitter's "Mark it 18+"
 }
 
 /* ============ wos111: locked-admin recovery ============
@@ -5690,8 +5096,6 @@ function isMine(id) {
 }
 
 async function commitSubmit() {
-  // the piece being revised, if any — read now: closeEdit() below forgets it (setSubmitMode(false))
-  const prev = editingSubmission;
   const title = els.editTitleInput.value.trim();
   const tags = parseTags(els.editTagsInput.value);
   let art = els.editArtInput.value;
@@ -5705,17 +5109,14 @@ async function commitSubmit() {
   // art that works fine in game. Curation + 🚩 bug reports govern the
   // gallery; publishing is open to everyone.
 
-  // wos135: a submitter can mark their own art 18+, never All ages (the server refuses that).
-  const markAdult = !!document.getElementById('edit-age-own-input')?.checked;
   const piece = {
-    id: prev ? prev.id : newId(),
+    id: editingSubmission ? editingSubmission.id : newId(),
     title, tags, art, width, height,
-    ...(markAdult ? { adult: true } : {}),
   };
   const confirmBtn = document.getElementById('save-confirm');
   if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Publishing…'; }
   const r = await API.submitArt({
-    action: prev ? 'update' : 'create',
+    action: editingSubmission ? 'update' : 'create',
     ownerToken: ownerToken(true),
     piece,
   });
@@ -5727,18 +5128,11 @@ async function commitSubmit() {
   clearDraft();
   closeSaveSheet();
   closeEdit();
-  showToast(ownerLiveNote(!!prev, markAdult), 4200);
+  showToast(editingSubmission ? 'Your art was updated' : 'Your art is live in the gallery!');
   // DIRECT PUBLISH: put the piece straight into the local library so it shows
   // instantly; remember it for 90s so a refresh() during the Blobs list lag
   // can't blink it out (see resolveLibrary + refreshMyArt).
-  // wos135: the same 18+ marker the server stores (submit-art.js adultAfterUpdate): 18+ when
-  // marked so (now or before), otherwise not sorted — an owner's save never keeps All ages.
-  const adult = markAdult || (prev && prev.adult === true) ? true : undefined;
-  const livePiece = {
-    ...piece, wosVerified: !!(prev && prev.wosVerified),
-    ...(typeof adult === 'boolean' ? { adult } : {}),
-  };
-  if (typeof adult !== 'boolean') delete livePiece.adult;
+  const livePiece = { ...piece, wosVerified: !!(editingSubmission && editingSubmission.wosVerified) };
   recentDels.delete(piece.id);
   recentSubs.set(piece.id, { rec: livePiece, ts: Date.now() });
   const idx = state.library.findIndex((u) => u.id === piece.id);
@@ -5844,11 +5238,7 @@ async function refreshMyArt() {
 function syncMineTab() {
   const btn = document.getElementById('drawer-mine-btn');
   if (!btn) return;
-  // wos135: the number is what the My art view shows (the pieces it has in the gallery; your own
-  // art always shows to you) — before the gallery has loaded, what the server says is yours
-  const count = state.booted && (state.merged || []).length
-    ? (state.merged || []).filter((p) => p && !p.draft && isMine(p.id) && showable(p)).length
-    : state.myLiveIds.filter((id) => !recentDels.has(id)).length;
+  const count = state.myLiveIds.filter((id) => !recentDels.has(id)).length;
   btn.hidden = count === 0;
   setRowCount(btn, count, `🎨 My art (${count})`);
   btn.classList.toggle('active', state.activeTag === '__mine');
@@ -5866,7 +5256,6 @@ function openSaveSheet() {
   if (sheet) sheet.classList.add('open');
   syncSheetUnlockHint();   // wos111
   syncSheetCats();         // wos120
-  syncSheetAge();          // wos135
   setTimeout(() => { if (els.editTitleInput) els.editTitleInput.focus(); }, 60);
 }
 function closeSaveSheet() {
@@ -5910,10 +5299,6 @@ async function commitSave() {
       draft,
     };
   }
-  // wos135: who can see it — the curator's choice in the sheet (none = not sorted, shows as 18+)
-  if (sheetAge === 'all') piece.adult = false;
-  else if (sheetAge === 'adult') piece.adult = true;
-  else delete piece.adult;
 
   // Flat library is authoritative: replace the piece by id, or append if new.
   const prevLib = state.library;
@@ -6050,7 +5435,6 @@ els.btnExport.addEventListener('click', () => {
     // Use a normal JSON string (no template literals) to preserve special chars cleanly.
     out.push(`    art: ${JSON.stringify(p.art)},`);
     if (p.wosVerified) out.push('    wosVerified: true,');
-    if (typeof p.adult === 'boolean') out.push(`    adult: ${p.adult},`);   // wos135: All ages (false) / 18+ (true)
     if (p.wosRisk) out.push('    wosRisk: true,');
     out.push('  },');
   }
@@ -6529,7 +5913,7 @@ setupSiteTextEditor();
 loadCustomSiteText();
 
 /* ===== wos93: user-submission wiring =====
-   (Safe Mode removed in wos93; wos135 hides 18+ art per piece instead — see "18+ only where it's needed".) */
+   (Safe Mode removed — Frostline is adult-only behind the 18+ age gate.) */
 (function setupSubmissions() {
   const submitBtn = document.getElementById('btn-submit-art');
   if (submitBtn) submitBtn.addEventListener('click', openSubmit);

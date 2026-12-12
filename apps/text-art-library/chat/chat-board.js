@@ -4,7 +4,7 @@
 // Everything a member typed goes on the page with textContent (never as HTML).
 import { friendlyError } from './chat-api.js';
 import { h, clear, nameOf, nameColor, messageTime, rankChip, avatar } from './chat-dom.js';
-import { wosArt, previewOf, coveredArt } from './chat-message.js';
+import { wosArt, previewOf } from './chat-message.js';
 import { sheetHead } from './chat-sheets.js';
 
 const seqOf = (r) => (r.seq === undefined || r.seq === null ? -1 : Number(r.seq));
@@ -32,8 +32,6 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
   let current = null;
   let wasGone = false;
   const el = h('button', { class: 'cm-pinbar cm-topbar', type: 'button', hidden: true, onclick: () => click() });
-  // wos135: a covered 18+ art card is "🎨 Art" here, never its title
-  const hiddenArt = (m) => app.artHidden(m);
 
   const unseen = (row) => readAtOpen != null && timeOf(row.announced_at) > seenUpTo
     && row.sender_id !== me && row.announced_by !== me && !(row.sender_id && app.blockedIds.has(row.sender_id));
@@ -74,7 +72,7 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
     if (fresh.length) {
       mode = 'announce';
       current = fresh[0];
-      const text = previewOf(current, hiddenArt);
+      const text = previewOf(current);
       el.classList.add('is-announce');
       clear(el).append(...parts('📣', text, fresh.length === 1 ? 'New' : `${fresh.length} new`));
       el.setAttribute('aria-label', `New announcement: ${text} — show it`);
@@ -86,7 +84,7 @@ export function createTopBar(app, { me, convo, msgs, readAtOpen, onOpen }) {
       mode = 'pins';
       const hidden = (m) => m.sender_id && m.sender_id !== me && app.blockedIds.has(m.sender_id);
       const latest = msgs().filter((m) => m.pinned_at && !m.deleted_at && !hidden(m)).sort((a, b) => Date.parse(b.pinned_at) - Date.parse(a.pinned_at))[0];
-      clear(el).append(...parts('📌', latest ? previewOf(latest, hiddenArt) : (c.is_group ? 'Pinned messages and art' : 'Pinned messages'), n === 1 ? '1 pinned' : `${n} pinned`));
+      clear(el).append(...parts('📌', latest ? previewOf(latest) : (c.is_group ? 'Pinned messages and art' : 'Pinned messages'), n === 1 ? '1 pinned' : `${n} pinned`));
       el.setAttribute('aria-label', `${n} pinned — show them`);
       el.hidden = false;
       return;
@@ -141,33 +139,20 @@ export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance
       b?.addEventListener('click', () => app.copyArtForWos(m, b));
       return b;
     };
-    // wos135: pinned / announced art — its title and the art (and "Copy for WoS" in the row under
-    // it), or, for 18+ art on a device that has not confirmed the age check, the cover in their
-    // place and no Copy button. Confirming from the cover puts both in.
-    const withArt = (m, actions, before = null) => {
-      if (!m.art_text) return null;
-      const real = () => h('div', { class: 'cm-art' },
-        h('div', { class: 'cm-art-title', text: `🎨 ${m.art_title || 'Art'}` }), wosArt(m.art_text));
-      const putCopy = () => {
-        const b = artCopy(m);
-        if (before) before.after(b); else actions.prepend(b);
-      };
-      if (!app.artHidden(m)) { putCopy(); return real(); }
-      return coveredArt(() => app.askAge(), () => { putCopy(); return real(); });
-    };
 
     function pinItem(m) {
       if (blockedSender(m)) return h('div', { class: 'chat-pin' }, h('span', { class: 'cm-deleted', text: 'Pinned message from someone you blocked' }));
-      const actions = h('div', { class: 'cm-art-actions' },
-        btn('Show in chat', () => go('goto', m)),
-        canPin ? btn('Unpin', () => go('unpin', m)) : null);
       return h('div', { class: 'chat-pin' },
         h('div', { class: 'chat-pin-head' },
           h('span', { class: 'chat-pin-who', text: senderName(m), style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null }),
           h('span', { class: 'chat-dim', text: ` · ${messageTime(m.created_at)}` })),
         m.body ? h('div', { class: 'chat-pin-text', text: m.body }) : null,
-        withArt(m, actions),
-        actions);
+        m.art_text ? h('div', { class: 'cm-art-title', text: `🎨 ${m.art_title || 'Art'}` }) : null,
+        m.art_text ? wosArt(m.art_text) : null,
+        h('div', { class: 'cm-art-actions' },
+          artCopy(m),
+          btn('Show in chat', () => go('goto', m)),
+          canPin ? btn('Unpin', () => go('unpin', m)) : null));
     }
 
     function announceItem(m) {
@@ -175,19 +160,20 @@ export function boardSheet(app, { convoId, tab = 'announce', isGroup, isAlliance
       const by = m.announced_by && m.announced_by !== m.sender_id ? nameOfId(m.announced_by) : null;
       const textCopy = m.body ? btn(m.art_text ? '📋 Copy text' : '📋 Copy for WoS', null, 'cm-announce-copy') : null;
       textCopy?.addEventListener('click', () => app.copyForWos(m, textCopy));
-      const actions = h('div', { class: 'cm-art-actions' },
-        textCopy,
-        btn('Show in chat', () => go('goto', m)),
-        canSeeSeen(m) ? btn('👁 Seen by…', () => go('seen', m)) : null,
-        canUndo(m) ? btn('Undo announcement', () => go('unannounce', m)) : null);
       return h('div', { class: 'chat-pin is-announce' },
         h('div', { class: 'chat-pin-head' },
           h('span', { class: 'chat-pin-who', style: m.sender_id ? `color:${nameColor(m.sender_id)}` : null }, h('bdi', { text: senderName(m) })),
           by ? h('span', { class: 'chat-dim' }, ' · announced by ', h('bdi', { text: by })) : null,
           h('span', { class: 'chat-dim', text: ` · ${messageTime(m.announced_at)}` })),
         m.body ? h('div', { class: 'chat-pin-text', text: m.body }) : null,
-        withArt(m, actions, textCopy),
-        actions);
+        m.art_text ? h('div', { class: 'cm-art-title', text: `🎨 ${m.art_title || 'Art'}` }) : null,
+        m.art_text ? wosArt(m.art_text) : null,
+        h('div', { class: 'cm-art-actions' },
+          textCopy,
+          artCopy(m),
+          btn('Show in chat', () => go('goto', m)),
+          canSeeSeen(m) ? btn('👁 Seen by…', () => go('seen', m)) : null,
+          canUndo(m) ? btn('Undo announcement', () => go('unannounce', m)) : null));
     }
 
     /** A list that fills itself once its rows arrive. */

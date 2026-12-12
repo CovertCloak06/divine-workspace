@@ -5,7 +5,6 @@
 import { REACTIONS, friendlyError } from './chat-api.js';
 import { h, clear, nameOf } from './chat-dom.js';
 import { recentArt } from './chat-store.js';
-import { artLabel } from './chat-message.js';
 
 /** A sheet's title row with its × button. */
 export function sheetHead(title, done) {
@@ -37,8 +36,7 @@ export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModD
     const has = (m.reactions || []).length > 0;
     const items = [
       (canReply ?? canWrite) ? item('↩', 'Reply', 'reply') : null,
-      // wos135: covered 18+ art offers the age check, never a copy
-      m.art_text ? (app.artHidden(m) ? item('🔞', 'Show 18+ art', 'askAge') : item('📋', 'Copy for WoS', 'copyArt')) : null,
+      m.art_text ? item('📋', 'Copy for WoS', 'copyArt') : null,
       m.card_kind === 'gift' && m.body ? item('📋', 'Copy code', 'copyCode') : m.body ? item('📄', 'Copy text', 'copy') : null,
       canGift ? item('🎁', 'Share a gift code', 'gift') : null,
       canPin ? item('📌', m.pinned_at ? 'Unpin' : 'Pin to the top of the chat', m.pinned_at ? 'unpin' : 'pin') : null,
@@ -50,8 +48,7 @@ export function messageSheet(app, m, { mine, canPin, canWrite, canReply, canModD
       !mine && canModDelete ? item('🗑', 'Delete (as leader)', 'delete', 'danger') : null,
       !mine ? item('⚑', 'Report to the admins', 'report') : null,
     ];
-    // wos135: covered 18+ art is "🎨 Art" here, never its title
-    const preview = m.body ? m.body : (m.art_title ? artLabel(m, app.artHidden(m)) : '');
+    const preview = m.body ? m.body : (m.art_title ? `🎨 ${m.art_title}` : '');
     return {
       body: [
         preview ? h('p', { class: 'chat-sheet-preview', text: preview.length > 140 ? `${preview.slice(0, 140)}…` : preview }) : null,
@@ -91,19 +88,10 @@ const PAGE = 40;
  */
 export function artDrawer(app) {
   const host = app.host;
-  // wos135: host.listArt() holds only what this device may see — 18+ art once the age check is
-  // confirmed. While some is hidden, one quiet row offers the check; confirming refills the lists.
-  let all = [];
-  let favs = [];
-  let recent = [];
-  function fill() {
-    all = typeof host.listArt === 'function' ? host.listArt() : [];
-    const byId = new Map(all.map((p) => [p.id, p]));
-    favs = (typeof host.favoriteIds === 'function' ? host.favoriteIds() : []).map((id) => byId.get(id)).filter(Boolean);
-    recent = recentArt.ids(app.me.id).map((id) => byId.get(id)).filter(Boolean);
-  }
-  fill();
-  const hiddenCount = () => (typeof host.hiddenArtCount === 'function' ? host.hiddenArtCount() : 0);
+  const all = typeof host.listArt === 'function' ? host.listArt() : [];
+  const byId = new Map(all.map((p) => [p.id, p]));
+  const favs = (typeof host.favoriteIds === 'function' ? host.favoriteIds() : []).map((id) => byId.get(id)).filter(Boolean);
+  const recent = recentArt.ids(app.me.id).map((id) => byId.get(id)).filter(Boolean);
   const tabs = typeof host.artTabs === 'function' ? host.artTabs() : [];
   return app.openSheet((done) => {
     let tab = favs.length ? '__favs' : recent.length ? '__recent' : '__all';
@@ -114,27 +102,12 @@ export function artDrawer(app) {
     const chips = h('div', { class: 'cm-drawer-tabs', role: 'tablist', 'aria-label': 'Art groups' });
     const grid = h('div', { class: 'cm-drawer-grid' });
     const sendBtn = h('button', { class: 'chat-btn primary wide', type: 'button', text: 'Pick a piece to send', disabled: true, onclick: () => chosen && done(chosen) });
-    const ageRow = h('div', { class: 'cm-drawer-age' },
-      h('span', { text: '🔞 18+ art is hidden' }), ' — ',
-      h('button', {
-        class: 'cm-link-btn cm-drawer-age-btn', type: 'button', text: 'Show 18+ art',
-        onclick: async () => {
-          if (!(await app.askAge())) return;
-          fill();
-          buildTabList();
-          draw();
-        },
-      }));
-    let tabList = [];
-    function buildTabList() {
-      tabList = [
-        favs.length ? ['__favs', `⭐ Favorites (${favs.length})`] : null,
-        recent.length ? ['__recent', '🕘 Recent'] : null,
-        ['__all', 'All'],
-        ...tabs.map((t) => [t, t]),
-      ].filter(Boolean);
-    }
-    buildTabList();
+    const tabList = [
+      favs.length ? ['__favs', `⭐ Favorites (${favs.length})`] : null,
+      recent.length ? ['__recent', '🕘 Recent'] : null,
+      ['__all', 'All'],
+      ...tabs.map((t) => [t, t]),
+    ].filter(Boolean);
 
     function pieces() {
       const q = query.trim().toLowerCase();
@@ -159,14 +132,10 @@ export function artDrawer(app) {
     }
 
     function draw() {
-      ageRow.hidden = hiddenCount() === 0;
       drawTabs();
       clear(grid);
       const list = pieces();
-      if (!all.length) {
-        grid.append(h('p', { class: 'chat-dim', text: hiddenCount() ? 'All the art here is 18+ for now. Tap Show 18+ art to see it.' : 'The gallery is still loading — try again in a moment.' }));
-        return;
-      }
+      if (!all.length) { grid.append(h('p', { class: 'chat-dim', text: 'The gallery is still loading — try again in a moment.' })); return; }
       if (!list.length) {
         grid.append(h('p', { class: 'chat-dim', text: query.trim() ? 'No art matches that.' : tab === '__favs' ? 'Tap 👍 on art in the gallery to keep it here.' : 'Nothing here yet.' }));
         return;
@@ -192,6 +161,6 @@ export function artDrawer(app) {
     }
     search.addEventListener('input', () => { query = search.value; shown = PAGE; draw(); });
     draw();
-    return { body: [sheetHead('🎨 Send art', done), search, chips, ageRow, grid, h('div', { class: 'cm-drawer-foot' }, sendBtn)], focus: null };
+    return { body: [sheetHead('🎨 Send art', done), search, chips, grid, h('div', { class: 'cm-drawer-foot' }, sendBtn)], focus: null };
   }, { label: 'Send art', cls: 'is-tall cm-drawer' });
 }

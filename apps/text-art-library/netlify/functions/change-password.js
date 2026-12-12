@@ -7,7 +7,7 @@
 // ignored and only the new password is accepted.
 
 import { connectLambda, getStore } from '@netlify/blobs';
-import { checkPassword, clientIp, hashPassword, newSalt } from './_auth.js';
+import { verifyPassword, hashPassword, newSalt } from './_auth.js';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -44,8 +44,7 @@ export const handler = async (event) => {
     return json(400, { error: 'New password must differ from current' });
   }
 
-  const { ok, limited } = await checkPassword(currentPassword, { ip: clientIp(event) });
-  if (limited) return json(429, { error: 'Too many wrong passwords — wait 15 minutes and try again' });
+  const ok = await verifyPassword(currentPassword);
   if (!ok) return json(401, { error: 'Current password is incorrect' });
 
   try {

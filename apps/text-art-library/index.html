@@ -21,8 +21,8 @@
   <!-- wos106: Noto JP/KR/Tibetan/Symbols-2 removed — they rendered glyphs the
        WoS game font can't, making broken art look fine in-app. -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="style.css?v=wos135">
-  <link rel="stylesheet" href="chat/chat.css?v=wos135">
+  <link rel="stylesheet" href="style.css?v=wos134">
+  <link rel="stylesheet" href="chat/chat.css?v=wos134">
   <script>
     /* wos89 — AUTO-UPDATE self-heal. The PWA service worker can keep serving an
        old build (esp. on iOS / an installed app resumed from memory), so a new
@@ -273,7 +273,6 @@
       text-transform: uppercase;
     }
     body:not(.editor) .editor-only-label { display: none; }
-    body:not(.editor) .editor-only-row { display: none; }
     .drawer-group + .drawer-section,
     .editor-only-label + .drawer-section { border-top: 1px solid rgba(123, 169, 220, 0.18); }
     .drawer-row {
@@ -1274,30 +1273,75 @@
     <span class="smoke-puff"></span>
   </div>
 
-  <!-- ===== wos135: the 18+ check — only where it's needed =====
-       Nothing is gated on load any more: the game tools, chat, alliance join links, events and
-       all-ages art open straight away. app.js (askAge) opens this card only when someone asks to
-       see 18+ art — the quiet "Show 18+ art" row, a covered picture or chat card, or ☰ › Show 18+
-       art. It is a SELF-DECLARED birth year (the boundary year is refused), remembered per device
-       under 'frostline:age18' — the same key as wos93, so people who already confirmed are not
-       asked again. "Not now" just closes it; 18+ art stays hidden. -->
-  <div id="content-gate" class="content-gate" role="dialog" aria-modal="true" aria-labelledby="cg-title" aria-describedby="cg-desc" hidden>
+  <!-- ===== 18+ AGE VERIFICATION gate (wos93) =====
+       Frostline is an adult-only gallery: art here is intended for adults.
+       Every new visitor must enter their birth year (must compute to 18+) AND
+       press the explicit "I am 18 or older" agreement to enter; under-18 or
+       no-thanks is sent away. Self-contained (no app.js dependency) so it
+       blocks before the gallery paints. Verification persists per device under
+       'frostline:age18' — a NEW key, so visitors verified under the old
+       content-notice gate re-verify under the adult gate. -->
+  <div id="content-gate" class="content-gate" role="dialog" aria-modal="true" aria-labelledby="cg-title" hidden>
     <div class="content-gate-card">
       <div class="content-gate-emblem" aria-hidden="true">🔞</div>
-      <h2 id="cg-title">18+ art</h2>
-      <p id="cg-desc">Some art here is for adults only. To see it, enter your birth year — you must be <strong>18 or older</strong>. The game tools, chat and all-ages art stay open either way.</p>
+      <h2 id="cg-title">Adults Only — 18+</h2>
+      <p>Frostline is a community text-art gallery for <strong>Whiteout Survival</strong> chat that contains art <strong>intended for adults only</strong>. You must be <strong>18 or older</strong> to enter.</p>
       <label class="age-year-row" for="cg-year">
         <span class="age-year-label">Enter your birth year</span>
-        <input type="number" id="cg-year" inputmode="numeric" pattern="[0-9]*" placeholder="YYYY" min="1900" max="2100" autocomplete="off">
+        <input type="number" id="cg-year" inputmode="numeric" pattern="[0-9]*" placeholder="YYYY" min="1900" max="2026" autocomplete="bday-year">
       </label>
       <p class="content-gate-error" id="cg-error" role="alert" hidden></p>
-      <p class="content-gate-fine">This only changes what this device shows. Frostline is a fan-made tool and is <strong>not affiliated with, endorsed by, or connected to</strong> Whiteout Survival or its publisher. All trademarks belong to their respective owners.</p>
+      <p class="content-gate-fine">Frostline is a fan-made tool and is <strong>not affiliated with, endorsed by, or connected to</strong> Whiteout Survival or its publisher. All trademarks belong to their respective owners.</p>
       <div class="content-gate-actions">
-        <button type="button" id="cg-leave" class="content-gate-btn ghost">Not now</button>
-        <button type="button" id="cg-enter" class="content-gate-btn primary">I am 18 or older — Show</button>
+        <button type="button" id="cg-leave" class="content-gate-btn ghost">I'm under 18 — Leave</button>
+        <button type="button" id="cg-enter" class="content-gate-btn primary">I am 18 or older — Enter</button>
       </div>
     </div>
   </div>
+  <script>
+  (function () {
+    var ACK = 'frostline:age18';
+    var gate = document.getElementById('content-gate');
+    if (!gate) return;
+    var acked; try { acked = localStorage.getItem(ACK); } catch (e) { acked = '1'; }
+    if (acked) { gate.hidden = true; return; }
+    document.documentElement.classList.add('gate-open');   // locks page scroll
+    gate.hidden = false;
+    var yearEl = document.getElementById('cg-year');
+    var errEl = document.getElementById('cg-error');
+    function refuse(msg) {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    }
+    function leave() { window.location.href = 'https://www.google.com/'; }
+    document.getElementById('cg-enter').addEventListener('click', function () {
+      var raw = (yearEl && yearEl.value || '').trim();
+      var year = parseInt(raw, 10);
+      var nowYear = new Date().getFullYear();
+      if (!raw || isNaN(year) || year < 1900 || year > nowYear) {
+        refuse('Please enter your 4-digit birth year to continue.');
+        return;
+      }
+      // Age from year alone: someone born (nowYear - 18) may still be 17 if
+      // their birthday hasn't happened yet — so the BOUNDARY YEAR IS REFUSED.
+      // Only birth years strictly more than 18 back are accepted (born in
+      // (nowYear - 19) or earlier = 18+ regardless of birthday). Conservative
+      // by design for an adults-only gate.
+      if (nowYear - year <= 18) {
+        refuse('You must be 18 or older to view this gallery.');
+        setTimeout(leave, 1600);   // refusal shown, then sent away
+        return;
+      }
+      try { localStorage.setItem(ACK, '1'); } catch (e) {}
+      document.documentElement.classList.remove('gate-open');
+      gate.hidden = true;
+    });
+    document.getElementById('cg-leave').addEventListener('click', leave);
+    if (yearEl) yearEl.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') document.getElementById('cg-enter').click();
+    });
+  })();
+  </script>
 
   <!-- Menu drawer (hamburger menu) -->
   <div class="drawer-scrim" id="drawer-scrim" hidden></div>
@@ -1362,9 +1406,6 @@
         <!-- wos38: the gallery editor's Drafts (app.js syncDraftsTab) -->
         <button type="button" class="drawer-row" id="drawer-drafts-btn" hidden><span class="drawer-row-ico" aria-hidden="true">📝</span><span class="drawer-row-text"><span class="drawer-row-label">Drafts</span></span><span class="drawer-row-count">0</span></button>
         <button type="button" class="drawer-row" id="drawer-share-btn"><span class="drawer-row-ico" aria-hidden="true">🔗</span><span class="drawer-row-text"><span class="drawer-row-label">Share Frostline</span><span class="drawer-row-sub">Copy the site link for WoS chat</span></span></button>
-        <!-- wos135: 18+ art on THIS device — "Show 18+ art" (opens the birth-year check) or, once
-             confirmed, "Hide 18+ art on this device" (asks again next time). app.js syncAgeMenu. -->
-        <button type="button" class="drawer-row" id="drawer-age-btn"><span class="drawer-row-ico" aria-hidden="true">🔞</span><span class="drawer-row-text"><span class="drawer-row-label">Show 18+ art</span></span></button>
       </div>
       <!-- wos130: GAME TOOLS — no sign-in, no chat download. tools/tools-boot.js opens the tool
            (its code loads only on the first tap). -->
@@ -1395,9 +1436,6 @@
       </section>
       <!-- the gallery editor's tools (body.editor only) -->
       <h3 class="drawer-group-label editor-only-label">Editor tools</h3>
-      <!-- wos135: the fast review screen — one piece at a time, All ages / 18+ / Skip (app.js openSortArt).
-           The count is how many pieces are not sorted yet (they show as 18+). -->
-      <button type="button" class="drawer-row editor-only-row" id="drawer-sort-btn" aria-haspopup="dialog"><span class="drawer-row-ico" aria-hidden="true">🔞</span><span class="drawer-row-text"><span class="drawer-row-label">Sort art for all ages</span><span class="drawer-row-sub">One piece at a time: All ages or 18+</span></span><span class="drawer-row-count" hidden>0</span></button>
       <!-- wos96: ADMIN bug-report inbox. Reports come from the public "Send
            Feedback" form (submit-bug.js: AI triage + Blobs storage); this is
            the read/manage side — monitor, prioritize (severity chips), resolve
@@ -1617,9 +1655,9 @@
       <!-- wos101: PUBLIC submission entry — grid column 2 of .controls-inner,
            right of the search box AND the theme tabs, faced with the full
            ice-panel asset. Visitors create art in the same editor; it
-           publishes straight into the gallery (wos135: as 18+ until a
-           curator marks it All ages), editable/deletable only by this device
-           (server-enforced owner token). -->
+           publishes straight into the gallery (adult site behind the 18+
+           gate), editable/deletable only by this device (server-enforced
+           owner token). -->
       <button class="btn-submit-art" id="btn-submit-art">Submit Art</button>
       <!-- wos105: the admin add button lives in the SAME grid slot with the
            same ice-panel style; body.editor swaps which of the two shows.
@@ -1683,14 +1721,6 @@
     </div>
   </section>
 
-  <!-- wos135: the ONE quiet row a visitor who has not confirmed their age sees while 18+ art is
-       left out of the gallery (app.js syncAgeRow). The button opens the birth-year check. -->
-  <div class="age-row" id="age-row" hidden>
-    <span class="age-row-text">🔞 18+ art is hidden</span>
-    <span class="age-row-dash" aria-hidden="true">—</span>
-    <button type="button" class="age-row-btn" id="age-row-btn">Show 18+ art</button>
-  </div>
-
   <main class="grid" id="grid" style="border-color: rgb(58, 41, 86)">
     <div class="grid-empty">❄ Gathering the gallery — one snowflake at a time…</div>
   </main>
@@ -1719,12 +1749,6 @@
         </button>
       </div>
       <div class="modal-body">
-        <!-- wos135: an 18+ piece opened by someone who has not confirmed their age (a share,
-             "Open in gallery", a remembered picture) shows this cover — never the art itself. -->
-        <div class="age-cover" id="lb-cover" hidden>
-          <p class="age-cover-text">🔞 This piece is 18+</p>
-          <button type="button" class="age-cover-btn" id="lb-cover-btn">Show 18+ art</button>
-        </div>
         <div class="wos-preview"><pre id="lb-pre" class="art-render"></pre></div>
         <div class="modal-meta" style="color: rgb(172, 179, 186)">
           <span class="dim" id="lb-dim">0 × 0</span>
@@ -1827,44 +1851,6 @@
           <button class="btn-ghost" id="cat-edit-tabs" type="button">✎ Edit tabs</button>
           <button class="auth-unlock" id="cat-done" type="button">Done</button>
         </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- wos135: "Sort art for all ages" — the curator's fast review screen. One piece at a time;
-       every tap saves at once (save-art, editor password). Opened from ☰ › Editor tools. -->
-  <div class="modal-overlay" id="sort-modal">
-    <div class="modal auth-modal sort-modal" role="dialog" aria-modal="true" aria-labelledby="sort-heading">
-      <div class="modal-head">
-        <h3 id="sort-heading">Sort art for all ages</h3>
-        <button class="modal-close" id="sort-close" aria-label="Close">
-          <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-            <g stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" fill="none">
-              <line x1="6.5" y1="6.5" x2="17.5" y2="17.5"/>
-              <line x1="17.5" y1="6.5" x2="6.5" y2="17.5"/>
-            </g>
-          </svg>
-        </button>
-      </div>
-      <div class="auth-body">
-        <p class="sort-count" id="sort-count" role="status" aria-live="polite">0 left</p>
-        <div class="sort-piece" id="sort-piece">
-          <p class="sort-name" id="sort-name"></p>
-          <div class="sort-art" id="sort-art"></div>
-          <div class="sort-actions">
-            <button type="button" class="sort-btn sort-all" id="sort-all">All ages</button>
-            <button type="button" class="sort-btn sort-adult" id="sort-adult">🔞 18+</button>
-            <button type="button" class="sort-btn sort-skip" id="sort-skip">Skip</button>
-          </div>
-        </div>
-        <div class="sort-done" id="sort-done" hidden>
-          <p class="sort-done-text" id="sort-done-text">All sorted ✓</p>
-          <button type="button" class="btn-ghost" id="sort-again" hidden>Go through the skipped ones</button>
-        </div>
-        <div class="sort-undo-row">
-          <button type="button" class="btn-ghost sort-undo" id="sort-undo" hidden>↩ Undo last</button>
-        </div>
-        <p class="tags-hint sort-hint">Art that is not sorted shows as 18+. Only what you mark <b>All ages</b> is shown to visitors who have not confirmed their age.</p>
       </div>
     </div>
   </div>
@@ -1976,21 +1962,6 @@
             </div>
             <input id="edit-draft-input" type="checkbox" hidden aria-hidden="true">
           </div>
-          <!-- wos135: who can see this art. The editor picks All ages or 18+ (new art starts not
-               sorted, which shows as 18+). A visitor's art is 18+ until a curator marks it All ages;
-               they can only ever mark their own art 18+ (app.js syncSheetAge). -->
-          <div class="age-field" id="edit-age-field">
-            <label class="status-label">Who can see it</label>
-            <div class="age-toggle" id="edit-age-editor" role="group" aria-label="Who can see it">
-              <button type="button" class="status-opt age-opt" data-age="all" aria-pressed="false">All ages</button>
-              <button type="button" class="status-opt age-opt" data-age="adult" aria-pressed="false">🔞 18+</button>
-            </div>
-            <label class="age-own" id="edit-age-own" hidden>
-              <input type="checkbox" id="edit-age-own-input">
-              <span>🔞 Mark it 18+ (for adults only)</span>
-            </label>
-            <p class="age-note" id="edit-age-note"></p>
-          </div>
           <!-- wos111: locked-admin recovery — only shown when this DEVICE has
                unlocked the editor before but the session is currently locked
                (unlock expires on refresh). Never rendered for true public. -->
@@ -2026,9 +1997,9 @@
   </script>
   <script src="art.js?v=ds7r2"></script>
   <script src="palette-data.js?v=wos6"></script>
-  <script src="app.js?v=wos135"></script>
-  <script type="module" src="chat/boot.js?v=wos135"></script>
-  <script type="module" src="tools/tools-boot.js?v=wos135"></script>
+  <script src="app.js?v=wos134"></script>
+  <script type="module" src="chat/boot.js?v=wos134"></script>
+  <script type="module" src="tools/tools-boot.js?v=wos134"></script>
   <script>
     /* PWA: register the service worker so the app is installable and runs
        offline. Only on production-like origins (https or localhost). */

@@ -45,11 +45,3 @@
   [headers.values]
     Cache-Control = "no-store, max-age=0"
     Content-Type = "application/json"
-
-# wos135: the library snapshots in backups/ are for the backup/restore scripts
-# only (GitHub Action), not for the site — and they hold 18+ art. Don't serve them.
-[[redirects]]
-  from = "/backups/*"
-  to = "/404"
-  status = 404
-  force = true

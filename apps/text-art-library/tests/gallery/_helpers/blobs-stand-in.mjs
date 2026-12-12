@@ -16,8 +16,6 @@ export const fnContext = new AsyncLocalStorage();
 /* How much storage was touched: lets a test prove a request was turned away BEFORE
  * any storage access. */
 export const access = { opens: 0, reads: 0 };
-/* The key of every get(), in order — lets a test prove which records a request looked at. */
-export const readKeys = [];
 /* The argument of every getStore() call, so a test can check how a store was opened. */
 export const opened = [];
 /* Fault injection: the next `times` operations of kind `op` on keys starting with
@@ -47,7 +45,6 @@ export function __reset() {
   stale.length = 0;
   access.opens = 0;
   access.reads = 0;
-  readKeys.length = 0;
   opened.length = 0;
 }
 export function __seed(storeName, key, value) {
@@ -79,7 +76,6 @@ export function getStore(arg) {
   return {
     async get(key, opts) {
       access.reads += 1;
-      readKeys.push(key);
       maybeFail('get', key);
       const old = stale.find((x) => x.key === key && x.times > 0);
       if (old && old.skip > 0) old.skip -= 1;               // let the first `after` reads through

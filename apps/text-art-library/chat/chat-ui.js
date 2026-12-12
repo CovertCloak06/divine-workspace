@@ -750,35 +750,8 @@ export class ChatApp {
     this.toast('Copied');
   }
 
-  /** wos135: has this device confirmed the gallery's 18+ check? */
-  adultOk() {
-    return typeof this.host.adultOk === 'function' && !!this.host.adultOk();
-  }
-
-  /** wos135: shared art stays covered — no title, no art, no copy — unless this device confirmed
-   *  the 18+ check, or the card is exactly an All-ages piece as the gallery has it now: its id is
-   *  marked All ages AND its text and title match that piece's current art and title. The server
-   *  keeps whatever text and title the sender sent with an id (and a message keeps the copy it was
-   *  sent with), so the id alone proves nothing. Art the gallery does not know (deleted, not
-   *  loaded, no id) counts as 18+. Takes a message (art_id / art_text / art_title) or an unsent
-   *  outbox item ({ art: { id, art, title } }). */
-  artHidden(m) {
-    if (this.adultOk()) return false;
-    const host = this.host;
-    const id = m?.art_id ?? m?.art?.id ?? null;
-    const text = m?.art_text ?? m?.art?.art ?? null;
-    const title = m?.art_title ?? m?.art?.title ?? null;
-    return !(id && typeof text === 'string' && typeof host.isAllAgesArt === 'function' && host.isAllAgesArt(id, text, title));
-  }
-
-  /** The gallery's birth-year check (resolves true once confirmed). */
-  askAge() {
-    return typeof this.host.askAge === 'function' ? this.host.askAge() : Promise.resolve(false);
-  }
-
   /** Copy shared art for the game (spaces become game-safe spaces) and say where to paste. */
   async copyArtForWos(m, btn) {
-    if (this.artHidden(m)) { this.askAge(); return; }   // wos135: 18+ art — the check first
     const text = m.art_text || m.art?.art || '';
     if (!text) return;
     if (btn && typeof this.host.copyArt === 'function') await this.host.copyArt(text, btn);

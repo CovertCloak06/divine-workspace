@@ -988,24 +988,3 @@ button.pl-opt:focus-visible { outline: 2px solid var(--c-accent-2); outline-offs
 .act-cell:focus { outline: none; }
 .act-cell:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: 1px; }
 .act-cell.is-on { outline: 2px solid #fff; outline-offset: 1px; }
-
-/* ---------- wos135 — 18+ only where it's needed: covered art cards, the art drawer's quiet row ---------- */
-.cm-art.is-covered { margin-top: 2px; }
-.cm-art-cover {
-  display: block;
-  width: 100%;
-  min-height: 64px;
-  padding: 14px 12px;
-  border-radius: 12px;
-  border: 1px dashed rgba(157, 180, 204, 0.6);
-  background: rgba(3, 8, 16, 0.45);
-  color: var(--c-text, #e6f0fb);
-  font: 800 14px/1.35 'Nunito', system-ui, sans-serif;
-  text-align: center;
-  overflow-wrap: anywhere;
-  cursor: pointer;
-}
-.cm-art-cover:hover { border-color: var(--c-accent-2); }
-.cm-art-cover:focus-visible { outline: 2px solid var(--c-accent-2); outline-offset: 2px; }
-.cm-drawer-age { flex: 0 0 auto; color: rgba(207, 225, 245, 0.75); font: 600 13px/1.3 'Nunito', system-ui, sans-serif; }
-.cm-drawer-age .cm-drawer-age-btn { min-height: 32px; padding: 6px 4px; }
