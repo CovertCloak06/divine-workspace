@@ -2822,7 +2822,7 @@ if (analyticsRefreshBtn) analyticsRefreshBtn.addEventListener('click', loadAnaly
  * integration is optional on the server side; on the client we just render
  * whatever the function returns.
  */
-const APP_VERSION = 'wos134';
+const APP_VERSION = 'wos135';
 
 function captureFeedbackContext() {
   let editorState = 'locked';
@@ -2862,7 +2862,7 @@ function renderTriageStatus(triage, issue) {
   let html = `<strong>Report sent.</strong> Claude pre-read it:`;
   html += `<div class="triage-row"><span class="sev-badge ${sevClass}">${sev}</span>${safeArea ? `<span>${safeArea}</span>` : ''}</div>`;
   if (safeSummary) html += `<div style="margin-top:6px;">${safeSummary}</div>`;
-  if (issue) html += `<div style="margin-top:8px;font-size:12px;color:rgba(255,255,255,0.7);">Tracked as <a href="${issue.url}" target="_blank" rel="noopener" style="color:#9bd1ff;">issue #${issue.number}</a></div>`;
+  if (issue) html += `<div style="margin-top:8px;font-size:calc(12px * var(--text-scale, 1));color:var(--look-text-muted, rgba(255, 255, 255, 0.7));">Tracked as <a href="${issue.url}" target="_blank" rel="noopener" style="color:var(--look-accent-soft, #9bd1ff);">issue #${issue.number}</a></div>`;
   return html;
 }
 

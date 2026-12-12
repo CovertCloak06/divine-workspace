@@ -1,0 +1,170 @@
+/* Frostline — ☰ › My look (tools/my-look.js), inside the Game tools overlay (tools.css).
+   Works from 320px up, with Larger text too; no sideways scroll. */
+.lk-wrap { gap: 12px; }
+.lk-card { gap: 10px; }
+
+/* a few pieces of the site, drawn in the look being picked */
+.lk-sample {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--look-surface-0, #0a1628);
+  border: 1px solid var(--c-line);
+}
+.lk-sample-top, .lk-sample-row { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.lk-sample-row.is-mine { justify-content: flex-end; }
+.lk-sample-title { font: 800 calc(16px * var(--text-scale, 1))/1.2 'Fredoka', 'Nunito', system-ui, sans-serif; color: var(--look-text, #fff); }
+.lk-sample-dim { color: var(--c-dim); font-size: calc(13px * var(--text-scale, 1)); font-weight: 600; }
+.lk-bubble {
+  max-width: 80%;
+  padding: 8px 12px;
+  border-radius: 16px;
+  border-bottom-left-radius: 6px;
+  background: var(--look-surface-3, #1c3150);
+  color: var(--look-text-soft, #f2f8ff);
+  font-size: calc(14px * var(--text-scale, 1));
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.lk-bubble.is-mine { border-radius: 16px; border-bottom-right-radius: 6px; background: var(--look-accent, #2f86c6); color: var(--look-on-accent, #f2f8ff); }
+.lk-sample-btn {
+  padding: 6px 16px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--btn-grad-top), var(--btn-grad-mid) 55%, var(--btn-grad-bot));
+  border: 1px solid var(--btn-edge);
+  color: var(--look-on-accent, #fff);
+  font: 800 calc(13px * var(--text-scale, 1))/1.2 'Nunito', system-ui, sans-serif;
+}
+
+/* ready-made looks: chips with a small swatch */
+.lk-looks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 136px), 1fr)); gap: 8px; }
+.lk-look {
+  display: flex;
+  align-items: center;
+  position: relative;
+  gap: 8px;
+  min-height: 48px;
+  min-width: 0;
+  padding: 6px 10px 6px 6px;
+  border-radius: 12px;
+  border: 1.5px solid var(--c-line);
+  background: var(--look-surface-0, #0a1628);
+  color: var(--look-text-soft, #dcefff);
+  font: 800 calc(13px * var(--text-scale, 1))/1.2 'Nunito', system-ui, sans-serif;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.lk-look-name { min-width: 0; overflow-wrap: break-word; hyphens: auto; }
+.lk-look-sw {
+  position: relative;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--sw-bg);
+  box-shadow: inset 0 0 0 1px rgba(var(--look-text-rgb, 255, 255, 255), 0.35);
+}
+.lk-look-sw::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--sw-ac);
+}
+.lk-look[aria-checked="true"] { border-color: var(--c-accent-2); background: rgba(var(--look-accent-rgb, 74, 159, 212), 0.18); color: var(--look-text, #fff); }
+.lk-look[aria-checked="true"]::after {
+  content: "✓";
+  position: absolute;
+  top: -7px;
+  right: -5px;
+  min-width: 20px;
+  height: 20px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--c-accent);
+  color: var(--look-on-accent, #fff);
+  font: 900 12px/1 'Nunito', system-ui, sans-serif;
+}
+
+/* swatches */
+.lk-swatches { display: flex; flex-wrap: wrap; gap: 8px; }
+.lk-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 4px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  background: transparent;
+  color: var(--look-text-soft, #dcefff);
+  font: 800 calc(13px * var(--text-scale, 1))/1.1 'Nunito', system-ui, sans-serif;
+  cursor: pointer;
+}
+.lk-swatch.is-custom { border-radius: 999px; padding-right: 12px; }
+.lk-sw {
+  position: relative;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--sw, transparent);
+  box-shadow: inset 0 0 0 1px rgba(var(--look-text-rgb, 255, 255, 255), 0.4);
+}
+/* "the look's own": its colour with a little A (automatic) */
+.lk-sw-own::after {
+  content: "A";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font: 900 calc(13px * var(--text-scale, 1))/1 'Nunito', system-ui, sans-serif;
+  color: #fff;
+  text-shadow: 0 0 2px #000, 0 0 3px #000;
+}
+.lk-sw-custom { background: conic-gradient(#e5484d, #e0a526, #3fa35a, #1fa38c, #4a9fd4, #8f74d1, #d4508f, #e5484d); }
+.lk-sw-custom.has-colour { background: var(--sw); }
+.lk-swatch[aria-checked="true"] { border-color: var(--c-accent-2); }
+.lk-swatch[aria-checked="true"] .lk-sw { box-shadow: inset 0 0 0 2px var(--look-surface-1, #0f1e33), 0 0 0 1px var(--c-accent-2); }
+.lk-color-in { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
+
+/* the quiet line when a pick was nudged */
+.lk-note { margin: -4px 4px 0; color: var(--c-dim); font-size: calc(13px * var(--text-scale, 1)); font-weight: 700; }
+.lk-note[hidden] { display: none; }
+
+/* text size */
+.lk-sizes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.lk-size {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 56px;
+  padding: 6px 4px;
+  border-radius: 12px;
+  border: 1.5px solid var(--c-line);
+  background: var(--look-surface-0, #0a1628);
+  color: var(--look-text-soft, #dcefff);
+  font: 800 calc(13px * var(--text-scale, 1))/1.15 'Nunito', system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.lk-size-aa { font-family: 'Fredoka', 'Nunito', system-ui, sans-serif; line-height: 1; }
+.lk-size.is-smaller .lk-size-aa { font-size: 15px; }
+.lk-size.is-normal .lk-size-aa { font-size: 18px; }
+.lk-size.is-larger .lk-size-aa { font-size: 22px; }
+.lk-size[aria-checked="true"] { background: var(--c-accent); border-color: var(--c-accent); color: var(--look-on-accent, #fff); }
+
+.lk-reset { align-self: stretch; }
+.lk-look:focus-visible, .lk-swatch:focus-visible, .lk-size:focus-visible, .lk-reset:focus-visible { outline: 2px solid var(--look-focus, var(--c-accent-2)); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .lk-look { transition: none; } }
