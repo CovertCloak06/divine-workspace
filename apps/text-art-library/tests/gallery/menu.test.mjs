@@ -59,7 +59,7 @@ siteSuite('menu', (env) => {
     const { page, errors } = await chatApp(env);
     await openMenu(page);
     assert.equal(await chatState(page), 'visitor');
-    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback']);
+    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback']);
     assert.match(await page.textContent('#drawer-chat-sub'), /Invite-only/);
     assert.equal(await page.locator('#drawer-sections .editor-only-label:visible').count(), 0, 'no editor tools for a visitor');
     await page.click('#drawer-close');
@@ -111,7 +111,7 @@ siteSuite('menu', (env) => {
     await openMenu(page);
     assert.equal(await chatState(page), 'saved');
     assert.equal(await page.textContent('#drawer-chat-sub'), 'Signed in on this device');
-    assert.deepEqual(await menuLabels(page), ['Chat', 'New chat', 'Friends', 'Chat account', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback']);
+    assert.deepEqual(await menuLabels(page), ['Chat', 'New chat', 'Friends', 'Chat account', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback']);
     assert.equal(await visible(page, row(page, 'admin')), false, 'no admin row before we know');
     // the chat answers again: tapping Friends signs in quietly and lands on Friends
     await backend(page, () => window.__fakeChat.hang.clear());
@@ -132,7 +132,7 @@ siteSuite('menu', (env) => {
     const { page, errors } = await chatApp(env, { signedInAs: 'dave', seed: { users: USERS.filter((u) => u.username !== 'dave') } });
     await waitState(page, 'visitor');
     await openMenu(page);
-    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback']);
+    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback']);
     assert.deepEqual(errors.filter((e) => !/removed from Frostline chat/.test(e)), []);
   });
 
@@ -141,7 +141,7 @@ siteSuite('menu', (env) => {
     await waitState(page, 'member');
     await openMenu(page);
     assert.equal(await page.textContent('#drawer-chat-sub'), 'Signed in as Bob W');
-    assert.deepEqual(await menuLabels(page), ['Chat', 'New chat', 'Friends', 'I have a code', 'Chat account', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback'],
+    assert.deepEqual(await menuLabels(page), ['Chat', 'New chat', 'Friends', 'I have a code', 'Chat account', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback'],
       'no alliance yet: "I have a code" is offered to paste an alliance join link');
     await page.click('#drawer-close');
     await backend(page, () => window.__fakeChat.as('dave').rpc('send_friend_request', { p_username: 'bob' }));
@@ -163,7 +163,7 @@ siteSuite('menu', (env) => {
     await waitState(page, 'visitor');
     await page.keyboard.press('Escape');
     await openMenu(page);
-    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback']);
+    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback']);
     assert.equal(await page.$eval('#hamburger .chat-badge', (b) => b.hidden), true);
     assert.deepEqual(errors, []);
   });
@@ -187,7 +187,7 @@ siteSuite('menu', (env) => {
     await waitState(page, 'waiting');
     await openMenu(page);
     assert.match(await page.textContent('#drawer-chat-sub'), /Waiting for your R5\/R4/);
-    assert.deepEqual(await menuLabels(page), ['Chat', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback']);
+    assert.deepEqual(await menuLabels(page), ['Chat', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback']);
     await page.click('#btn-chat');
     await page.waitForSelector('.chat-panel[data-screen=waiting]');
     await page.reload({ waitUntil: 'load' });
@@ -305,7 +305,7 @@ siteSuite('menu', (env) => {
     await page.waitForSelector('body.editor');
     await openMenu(page);
     const labels = await menuLabels(page);
-    assert.deepEqual(labels, ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Drafts', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback',
+    assert.deepEqual(labels, ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Drafts', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback',
       'Editor tools', '🐛 Bug Inbox', '📊 Analytics', 'Character Palette', 'Site Text', 'Change Password']);
     assert.equal(await page.textContent('#drawer-drafts-btn .drawer-row-count'), '1');
     await page.click('#drawer-sections [data-section=bugs] .drawer-section-head');
@@ -332,7 +332,7 @@ siteSuite('menu', (env) => {
     const { page, errors } = await chatApp(env, { width: 1280, height: 800 });
     await openMenu(page);
     assert.equal(await page.$eval('#themes-drawer', (d) => Math.round(d.getBoundingClientRect().width)), 320);
-    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'Send Feedback']);
+    assert.deepEqual(await menuLabels(page), ['Chat', 'I have a code', 'Art', 'Favorites', 'Submit art', 'Share Frostline', 'Game tools', 'Game time & events', 'Speedup calculator', 'My look', 'Send Feedback']);
     assert.deepEqual(errors, []);
   });
 });

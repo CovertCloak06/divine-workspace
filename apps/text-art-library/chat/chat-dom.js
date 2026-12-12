@@ -43,9 +43,14 @@ function hash(s) {
 }
 
 // Light, readable-on-dark colours for names in group chats (one per member, always the same).
+// wos135: each is a --look-name-N setting with the colour as its fallback, so a personal look
+// (☰ › My look, index.html) can swap in a version that reads on its own background.
 const NAME_COLORS = ['#7cc4f0', '#6ee7b7', '#f9a8d4', '#fcd34d', '#c4b5fd', '#fdba74', '#86efac', '#a5b4fc', '#f0abfc', '#5eead4', '#fca5a5', '#bef264'];
-/** The colour of a member's name in group chats. */
-export function nameColor(seed) { return NAME_COLORS[hash(String(seed || '')) % NAME_COLORS.length]; }
+/** The colour of a member's name in group chats (a CSS colour value). */
+export function nameColor(seed) {
+  const i = hash(String(seed || '')) % NAME_COLORS.length;
+  return `var(--look-name-${i}, ${NAME_COLORS[i]})`;
+}
 
 /** 5 = owner, 4 = leader, 1 = member, 0 = not in the group (as the database's group_rank). */
 export const rankOf = (role) => (role === 'owner' ? 5 : role === 'leader' ? 4 : role ? 1 : 0);

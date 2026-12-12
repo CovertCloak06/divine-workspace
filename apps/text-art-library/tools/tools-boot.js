@@ -6,9 +6,10 @@
 // One full-screen overlay (#tool-overlay): a title row with ×. The phone's Back button
 // closes it (one history entry, like chat). Opening a chat screen from a tool closes the
 // tool and hands chat the same history entry; chat's Back reopens the tool.
+// wos135: ☰ › My look (my-look.js, this device's colours and text size) opens in the same overlay.
 
-const LOADERS = { time: () => import('./game-time.js'), calc: () => import('./speedup-calc.js') };
-const TITLES = { time: 'Game time & events', calc: 'Speedup calculator' };
+const LOADERS = { time: () => import('./game-time.js'), calc: () => import('./speedup-calc.js'), look: () => import('./my-look.js') };
+const TITLES = { time: 'Game time & events', calc: 'Speedup calculator', look: 'My look' };
 const VERSION = (/[?&]v=([\w-]+)/.exec(import.meta.url) || [])[1] || '';
 
 let overlay = null;
