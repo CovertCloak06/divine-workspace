@@ -22,6 +22,12 @@ function write(key, value) {
 }
 function drop(key) { try { localStorage.removeItem(key); } catch { /* storage blocked */ } }
 
+/** Art in a saved outbox item: the art itself, or (storage was full) a gallery piece's id. */
+function usableArt(a) {
+  return !!a && typeof a === 'object'
+    && (typeof a.art === 'string' ? a.art.length > 0 : a.fromGallery === true && typeof a.id === 'string' && a.id.length > 0);
+}
+
 export function newClientId() {
   if (crypto.randomUUID) return crypto.randomUUID();
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -51,6 +57,7 @@ export class Outbox extends EventTarget {
     this.app = app;
     this.uid = null;
     this.items = [];
+    this.kept = true;        // false: storage is full and the outbox is only in memory
     this.sending = false;
     this.again = false;      // something new arrived while a run was busy: run once more after it
     this.timer = null;
@@ -65,25 +72,69 @@ export class Outbox extends EventTarget {
     if (this.uid === uid) return;
     clearTimeout(this.timer);
     this.uid = uid;
+    this.kept = true;
     const now = Date.now();
     this.items = (read(OUTBOX(uid), []) || [])
-      .filter((x) => x && x.client_id && x.convo && now - Date.parse(x.created_at) < WEEK && (x.body || x.art))
-      .map((x) => ({ ...x, state: x.state === 'failed' ? 'failed' : 'waiting' }));
+      .filter((x) => x && x.client_id && x.convo && now - Date.parse(x.created_at) < WEEK && (x.body || usableArt(x.art)))
+      .map((x) => ({ ...x, art: usableArt(x.art) ? x.art : null, state: x.state === 'failed' ? 'failed' : 'waiting' }));
+    this.items.forEach((it) => this.fillArt(it));
     this.emit('change');
     this.kick(true);
   }
 
+  /**
+   * Keep the outbox on this phone. When storage is full it tries, in order:
+   *   1. the whole outbox;
+   *   2. gallery art kept by its id only (the art itself is put back from the gallery
+   *      before sending, so nothing is lost);
+   *   3. the same after making room: the old saved copy and the Recent art list (which
+   *      only orders the art drawer) are cleared first.
+   * If even that fails, nothing is on the phone: the old copy stays cleared (so a message
+   * you deleted, or one that already went, can't come back after a restart), every
+   * waiting message says it is only kept while chat stays open, and a toast says so once.
+   */
   save() {
     if (!this.uid) return;
+    const key = OUTBOX(this.uid);
     const keep = this.items.map(({ client_id, convo, body, art, reply_to, reply_preview, reply_name, created_at, state, error }) =>
       ({ client_id, convo, body, art, reply_to, reply_preview, reply_name, created_at, state, error }));
-    if (!write(OUTBOX(this.uid), keep) && keep.length) {
-      // storage full: keep the text, drop big art from the saved copy (it is still in memory)
-      write(OUTBOX(this.uid), keep.map((x) => ({ ...x, art: x.art && x.art.art.length > 2000 ? null : x.art })));
-    }
+    if (!keep.length) { drop(key); this.setKept(true); return; }
+    if (write(key, keep)) { this.setKept(true); return; }
+    const slim = keep.map((x) => (x.art && x.art.id ? { ...x, art: { id: x.art.id, title: x.art.title ?? null, fromGallery: true } } : x));
+    if (write(key, slim)) { this.setKept(true); return; }
+    drop(key);
+    drop(RECENT(this.uid));
+    this.setKept(write(key, slim));
   }
 
-  forConvo(id) { return this.items.filter((x) => x.convo === id); }
+  /** false: storage is full and the waiting messages are only in memory. */
+  setKept(ok) {
+    if (this.kept === ok) return;
+    this.kept = ok;
+    if (!ok && typeof this.app.toast === 'function') {
+      this.app.toast('This phone’s storage is full — keep chat open until your messages send', 6000);
+    }
+    this.emit('change');
+  }
+
+  /**
+   * Art saved by its id only: put the art back from the gallery. Resolves 'ok', 'later'
+   * (the gallery has not loaded yet) or 'gone' (the piece is no longer in the gallery).
+   */
+  fillArt(it) {
+    if (!it.art || typeof it.art.art === 'string') return 'ok';
+    const host = this.app.host || {};
+    const all = typeof host.listArt === 'function' ? host.listArt() : [];
+    const p = all.find((x) => x.id === it.art.id);
+    if (p) { it.art = { id: p.id, title: it.art.title ?? p.title, art: p.art }; return 'ok'; }
+    return all.length ? 'gone' : 'later';
+  }
+
+  forConvo(id) {
+    const list = this.items.filter((x) => x.convo === id);
+    list.forEach((it) => this.fillArt(it));
+    return list;
+  }
 
   /** Queue a message; it shows straight away and is sent as soon as possible. */
   add({ convo, body = null, art = null, replyTo = null, replyPreview = null, replyName = null }) {
@@ -135,6 +186,15 @@ export class Outbox extends EventTarget {
       if (this.uid !== uid) return;
       if (it.state === 'failed' || !this.items.includes(it)) continue;
       if (it.state !== 'sending') { it.state = 'sending'; this.emit('change'); }
+      const art = this.fillArt(it);
+      if (art === 'later') { this.wait(it); return; }
+      if (art === 'gone') {
+        it.state = 'failed';
+        it.error = 'that art is no longer in the gallery';
+        this.save();
+        this.emit('change');
+        continue;
+      }
       let api;
       try { api = await this.app.getApi(); } catch { this.wait(it); return; }
       if (!this.app.me || this.app.me.id !== uid) { this.wait(it); return; }
@@ -181,7 +241,7 @@ export class Outbox extends EventTarget {
   /** Signing out on purpose: nothing of yours stays behind on this phone. */
   clear(uid = this.uid) {
     if (uid) drop(OUTBOX(uid));
-    if (uid === this.uid) { this.items = []; this.uid = null; clearTimeout(this.timer); this.emit('change'); }
+    if (uid === this.uid) { this.items = []; this.uid = null; this.kept = true; clearTimeout(this.timer); this.emit('change'); }
   }
 }
 

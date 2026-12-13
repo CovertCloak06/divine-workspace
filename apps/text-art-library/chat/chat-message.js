@@ -250,11 +250,14 @@ export function pendingEl(item, ctx) {
   if (item.art) {
     bubble.append(h('div', { class: 'cm-art' },
       h('div', { class: 'cm-art-title', text: `🎨 ${item.art.title || 'Art'}` }),
-      wosArt(item.art.art)));
+      typeof item.art.art === 'string' ? wosArt(item.art.art) : h('div', { class: 'chat-dim', text: 'Getting the art from the gallery…' })));
   }
+  // storage is full: say plainly that closing chat would lose it
+  const notKept = item.state !== 'failed' && ctx.outboxKept && !ctx.outboxKept();
   const meta = h('div', { class: 'cm-meta cm-pending-meta', role: item.state === 'failed' ? 'alert' : null },
     h('span', { text: item.state === 'failed' && item.error ? `Not sent: ${item.error}`
-      : item.state === 'waiting' && item.error ? `Waiting — ${item.error}` : STATE_TEXT[item.state] || STATE_TEXT.sending }));
+      : item.state === 'waiting' && item.error ? `Waiting — ${item.error}` : STATE_TEXT[item.state] || STATE_TEXT.sending }),
+    notKept ? h('span', { class: 'cm-not-kept', text: 'Not saved on this phone (storage is full) — keep chat open until it sends' }) : null);
   if (item.state === 'failed') {
     meta.append(
       h('button', { class: 'cm-link-btn', type: 'button', text: 'Try again', onclick: () => ctx.retry(item) }),

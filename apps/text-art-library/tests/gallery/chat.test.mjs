@@ -863,6 +863,109 @@ siteSuite('chat', (env) => {
     assert.deepEqual(errors, []);
   });
 
+  /* A phone whose storage is full. sessionStorage '__fullStorage' (survives reloads in the tab):
+   *   'art' — the outbox can't be saved while it holds art itself (only small copies fit);
+   *   'all' — nothing of the chat's outbox or Recent art list can be saved at all. */
+  const fullStorage = {
+    fn: () => {
+      const real = Storage.prototype.setItem;
+      Storage.prototype.setItem = function setItem(k, v) {
+        if (this === window.localStorage) {
+          const mode = window.sessionStorage.getItem('__fullStorage');
+          if (mode && /^frostline:chat-(outbox|recent-art):/.test(k) && (mode === 'all' || String(v).includes('"art":"'))) {
+            throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+          }
+        }
+        return real.call(this, k, v);
+      };
+    },
+  };
+  const setFull = (page, mode) => page.evaluate((m) => (m ? sessionStorage.setItem('__fullStorage', m) : sessionStorage.removeItem('__fullStorage')), mode);
+  const savedOutbox = (page) => page.evaluate((k) => JSON.parse(localStorage.getItem(k) || 'null'), `frostline:chat-outbox:${ID.alice}`);
+
+  test('storage full: gallery art waiting to send is kept by its id, survives closing the app, and arrives whole', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true }, init: [fullStorage] });
+    await signIn(page);
+    await bobWrites(page, 'send me the wolf');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=send me the wolf');
+    await setFull(page, 'art');
+    await backend(page, () => { window.__fakeChat.hang.add('send_message'); });
+    await page.click('.cm-art-btn');
+    await page.click('.cm-drawer-tab:text-is("All")');
+    await page.click('.cm-drawer-tile:has-text("Howling wolf")');
+    await page.click('.cm-drawer-foot button:has-text("Send “Howling wolf”")');
+    await page.waitForSelector('.cm-msg.is-pending .cm-art-title:has-text("Howling wolf")');
+    const saved = await savedOutbox(page);
+    assert.equal(saved.length, 1, 'the waiting art message is on the phone');
+    assert.deepEqual(saved[0].art, { id: 'wolf-1', title: 'Howling wolf', fromGallery: true }, 'kept by its gallery id, not dropped');
+    assert.equal(await page.locator('.cm-not-kept').count(), 0, 'no warning: it is safe');
+    // the phone closes the app; it opens again with signal (storage still full)
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('.grid .card');
+    await page.waitForFunction(() => window.__fakeChat.messages.some((m) => m.art_id === 'wolf-1'), null, { timeout: 8000 });
+    const sent = await backend(page, () => window.__fakeChat.messages.find((m) => m.art_id === 'wolf-1'));
+    const wolf = '  /\\_/\\\n ( o.o )\n  > ^ <'.replace(/ /g, '\u{A0}');
+    assert.equal(sent.art_text, wolf, 'the whole art arrived, put back from the gallery');
+    assert.equal(sent.art_title, 'Howling wolf');
+    assert.equal(await savedOutbox(page), null, 'nothing left waiting');
+    assert.deepEqual(errors, []);
+  });
+
+  test('storage full: nothing can be saved — the sender is told, an old saved copy cannot come back, and messages still send', async () => {
+    const { page, errors } = await chatApp(env, { init: [fullStorage, { fn: () => { window.__frostlineChatTimeouts = { send: 800 }; } }] });
+    await signIn(page);
+    await bobWrites(page, 'hi');
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg >> text=hi');
+    await backend(page, () => { window.__fakeChat.hang.add('send_message'); });
+    await page.fill('.cm-input', 'first, saved fine');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.is-pending >> text=first, saved fine');
+    assert.equal((await savedOutbox(page)).length, 1);
+    await setFull(page, 'all');
+    await page.fill('.cm-input', 'second, no room');
+    await page.click('.cm-send');
+    await page.waitForSelector('.cm-msg.is-pending >> text=second, no room');
+    await toast(page, /storage is full/);
+    assert.equal(await page.locator('.cm-msg.is-pending .cm-not-kept').count(), 2, 'every waiting message says it is not saved');
+    assert.match(await page.textContent('.cm-not-kept'), /keep chat open until it sends/);
+    assert.equal(await savedOutbox(page), null, 'the out-of-date copy is gone (it could bring back sent or deleted messages)');
+    await backend(page, () => { window.__fakeChat.hang.delete('send_message'); });
+    await page.waitForFunction(() => !document.querySelector('.cm-msg.is-pending'), null, { timeout: 8000 });
+    for (const body of ['first, saved fine', 'second, no room']) {
+      assert.equal(await backend(page, (b) => window.__fakeChat.messages.filter((m) => m.body === b).length, body), 1, `"${body}" sent once`);
+    }
+    assert.equal(await page.locator('.cm-not-kept').count(), 0);
+    assert.deepEqual(errors, []);
+  });
+
+  test('storage full: art kept by id that has left the gallery says so instead of vanishing; other waiting art still sends', async () => {
+    const { page, errors } = await chatApp(env, { seed: { persist: true } });
+    await signIn(page);
+    const cid = await bobWrites(page, 'hi');
+    const at = new Date().toISOString();
+    await page.evaluate(({ k, v }) => localStorage.setItem(k, JSON.stringify(v)), {
+      k: `frostline:chat-outbox:${ID.alice}`,
+      v: [
+        { client_id: '11111111-1111-4111-8111-111111111111', convo: cid, body: null, art: { id: 'gone-1', title: 'Old dragon', fromGallery: true }, created_at: at, state: 'waiting' },
+        { client_id: '22222222-2222-4222-8222-222222222222', convo: cid, body: 'and the cat', art: { id: 'cat-1', title: 'Sleepy cat', fromGallery: true }, created_at: at, state: 'waiting' },
+      ],
+    });
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('.grid .card');
+    await page.waitForFunction(() => window.__fakeChat.messages.some((m) => m.art_id === 'cat-1'), null, { timeout: 8000 });
+    const cat = await backend(page, () => window.__fakeChat.messages.find((m) => m.art_id === 'cat-1'));
+    assert.equal(cat.body, 'and the cat');
+    assert.equal(cat.art_text, ' /\\_/\\\n( -.- )\n > ~ <'.replace(/ /g, '\u{A0}'));
+    await openChat(page);
+    await page.click('.chat-row');
+    await page.waitForSelector('.cm-msg.is-failed >> text=Not sent: that art is no longer in the gallery');
+    assert.equal(await page.textContent('.cm-msg.is-failed .cm-art-title'), '🎨 Old dragon');
+    assert.equal(await backend(page, () => window.__fakeChat.messages.filter((m) => m.art_id === 'gone-1').length), 0);
+    assert.deepEqual(errors, []);
+  });
+
   test('opens at your first unread message with a "New messages" line; scrolled up, new ones show as "2 new ↓"', async () => {
     const { page, errors } = await chatApp(env);
     await signIn(page);
