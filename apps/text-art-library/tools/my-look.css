@@ -58,6 +58,14 @@
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 .lk-look-name { min-width: 0; overflow-wrap: break-word; hyphens: auto; }
+.lk-look-words { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.lk-look-tag { color: var(--look-text-muted, #a9c6e0); font: 700 calc(11px * var(--text-scale, 1))/1.2 'Nunito', system-ui, sans-serif; }
+/* a full theme shows a piece of its own picture instead of two colours */
+.lk-look.is-theme .lk-look-sw { width: 30px; height: 36px; border-radius: 5px; background: var(--sw-bg) center / cover no-repeat; }
+.lk-look.is-theme .lk-look-sw::after { display: none; }
+.lk-look[data-value="viking"] .lk-look-sw { background-image: url("../assets/viking/viking-card.webp?v=wos135"); }
+.lk-card[hidden], .lk-theme-note[hidden] { display: none; }
+.lk-theme-note { margin: 0; padding: 0 4px; }
 .lk-look-sw {
   position: relative;
   flex: 0 0 auto;

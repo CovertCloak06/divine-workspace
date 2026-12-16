@@ -19,7 +19,7 @@ await new Promise((done) => {
 
 /** The ready-made looks, in the order shown (their colours come from FrostlineLook). */
 export const LOOKS = [
-  ['frostline', 'Frostline'], ['frostfire', 'Frostfire'], ['aurora', 'Aurora'], ['monochrome', 'Monochrome'],
+  ['frostline', 'Frostline'], ['viking', 'Viking'], ['frostfire', 'Frostfire'], ['aurora', 'Aurora'], ['monochrome', 'Monochrome'],
   ['midnight', 'Midnight'], ['light', 'Light'], ['contrast', 'High contrast'],
 ];
 export const ACCENTS = [
@@ -30,6 +30,8 @@ export const BACKGROUNDS = [
   ['Navy', '#0d1a2e'], ['Midnight', '#04070d'], ['Charcoal', '#1a1b1e'], ['Forest', '#0e231b'],
   ['Plum', '#22132e'], ['Cocoa', '#1c1310'], ['Mist', '#e8edf3'], ['White', '#ffffff'],
 ];
+/** Looks that are whole themes (their own pictures and effects: themes/<id>.css). */
+export const THEMES = ['viking'];
 export const SIZES = [['smaller', 'Smaller'], ['normal', 'Normal'], ['larger', 'Larger']];
 export const NUDGED = 'Adjusted slightly so text stays readable';
 const FROSTLINE = { bg: '#0d1a2e', accent: '#4a9fd4' };   // Frostline's own panel and accent
@@ -82,7 +84,7 @@ export function mount(body, { toast } = {}) {
   const api = window.FrostlineLook;
   if (!api) { body.append(el('p', { class: 'wt-dim', text: 'My look is not available here.' })); return {}; }
   let look = api.get();
-  let lastCustom = { accent: null, bg: null };          // the Custom… swatches keep their last colour
+  const lastCustom = { accent: null, bg: null };          // the Custom… swatches keep their last colour
   let frame = 0;
   let pending = null;
 
@@ -120,7 +122,15 @@ export function mount(body, { toast } = {}) {
     cls: 'lk-looks',
     items: LOOKS.map(([id, name]) => {
       const c = colours(api, id);
-      return { value: id, cls: 'lk-look', kids: [el('span', { class: 'lk-look-sw', style: `--sw-bg:${c.bg};--sw-ac:${c.accent}`, 'aria-hidden': 'true' }), el('span', { class: 'lk-look-name', text: name })] };
+      const full = THEMES.includes(id);   // a full theme: its own pictures, not just colours
+      return {
+        value: id,
+        cls: full ? 'lk-look is-theme' : 'lk-look',
+        kids: [
+          el('span', { class: 'lk-look-sw', style: `--sw-bg:${c.bg};--sw-ac:${c.accent}`, 'aria-hidden': 'true' }),
+          el('span', { class: 'lk-look-words' }, el('span', { class: 'lk-look-name', text: name }), full ? el('span', { class: 'lk-look-tag', text: 'Full theme' }) : null),
+        ],
+      };
     }),
     onPick: (id) => put({ preset: id, accent: null, bg: null }),
   });
@@ -170,6 +180,8 @@ export function mount(body, { toast } = {}) {
   }
   const accents = swatches('accent', 'Accent colour', ACCENTS);
   const backgrounds = swatches('bg', 'Background colour', BACKGROUNDS);
+  // a full theme has its own dark room and frames: its background is not changed (the accent still is)
+  const themeNote = el('p', { class: 'wt-dim lk-theme-note' });
 
   /* ---- text size ---- */
   const sizes = radioGroup({
@@ -193,6 +205,10 @@ export function mount(body, { toast } = {}) {
     presets.sync(look.preset);
     accents.sync();
     backgrounds.sync();
+    const theme = THEMES.includes(look.preset) && LOOKS.find(([id]) => id === look.preset)[1];
+    backgrounds.node.hidden = !!theme;
+    themeNote.hidden = !theme;
+    themeNote.textContent = theme ? `${theme} has its own room and frames, so its background stays as it is. You can still change the accent colour.` : '';
     sizes.sync(look.text);
   }
 
@@ -201,6 +217,7 @@ export function mount(body, { toast } = {}) {
     el('section', { class: 'wt-card lk-card' }, el('h3', { class: 'wt-h', id: 'lk-h-look', text: 'Ready-made looks' }), presets.node),
     accents.node,
     backgrounds.node,
+    themeNote,
     note,
     el('section', { class: 'wt-card lk-card' }, el('h3', { class: 'wt-h', id: 'lk-h-text', text: 'Text size' }), sizes.node),
     reset,

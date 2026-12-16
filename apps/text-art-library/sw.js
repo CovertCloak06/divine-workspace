@@ -32,6 +32,7 @@ const SHELL = [
   '/tools/calc.js',
   '/tools/my-look.js',
   '/tools/my-look.css',
+  '/themes/viking.css',
   '/manifest.webmanifest',
   '/assets/bg-frostline.webp',
   '/assets/btn-ice.webp',

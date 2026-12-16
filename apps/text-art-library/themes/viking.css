@@ -1,0 +1,242 @@
+/* ============================================================================
+ * Frostline — the VIKING full theme (☰ › My look › Viking).
+ *
+ * A whole new look, not a recolour: a firelit great hall instead of the frozen
+ * city, carved-oak card frames with iron corners, a rune-carved plank bar with
+ * wolf heads, oak-and-iron buttons, a hammered-gold title and a round shield
+ * emblem. Living fire in code: sparks rising from the hearth and its warm,
+ * flickering glow. No snow, no ice.
+ *
+ * Every rule sits under html[data-theme="viking"] (set by the <head> look script
+ * in index.html when the Viking look is picked), so nothing here touches the
+ * Frostline ice look, and the theme's pictures are only fetched when it is on.
+ * The colours (walnut panels, gold accent, readable text) come from the look
+ * engine's --look-* settings like every other look; this file adds the pictures,
+ * shapes and effects. Pictures: assets/viking/ (made for Frostline, 2026-12-16).
+ * ========================================================================== */
+
+/* the fire layers exist in the page for every look; only this theme shows them */
+.fx-hearth,
+.fx-embers { display: none; }
+
+/* ---- the room: a firelit hall (painted backdrop to come; warm light in code until then).
+   The backdrop sits on <html> and the page body is see-through, so the fire layers
+   (z-index -1) glow between the backdrop and the cards. ---- */
+html[data-theme="viking"] {
+  background-color: #120b07 !important;
+  background-image:
+    radial-gradient(ellipse 95% 55% at 50% 108%, rgba(255, 128, 32, 0.40), rgba(255, 96, 16, 0.10) 48%, transparent 72%),
+    radial-gradient(ellipse 24% 20% at 6% 24%, rgba(255, 170, 70, 0.20), transparent 70%),
+    radial-gradient(ellipse 24% 20% at 94% 24%, rgba(255, 170, 70, 0.20), transparent 70%),
+    repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.34) 0 3px, rgba(255, 196, 140, 0.035) 3px 5px, transparent 5px 132px),
+    linear-gradient(180deg, #160d07 0%, #22150b 55%, #382111 100%) !important;
+  background-attachment: fixed !important;
+}
+html[data-theme="viking"] body {
+  background: transparent !important;
+}
+
+/* the hearth's warm light, breathing like a real fire */
+html[data-theme="viking"] .fx-hearth {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 80% 42% at 50% 104%, rgba(255, 150, 50, 0.34), rgba(255, 110, 20, 0.10) 55%, transparent 75%),
+    radial-gradient(ellipse 60% 30% at 50% 100%, rgba(255, 196, 90, 0.18), transparent 70%);
+  animation: vk-hearth 3.4s ease-in-out infinite alternate;
+}
+@keyframes vk-hearth {
+  0%   { opacity: 0.62; }
+  18%  { opacity: 0.86; }
+  31%  { opacity: 0.7; }
+  47%  { opacity: 0.94; }
+  63%  { opacity: 0.66; }
+  80%  { opacity: 0.9; }
+  100% { opacity: 0.74; }
+}
+
+/* sparks rising from the fire, drifting and fading (transform + opacity only) */
+html[data-theme="viking"] .fx-embers {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+html[data-theme="viking"] .fx-embers span {
+  position: absolute;
+  bottom: -14px;
+  left: var(--x, 50%);
+  width: var(--s, 4px);
+  height: var(--s, 4px);
+  border-radius: 50%;
+  background: radial-gradient(circle, #fff3c8 0 22%, #ffb347 48%, rgba(255, 110, 20, 0) 72%);
+  box-shadow: 0 0 6px 2px rgba(255, 140, 40, 0.55);
+  opacity: 0;
+  animation: vk-ember var(--d, 9s) linear var(--w, 0s) infinite;
+  will-change: transform, opacity;
+}
+@keyframes vk-ember {
+  0%   { transform: translate3d(0, 0, 0) scale(1); opacity: 0; }
+  7%   { opacity: 1; }
+  45%  { transform: translate3d(var(--drift, 20px), -48vh, 0) scale(0.85); }
+  80%  { opacity: 0.75; }
+  100% { transform: translate3d(calc(var(--drift, 20px) * -0.6), -104vh, 0) scale(0.35); opacity: 0; }
+}
+html[data-theme="viking"] .fx-embers span:nth-child(1)  { --x: 4%;  --s: 4px; --d: 9.5s;  --w: -1.2s; --drift: 26px; }
+html[data-theme="viking"] .fx-embers span:nth-child(2)  { --x: 11%; --s: 3px; --d: 12s;   --w: -6.4s; --drift: -18px; }
+html[data-theme="viking"] .fx-embers span:nth-child(3)  { --x: 17%; --s: 5px; --d: 10.5s; --w: -3.1s; --drift: 34px; }
+html[data-theme="viking"] .fx-embers span:nth-child(4)  { --x: 23%; --s: 3px; --d: 8.5s;  --w: -7.7s; --drift: -30px; }
+html[data-theme="viking"] .fx-embers span:nth-child(5)  { --x: 29%; --s: 4px; --d: 13s;   --w: -0.4s; --drift: 16px; }
+html[data-theme="viking"] .fx-embers span:nth-child(6)  { --x: 35%; --s: 6px; --d: 11s;   --w: -9.2s; --drift: -22px; }
+html[data-theme="viking"] .fx-embers span:nth-child(7)  { --x: 41%; --s: 3px; --d: 9s;    --w: -4.6s; --drift: 38px; }
+html[data-theme="viking"] .fx-embers span:nth-child(8)  { --x: 46%; --s: 4px; --d: 12.5s; --w: -2.2s; --drift: -14px; }
+html[data-theme="viking"] .fx-embers span:nth-child(9)  { --x: 50%; --s: 5px; --d: 10s;   --w: -8.3s; --drift: 24px; }
+html[data-theme="viking"] .fx-embers span:nth-child(10) { --x: 54%; --s: 3px; --d: 8s;    --w: -5.5s; --drift: -36px; }
+html[data-theme="viking"] .fx-embers span:nth-child(11) { --x: 59%; --s: 4px; --d: 11.5s; --w: -1.9s; --drift: 20px; }
+html[data-theme="viking"] .fx-embers span:nth-child(12) { --x: 64%; --s: 6px; --d: 13.5s; --w: -10.1s; --drift: -26px; }
+html[data-theme="viking"] .fx-embers span:nth-child(13) { --x: 70%; --s: 3px; --d: 9.5s;  --w: -6.9s; --drift: 30px; }
+html[data-theme="viking"] .fx-embers span:nth-child(14) { --x: 76%; --s: 4px; --d: 12s;   --w: -3.8s; --drift: -20px; }
+html[data-theme="viking"] .fx-embers span:nth-child(15) { --x: 82%; --s: 5px; --d: 10.5s; --w: -0.9s; --drift: 18px; }
+html[data-theme="viking"] .fx-embers span:nth-child(16) { --x: 88%; --s: 3px; --d: 8.5s;  --w: -7.2s; --drift: -32px; }
+html[data-theme="viking"] .fx-embers span:nth-child(17) { --x: 93%; --s: 4px; --d: 11s;   --w: -4.1s; --drift: 22px; }
+html[data-theme="viking"] .fx-embers span:nth-child(18) { --x: 97%; --s: 3px; --d: 13s;   --w: -11.6s; --drift: -16px; }
+
+/* the frozen city's own effects stay with the ice look */
+html[data-theme="viking"] .smoke,
+html[data-theme="viking"] .snow-drift,
+html[data-theme="viking"] body.fx-snowfall::before { display: none !important; }
+
+/* ---- the title: hammered-gold letters, warmed by the fire ---- */
+html[data-theme="viking"] .title-img {
+  content: url("../assets/viking/viking-title.webp?v=wos135");
+  aspect-ratio: 1139 / 355;
+  height: clamp(62px, 13vw, 116px);
+  width: auto;
+  max-width: min(76vw, 420px);
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.65)) drop-shadow(0 0 16px rgba(255, 150, 40, 0.32));
+}
+
+@media (max-width: 480px) {
+  /* the gold letters are taller than the ice ones: give them the same width on a phone */
+  html[data-theme="viking"] .title-img { height: clamp(46px, 14vw, 60px) !important; max-width: 62vw !important; }
+}
+
+/* ---- the emblem: a round painted shield with an iron boss (still the editor's hidden key) ---- */
+html[data-theme="viking"] #snowflake svg { display: none !important; }
+html[data-theme="viking"] #snowflake::before {
+  content: "";
+  display: block;
+  width: clamp(44px, 8vw, 78px);
+  height: clamp(44px, 8vw, 78px);
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 44% 40%, #e6e1d6 0 5%, #8d8a84 9%, #3a3936 14%, #23211f 16.5%, transparent 17.5%),
+    radial-gradient(circle, transparent 0 62%, rgba(0, 0, 0, 0.35) 63% 64%, transparent 65%),
+    repeating-conic-gradient(from 22.5deg, #9b1d1d 0 45deg, #d9a441 45deg 90deg);
+  border: 4px solid #3b3833;
+  box-shadow:
+    inset 0 0 0 2px rgba(255, 220, 150, 0.25),
+    inset 0 -6px 12px rgba(0, 0, 0, 0.45),
+    0 3px 10px rgba(0, 0, 0, 0.6),
+    0 0 14px rgba(255, 150, 40, 0.25);
+}
+@media (max-width: 480px) {
+  html[data-theme="viking"] #snowflake::before { width: 40px; height: 40px; border-width: 3px; }
+}
+
+/* ---- the search bar: a carved oak plank with runes, iron bands and wolf heads ---- */
+html[data-theme="viking"] body nav.controls {
+  background: none !important;
+  border-image-source: url("../assets/viking/viking-bar.webp?v=wos135") !important;
+  border-image-slice: 86 134 67 135 fill !important;
+  border-width: 34px 53px 26px 53px !important;
+  border-image-width: 34px 53px 26px 53px !important;
+  border-image-outset: 9px 0 0 0 !important;   /* the wolf heads rise above the plank */
+  border-image-repeat: stretch stretch !important;
+  margin: 14px auto 26px !important;
+  padding: 8px 10px !important;
+  filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.55)) drop-shadow(0 0 14px rgba(255, 150, 50, 0.16)) !important;
+}
+@media (max-width: 480px) {
+  html[data-theme="viking"] body nav.controls {
+    border-width: 26px 41px 20px 41px !important;
+    border-image-width: 26px 41px 20px 41px !important;
+    border-image-outset: 7px 0 0 0 !important;
+    margin: 10px auto 18px !important;
+    padding: 6px 4px !important;
+  }
+}
+
+/* ---- art cards and the picture view: carved oak frames, iron corners, leather inside ---- */
+html[data-theme="viking"] body .grid .card {
+  background: none !important;
+  border-image-source: url("../assets/viking/viking-card.webp?v=wos135") !important;
+  border-image-slice: 152 fill !important;
+  border-width: 24px !important;
+  border-image-width: 32px !important;
+  border-image-outset: 0 !important;
+  padding: 14px 14px 12px !important;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.55)) !important;
+}
+@media (max-width: 480px) {
+  /* phones show two cards side by side: a slimmer frame keeps the art and the footer roomy */
+  html[data-theme="viking"] body .grid .card {
+    border-width: 16px !important;
+    border-image-width: 22px !important;
+    padding: 8px 10px 10px !important;
+  }
+}
+html[data-theme="viking"] body #lightbox .modal {
+  background: none !important;
+  border-image-source: url("../assets/viking/viking-card.webp?v=wos135") !important;
+  border-image-slice: 152 fill !important;
+  border-width: 30px !important;
+  border-image-width: 40px !important;
+  border-image-outset: 0 !important;
+  filter: drop-shadow(0 12px 30px rgba(0, 0, 0, 0.6)) drop-shadow(0 0 18px rgba(255, 150, 40, 0.18)) !important;
+}
+
+/* ---- buttons: oak plates in an iron rim, lit from inside ---- */
+html[data-theme="viking"] .btn-submit-art,
+html[data-theme="viking"] .btn-add,
+html[data-theme="viking"] .controls .controls-inner > .btn-submit-art,
+html[data-theme="viking"] .controls .controls-inner > .btn-add,
+html[data-theme="viking"] .controls .controls-inner > .btn-favorites,
+html[data-theme="viking"] body .export-bar .btn-export {
+  background-image: url("../assets/viking/viking-btn.webp?v=wos135") !important;
+  color: #fff3dc !important;
+  text-shadow: 0 0 8px rgba(255, 166, 60, 0.8), 0 1px 2px rgba(0, 0, 0, 0.9) !important;
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.5));
+}
+html[data-theme="viking"] .controls .controls-inner > .btn-favorites.active {
+  filter: brightness(1.2) drop-shadow(0 0 10px rgba(255, 170, 60, 0.65)) drop-shadow(0 3px 8px rgba(0, 0, 0, 0.5));
+}
+html[data-theme="viking"] .btn-submit-art:hover,
+html[data-theme="viking"] .btn-add:hover,
+html[data-theme="viking"] .controls .controls-inner > .btn-favorites:hover,
+html[data-theme="viking"] body .export-bar .btn-export:hover {
+  filter: brightness(1.15) drop-shadow(0 3px 10px rgba(255, 150, 40, 0.5));
+}
+
+/* ---- the tab arrows: gold arrowheads ---- */
+html[data-theme="viking"] .theme-tab-arrow {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 27'%3E%3Cpath d='M3 13.5 21 2.5 18 10.5H37v6H18l3 8z' fill='%23d9a441' stroke='%233a2408' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E");
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.55));
+}
+html[data-theme="viking"] .theme-tab-arrow.right {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 27'%3E%3Cpath d='M37 13.5 19 2.5 22 10.5H3v6h19l-3 8z' fill='%23d9a441' stroke='%233a2408' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+html[data-theme="viking"] .theme-tab-arrow:hover {
+  filter: brightness(1.12) drop-shadow(0 2px 6px rgba(255, 150, 40, 0.55));
+}
+
+/* calm screens: the fire stays lit but stops moving */
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="viking"] .fx-embers { display: none; }
+  html[data-theme="viking"] .fx-hearth { animation: none; opacity: 0.78; }
+}

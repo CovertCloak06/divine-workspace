@@ -76,12 +76,16 @@ const noSideways = (page) => page.evaluate(() => {
 
 siteSuite('my look', (env) => {
   test('with no look of its own the site is exactly Frostline: nothing is defined, the default colours are the same as wos134', async () => {
+    const from = env.server.hits.length;
     const { page, errors } = await lookApp(env);
     assert.deepEqual(await rootState(page), { look: null, mode: null, size: [], style: '' });
     for (const n of ['--look-text', '--look-surface-1', '--look-accent', '--text-scale']) assert.equal(await rootVar(page, n), '', `${n} is not defined`);
     assert.equal(await rootVar(page, '--accent'), '#115555', 'the editor\'s site-wide accent');
     assert.equal(await page.getAttribute('meta[name="theme-color"]', 'content'), '#07111e', 'the status bar colour');
     // computed colours, as wos134 draws them (scripts/look-diff.mjs compares whole screens)
+    assert.equal(await page.getAttribute('html', 'data-theme'), null);
+    assert.equal(await css(page, '.fx-embers', 'display'), 'none', 'the Viking fire is not shown');
+    assert.ok(!env.server.hits.slice(from).some((h) => h.includes('/assets/viking/')), 'no theme pictures are downloaded');
     assert.equal(await css(page, '.grid .card', 'color'), 'rgb(136, 140, 148)');
     assert.equal(await css(page, '.grid .card .card-title', 'color'), 'rgb(195, 198, 203)');
     assert.equal(await css(page, '.grid .card .copy-btn', 'background-image'), 'linear-gradient(rgb(143, 212, 238) 0%, rgb(74, 159, 212) 55%, rgb(42, 127, 184) 100%)');
@@ -119,7 +123,8 @@ siteSuite('my look', (env) => {
     await page.waitForSelector('#tool-overlay.open .lk-looks');
     assert.equal(await page.textContent('#tool-title'), 'My look');
     assert.deepEqual(await page.$$eval('#tool-overlay .wt-h', (hs) => hs.map((h) => h.textContent)), ['Ready-made looks', 'Accent colour', 'Background colour', 'Text size']);
-    assert.deepEqual(await page.$$eval('#tool-overlay .lk-look .lk-look-name', (n) => n.map((x) => x.textContent)), ['Frostline', 'Frostfire', 'Aurora', 'Monochrome', 'Midnight', 'Light', 'High contrast']);
+    assert.deepEqual(await page.$$eval('#tool-overlay .lk-look .lk-look-name', (n) => n.map((x) => x.textContent)), ['Frostline', 'Viking', 'Frostfire', 'Aurora', 'Monochrome', 'Midnight', 'Light', 'High contrast']);
+    assert.deepEqual(await page.$$eval('#tool-overlay .lk-look', (b) => b.filter((x) => x.querySelector('.lk-look-tag')).map((x) => [x.dataset.value, x.querySelector('.lk-look-tag').textContent])), [['viking', 'Full theme']], 'Viking is marked as a full theme');
     assert.equal(await page.$$eval('#tool-overlay .lk-look-sw', (s) => s.every((x) => /--sw-bg:#[0-9a-f]{6};--sw-ac:#[0-9a-f]{6}/.test(x.getAttribute('style')))), true, 'each ready-made look has its preview swatch');
     assert.deepEqual(await page.$$eval('[aria-labelledby="lk-h-accent"] [role=radio]', (b) => b.map((x) => x.getAttribute('aria-label'))),
       ['Accent: the look’s own', 'Accent: Ice blue', 'Accent: Teal', 'Accent: Green', 'Accent: Gold', 'Accent: Orange', 'Accent: Red', 'Accent: Pink', 'Accent: Purple', 'Accent: Custom…']);
@@ -182,6 +187,98 @@ siteSuite('my look', (env) => {
     }
   });
 
+  test('Viking is a full theme: its own pictures and living fire, no ice; text stays readable; Frostline brings the ice back', async () => {
+    const from = env.server.hits.length;
+    const { page, errors } = await lookApp(env, { saved: look('viking') });
+    const v = await varsOf(page, look('viking'));
+    assert.equal(await page.getAttribute('html', 'data-theme'), 'viking');
+    assert.equal((await rootState(page)).mode, 'dark');
+    assert.equal(await page.getAttribute('meta[name="theme-color"]', 'content'), v['--look-page'], 'the phone\'s status bar');
+    // the pictures: card frames, the plank bar, the buttons, the title — all Viking, all downloaded
+    assert.match(await css(page, '.grid .card', 'border-image-source'), /assets\/viking\/viking-card\.webp/);
+    assert.match(await css(page, 'nav.controls', 'border-image-source'), /assets\/viking\/viking-bar\.webp/);
+    assert.match(await css(page, '.controls .controls-inner > .btn-submit-art', 'background-image'), /assets\/viking\/viking-btn\.webp/);
+    assert.match(await css(page, '.title-img', 'content'), /assets\/viking\/viking-title\.webp/);
+    assert.ok(await page.$eval('.title-img', (i) => i.getBoundingClientRect().width > 150), 'the gold title is full size');
+    const vikingHits = () => env.server.hits.slice(from).filter((h) => h.includes('/assets/viking/')).map((h) => h.split('/').pop());
+    for (let t = 0; t < 50 && new Set(vikingHits()).size < 4; t++) await page.waitForTimeout(100);
+    const got = vikingHits();
+    for (const f of ['viking-bar.webp', 'viking-btn.webp', 'viking-card.webp', 'viking-title.webp']) assert.ok(got.includes(f), `${f} was downloaded`);
+    assert.deepEqual(env.server.hits.slice(from).filter((h) => /ice-card|ice-frame|btn-ice|bg-frostline|arrow-ice|snow-cap/.test(h)), [], 'no ice pictures are fetched');
+    // the room is firelit: the backdrop is on the page itself, the fire glows and sparks rise; no snow, no smoke, no snowflake
+    assert.equal(await css(page, 'body', 'background-color'), 'rgba(0, 0, 0, 0)');
+    assert.match(await css(page, 'html', 'background-image'), /radial-gradient/);
+    assert.equal(await css(page, '.fx-hearth', 'display'), 'block');
+    assert.equal(await css(page, '.fx-embers', 'display'), 'block');
+    assert.equal(await page.locator('.fx-embers span').count(), 18);
+    assert.ok(await page.$eval('.fx-embers span', (e) => e.getAnimations().length > 0), 'the sparks move');
+    assert.equal(await css(page, '.smoke', 'display'), 'none');
+    assert.equal(await css(page, '.snow-drift', 'display'), 'none');
+    assert.equal(await css(page, '#snowflake svg', 'display'), 'none');
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body, '::before').display), 'none', 'no snowfall');
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#snowflake'), '::before').borderRadius), '50%', 'a round shield instead');
+    // colours: gold accent, readable text everywhere the look's colours show
+    assert.equal(await rootVar(page, '--accent'), v['--look-accent']);
+    assert.equal(await css(page, '.grid .card .card-title', 'color'), rgb(v['--look-text']));
+    assert.deepEqual(await audit(page, 'body', 4.5), [], 'gallery text');
+    assert.equal(await noSideways(page), 0, 'no sideways scroll on a phone');
+    // My look: Viking is ticked; picking Frostline brings the ice look straight back
+    await openLook(page);
+    assert.equal(await checked(page, 'lk-h-look'), 'viking');
+    assert.deepEqual(await audit(page, '#tool-overlay', 4.5), [], 'My look text');
+    await radio(page, 'lk-h-look', 'frostline').click();
+    assert.equal(await page.getAttribute('html', 'data-theme'), null);
+    assert.match(await css(page, '.grid .card', 'border-image-source'), /assets\/ice-card\.webp/);
+    assert.match(await css(page, '.title-img', 'content'), /^(normal|none)$/);
+    assert.equal(await css(page, '.fx-embers', 'display'), 'none');
+    assert.notEqual(await css(page, '#snowflake svg', 'display'), 'none', 'the snowflake is back');
+    assert.equal(await stored(page), null, 'back to the default: nothing saved');
+    await radio(page, 'lk-h-look', 'viking').click();
+    assert.equal(await page.getAttribute('html', 'data-theme'), 'viking');
+    assert.equal(JSON.parse(await stored(page)).preset, 'viking');
+    assert.deepEqual(errors, []);
+  });
+
+  test('Viking keeps its own dark room: a picked background colour is ignored and its pickers are hidden; the accent still changes', async () => {
+    const { page, errors } = await lookApp(env, { saved: look('viking', { bg: '#ffffff' }) });
+    assert.equal((await rootState(page)).mode, 'dark', 'a white background never makes Viking text dark');
+    const r = await page.evaluate(() => window.FrostlineLook.set({ v: 1, preset: 'viking', accent: '#d9434b', bg: '#e8edf3', text: 'normal' }));
+    assert.deepEqual([r.look.bg, r.look.accent, r.mode], [null, '#d9434b', 'dark']);
+    assert.equal(JSON.parse(await stored(page)).bg, null);
+    assert.deepEqual(await audit(page, 'body', 4.5), [], 'gallery text');
+    await openLook(page);
+    assert.equal(await page.locator('#tool-overlay [aria-labelledby="lk-h-bg"]').isVisible(), false, 'no background pickers');
+    assert.equal(await page.locator('#tool-overlay [aria-labelledby="lk-h-accent"]').isVisible(), true, 'the accent pickers stay');
+    assert.match(await page.textContent('#tool-overlay .lk-theme-note'), /^Viking has its own room and frames/);
+    assert.equal(await checked(page, 'lk-h-accent'), '#d9434b');
+    await radio(page, 'lk-h-look', 'midnight').click();
+    assert.equal(await page.locator('#tool-overlay [aria-labelledby="lk-h-bg"]').isVisible(), true, 'other looks have them back');
+    assert.equal(await page.locator('#tool-overlay .lk-theme-note').isVisible(), false);
+    assert.deepEqual(errors, []);
+  });
+
+  test('Viking on a small phone (360px): two cards a row with room for the art, the footer laid out as in the ice look, nothing sideways', async () => {
+    const { page, errors } = await lookApp(env, { saved: look('viking'), width: 360, height: 780 });
+    const box = await page.$eval('.grid .card', (c) => { const s = getComputedStyle(c); return c.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight); });
+    assert.ok(box >= 110, `card content is ${box}px wide`);
+    const rows = () => page.$eval('.grid .card .card-footer', (f) => new Set([...f.querySelectorAll('*')].filter((k) => k.offsetParent && !k.children.length).map((k) => Math.round(k.getBoundingClientRect().bottom))).size);
+    const viking = await rows();
+    await page.evaluate(() => window.FrostlineLook.set({ v: 1, preset: 'frostline', accent: null, bg: null, text: 'normal' }));
+    assert.equal(viking, await rows(), 'the card footer wraps no more than in the ice look');
+    assert.equal(await noSideways(page), 0);
+    assert.deepEqual(errors, []);
+  });
+
+  test('Viking with reduced motion: the fire stays lit but nothing moves', async () => {
+    const { page, errors, ctx } = await lookApp(env, { saved: look('viking') });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await css(page, '.fx-embers', 'display'), 'none');
+    assert.equal(await css(page, '.fx-hearth', 'display'), 'block');
+    assert.equal(await css(page, '.fx-hearth', 'animation-name'), 'none');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  });
+
   test('chat with messages, names, a poll and a gift code stays readable in Light and High contrast', async () => {
     for (const preset of ['light', 'contrast']) {
       env.reset();
@@ -240,7 +337,7 @@ siteSuite('my look', (env) => {
         if (panels) for (const s of panels) if (C(v['--look-focus'], s) < 3) out.push([l, 'focus', s]);
       }
       return out.slice(0, 5);
-    }, PRESETS);
+    }, [...PRESETS, 'viking']);
     assert.deepEqual(fails, []);
     assert.deepEqual(errors, []);
   });
@@ -509,9 +606,10 @@ siteSuite('my look', (env) => {
     for (const g of ['lk-h-look', 'lk-h-accent', 'lk-h-bg', 'lk-h-text']) assert.equal(await tabStops(g), 1, `${g}: one tab stop`);
     await radio(page, 'lk-h-look', 'frostline').focus();
     await page.keyboard.press('ArrowRight');
-    assert.deepEqual(await focused(), { group: 'lk-h-look', value: 'frostfire' });
-    assert.equal(await checked(page, 'lk-h-look'), 'frostfire');
-    assert.equal((await rootState(page)).look, 'frostfire', 'the arrow key chose it, and it shows at once');
+    assert.deepEqual(await focused(), { group: 'lk-h-look', value: 'viking' });
+    assert.equal(await checked(page, 'lk-h-look'), 'viking');
+    assert.equal((await rootState(page)).look, 'viking', 'the arrow key chose it, and it shows at once');
+    assert.equal(await page.getAttribute('html', 'data-theme'), 'viking', 'a full theme too');
     await page.keyboard.press('End');
     assert.equal(await checked(page, 'lk-h-look'), 'contrast');
     await page.keyboard.press('ArrowDown');

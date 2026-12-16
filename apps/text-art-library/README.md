@@ -608,7 +608,8 @@ lets each person pick how Frostline looks **on their device**. It opens in the G
 (Back and Esc close it) and every change shows at once — the screen has a small sample at the top.
 
 - **Ready-made looks** (a radio group; arrow keys move and choose): **Frostline** (the site's own
-  look, i.e. whatever the editor set with the site-wide look), **Frostfire**, **Aurora**,
+  look, i.e. whatever the editor set with the site-wide look), **Viking** (a *full theme*, see
+  below), **Frostfire**, **Aurora**,
   **Monochrome** (the editor's moods, with matching dark backgrounds), **Midnight** (darker),
   **Light** and **High contrast** (black, white and yellow; 7:1 for all text).
 - **Accent colour** and **Background colour**: the look's own (the "A" swatch), 8 swatches each
@@ -630,6 +631,16 @@ lets each person pick how Frostline looks **on their device**. It opens in the G
   "text" }` (`accent` / `bg`: `"#rrggbb"` or `null`; `text`: `smaller` | `normal` | `larger`). The
   default look is not stored at all. A broken or blocked value is ignored. Another tab's change is
   followed.
+
+**Full themes.** A ready-made look can be a whole theme with its own pictures and effects, marked
+"Full theme" in the list. **Viking** is the first: a firelit hall with a breathing hearth glow and
+rising sparks, carved-oak card frames with iron corners, a rune-carved plank bar with wolf heads,
+oak-and-iron buttons, a hammered-gold title and a round shield emblem — no snow or ice. A theme's
+preset carries `theme: '<id>'` (the `<head>` script), which sets `html[data-theme="<id>"]` before
+the first paint; all of its rules live in `themes/<id>.css` under that attribute and its pictures in
+`assets/<id>/`, so the default look never changes and a theme's pictures are only fetched when it is
+picked. Colours still come from the look engine (accent and background can be changed on top).
+Plan and status: `docs/themes-avatars-plan.md`.
 
 **How it works.** Every colour in `style.css`, `chat/chat.css`, `tools/*.css` and the `<style>`
 blocks of `index.html` names a `--look-*` setting and keeps Frostline's own colour as its fallback —

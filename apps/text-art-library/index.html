@@ -23,6 +23,9 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=Roboto:wght@400;500;700&family=Noto+Sans:wght@400;700&family=Noto+Color+Emoji&family=JetBrains+Mono:wght@400;600&display=swap">
   <link rel="stylesheet" href="style.css?v=wos135">
   <link rel="stylesheet" href="chat/chat.css?v=wos135">
+  <!-- full themes (☰ › My look): each one's rules only apply under html[data-theme], so its
+       pictures are only fetched when someone picks it -->
+  <link rel="stylesheet" href="themes/viking.css?v=wos135">
   <script>
     /* wos135 — MY LOOK (☰ › My look): this device's own look, drawn before the first paint.
        The stylesheets name their colours with --look-* settings and keep Frostline's colour as the
@@ -42,10 +45,14 @@
         frostfire: ['#f4b266', '#e88a3a', '#c25c1f', '#7a3a0a', '#ffb155', '#e87420', '#b04e0d', '#6e2f06'],
         aurora: ['#7eddb4', '#5fa3c9', '#7c5db8', '#3a2766', '#9eecd3', '#7d8fcd', '#6f4eb0', '#2f1f6a'],
         monochrome: ['#b8bcc4', '#888c94', '#5a5e66', '#3a3d44', '#c8ccd4', '#94989f', '#5e6168', '#3a3d44'],
+        viking: ['#f3cf74', '#d9a441', '#a8741f', '#5c3d0c', '#f6d684', '#d9a441', '#9c6a1a', '#4e330a'],
       };
-      /* the ready-made looks; Frostline = the site's own look (nothing is changed) */
+      /* the ready-made looks; Frostline = the site's own look (nothing is changed). A look with
+         a `theme` is a full theme: its own pictures and effects (themes/<theme>.css), switched on
+         with html[data-theme] */
       var PRESETS = {
         frostline: {},
+        viking: { bg: '#1a120c', accent: '#d9a441', mood: 'viking', theme: 'viking' },
         frostfire: { bg: '#1c1310', accent: '#e87420', mood: 'frostfire' },
         aurora: { bg: '#15132e', accent: '#8f74d1', mood: 'aurora' },
         monochrome: { bg: '#1a1b1e', accent: '#9a9ea6', mood: 'monochrome' },
@@ -102,11 +109,12 @@
       function clean(v) {
         var o = v && typeof v === 'object' ? v : {};
         var pick = function (x) { return typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x) ? x.toLowerCase() : null; };
+        var preset = Object.prototype.hasOwnProperty.call(PRESETS, o.preset) ? o.preset : 'frostline';
         return {
           v: 1,
-          preset: Object.prototype.hasOwnProperty.call(PRESETS, o.preset) ? o.preset : 'frostline',
+          preset: preset,
           accent: pick(o.accent),
-          bg: pick(o.bg),
+          bg: PRESETS[preset].theme ? null : pick(o.bg),   // a full theme brings its own (dark) room
           text: Object.prototype.hasOwnProperty.call(SIZES, o.text) ? o.text : 'normal',
         };
       }
@@ -205,6 +213,8 @@
         if (!el) { el = document.createElement('style'); el.id = 'frostline-look'; document.head.appendChild(el); }
         el.textContent = css ? ':root{' + css + '}' : '';
         if (r.mode === 'frostline') root.removeAttribute('data-look'); else root.setAttribute('data-look', r.look.preset);
+        var theme = PRESETS[r.look.preset].theme;
+        if (theme) root.setAttribute('data-theme', theme); else root.removeAttribute('data-theme');
         if (r.vars['--look-text']) root.setAttribute('data-look-mode', r.mode); else root.removeAttribute('data-look-mode');
         // the phone's status bar takes the look's background too (and Frostline's own colour back)
         var bar = document.querySelector('meta[name="theme-color"]');
@@ -1499,6 +1509,30 @@
     <span class="smoke-puff"></span>
     <span class="smoke-puff"></span>
     <span class="smoke-puff"></span>
+  </div>
+
+  <!-- wos135: the Viking theme's living fire — sparks rising from the hearth and its warm,
+       flickering glow. Hidden unless html[data-theme="viking"]; off for reduced motion. -->
+  <div class="fx-hearth" aria-hidden="true"></div>
+  <div class="fx-embers" aria-hidden="true">
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
+    <span></span>
   </div>
 
   <!-- ===== 18+ AGE VERIFICATION gate (wos93) =====
