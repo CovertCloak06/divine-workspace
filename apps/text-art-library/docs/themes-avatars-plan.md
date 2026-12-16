@@ -54,3 +54,7 @@ the stock WoS-style look, and pick their own avatar.
   - Budget: about 50–100 Meshy credits per theme.
 - **Status:** on hold. The owner said "Not now" on 2026-12-16.
 - PR #68 ("My look", colour presets) stays a draft. Its colour clean-up is the base for full themes.
+- **Owner idea, 2026-12-16: a Viking theme.** Many players name their characters after Ragnar Lothbrok. A mockup
+  (board 7) was added to the canvas. Keep it generic Norse (carved wood, iron, runes, a longship and a fjord) with
+  no TV-show names or logos. The real version would use pictures (wood, iron, a longship backdrop) and a flickering
+  hearth glow.
