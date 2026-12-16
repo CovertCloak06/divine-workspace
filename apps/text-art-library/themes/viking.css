@@ -149,6 +149,21 @@ html[data-theme="viking"] #snowflake::before {
   html[data-theme="viking"] #snowflake::before { width: 40px; height: 40px; border-width: 3px; }
 }
 
+/* the ☰ menu's heading wears a small shield too */
+html[data-theme="viking"] .drawer-snowflake { display: none !important; }
+html[data-theme="viking"] .drawer-head-title::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 44% 40%, #e6e1d6 0 6%, #8d8a84 11%, #23211f 17%, transparent 18.5%),
+    repeating-conic-gradient(from 22.5deg, #9b1d1d 0 45deg, #d9a441 45deg 90deg);
+  border: 2px solid #3b3833;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
 /* ---- the search bar: a carved oak plank with runes, iron bands and wolf heads ---- */
 html[data-theme="viking"] body nav.controls {
   background: none !important;

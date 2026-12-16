@@ -222,6 +222,7 @@ siteSuite('my look', (env) => {
     assert.equal(await css(page, '#snowflake svg', 'display'), 'none');
     assert.equal(await page.evaluate(() => getComputedStyle(document.body, '::before').display), 'none', 'no snowfall');
     assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#snowflake'), '::before').borderRadius), '50%', 'a round shield instead');
+    assert.equal(await css(page, '.drawer-snowflake', 'display'), 'none', 'the menu heading has no snowflake either');
     // colours: gold accent, readable text everywhere the look's colours show
     assert.equal(await rootVar(page, '--accent'), v['--look-accent']);
     assert.equal(await css(page, '.grid .card .card-title', 'color'), rgb(v['--look-text']));
