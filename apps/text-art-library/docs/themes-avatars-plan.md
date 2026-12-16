@@ -38,3 +38,19 @@ the stock WoS-style look, and pick their own avatar.
   either option.
 - Chat avatars today: the first letter of the name on a colour picked from the username
   (`chat/chat-dom.js` `avatar()`).
+
+## Update 2026-12-16: full themes, not colour presets
+
+- The owner wants **entire new themes**, not recolours of today's look: "no more boxes that look like windows".
+  Today's ice look stays as one choice, and stays the default.
+- Mockups of 6 directions: https://claude.ai/artifact/3DLyuuH5YH6PXb7nWBDsGW
+- **Picked: Arcade Neon, Terminal and Furnace.** The owner wants them as lively as the ice look, which uses
+  real-looking pictures (ice frames, buttons, title, backdrop), not just code.
+- **Agreed way to make them:**
+  - Pictures for anything that should look real. Meshy (Nano Banana models) makes them, Hugging Face cuts
+    them out and sharpens them, and they're sliced into stretchable corner and edge pieces so frames fit any box.
+  - Movement in code: embers and sparks, neon flicker, scan lines and cursor.
+  - One theme at a time, Furnace first, checked on the owner's S24 from a preview.
+  - Budget: about 50–100 Meshy credits per theme.
+- **Status:** on hold. The owner said "Not now" on 2026-12-16.
+- PR #68 ("My look", colour presets) stays a draft. Its colour clean-up is the base for full themes.
