@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { siteSuite, test, APP_ROOT } from './harness.mjs';
+import { siteSuite, test, APP_ROOT, SEED } from './harness.mjs';
 
 const KEY = 'frostline:look:v1';
 const FAKE = path.join(APP_ROOT, 'tests/gallery/_helpers/fake-supabase.js');
@@ -26,6 +26,8 @@ const USERS = [
 ];
 const PRESETS = ['frostline', 'frostfire', 'aurora', 'monochrome', 'midnight', 'light', 'contrast'];
 const NUDGED = 'Adjusted slightly so text stays readable';
+/* a member-submitted piece (its id carries its time) — it puts the 🆕 New row on screen */
+const NEW_PIECE = { id: `user-${Date.now().toString(36)}-ab12`, title: 'Fresh fox', tags: [], tabs: ['animal'], art: '\u{A0}/\\_/\\\n(\u{A0}^.^\u{A0})', width: 7, height: 2, wosVerified: false, draft: false };
 
 const look = (preset = 'frostline', extra = {}) => ({ v: 1, preset, accent: null, bg: null, text: 'normal', ...extra });
 const rgb = (hex) => `rgb(${parseInt(hex.slice(1, 3), 16)}, ${parseInt(hex.slice(3, 5), 16)}, ${parseInt(hex.slice(5, 7), 16)})`;
@@ -141,7 +143,7 @@ siteSuite('my look', (env) => {
 
   test('every ready-made look colours the gallery, the ☰ menu, chat and a tool — and all text on them stays readable (4.5:1, High contrast 7:1)', async () => {
     for (const preset of PRESETS) {
-      env.reset();
+      env.reset({ library: [...SEED, NEW_PIECE] });   // with a member's new piece, so the 🆕 New row shows
       const l = look(preset);
       const { page, errors, ctx } = await lookApp(env, { saved: l });
       const v = await varsOf(page, l);
@@ -160,6 +162,8 @@ siteSuite('my look', (env) => {
       assert.equal(await css(page, '.grid .card .card-title', 'color'), rgb(v['--look-text']), `${preset}: card title`);
       assert.equal(await rootVar(page, '--accent'), v['--look-accent'], `${preset}: the site's buttons follow the accent`);
       assert.deepEqual(await audit(page, '.grid', need), [], `${preset}: gallery text`);
+      assert.equal(await css(page, '#rail-new .rail-name', 'color'), rgb(v['--look-text-soft']), `${preset}: New row names`);
+      assert.deepEqual(await audit(page, '#discovery', need), [], `${preset}: New row text`);
       // menu
       await openMenu(page);
       assert.equal(await css(page, '#themes-drawer', 'background-image'), `linear-gradient(${rgb(v['--look-surface-0'])} 0%, ${rgb(v['--look-surface-1'])} 100%)`, `${preset}: menu`);
@@ -188,6 +192,7 @@ siteSuite('my look', (env) => {
   });
 
   test('Viking is a full theme: its own pictures and living fire, no ice; text stays readable; Frostline brings the ice back', async () => {
+    env.reset({ library: [...SEED, NEW_PIECE] });   // a member's new piece: the 🆕 New row shows too
     const from = env.server.hits.length;
     const { page, errors } = await lookApp(env, { saved: look('viking') });
     const v = await varsOf(page, look('viking'));
@@ -220,6 +225,8 @@ siteSuite('my look', (env) => {
     // colours: gold accent, readable text everywhere the look's colours show
     assert.equal(await rootVar(page, '--accent'), v['--look-accent']);
     assert.equal(await css(page, '.grid .card .card-title', 'color'), rgb(v['--look-text']));
+    assert.equal(await page.locator('#rail-new .rail-card').count(), 1, 'the New row shows');
+    assert.match(await css(page, '#rail-new .rail-card', 'border-image-source'), /assets\/viking\/viking-card\.webp/, 'New tiles are oak too');
     assert.deepEqual(await audit(page, 'body', 4.5), [], 'gallery text');
     assert.equal(await noSideways(page), 0, 'no sideways scroll on a phone');
     // My look: Viking is ticked; picking Frostline brings the ice look straight back

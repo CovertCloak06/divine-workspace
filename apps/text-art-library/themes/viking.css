@@ -201,6 +201,18 @@ html[data-theme="viking"] body #lightbox .modal {
   filter: drop-shadow(0 12px 30px rgba(0, 0, 0, 0.6)) drop-shadow(0 0 18px rgba(255, 150, 40, 0.18)) !important;
 }
 
+/* the 🆕 New / 🔥 Popular rows: small oak tiles */
+html[data-theme="viking"] body .rail-card {
+  background: none !important;
+  border-style: solid !important;
+  border-color: transparent !important;
+  border-width: 10px !important;
+  border-image: url("../assets/viking/viking-card.webp?v=wos135") 152 fill / 14px / 0 stretch !important;
+  border-radius: 0 !important;
+  padding: 4px 4px 2px !important;
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.5));
+}
+
 /* ---- buttons: oak plates in an iron rim, lit from inside ---- */
 html[data-theme="viking"] .btn-submit-art,
 html[data-theme="viking"] .btn-add,

@@ -5013,6 +5013,8 @@ html[data-look-mode] body .chip { color: var(--look-text-soft) !important; }
 html[data-look-mode] body .card .card-title,
 html[data-look-mode] body .card-head .card-title { color: var(--look-text) !important; text-shadow: none !important; }
 html[data-look-mode] body .card-head { border-bottom-color: var(--look-border) !important; }
+/* the 🆕 New / 🔥 Popular tiles sit on the look's panel too, so their names take its text colour */
+html[data-look-mode] body .rail-name { color: var(--look-text-soft) !important; }
 /* the "sticker" outline around titles is made for light text: dark text goes without it */
 html[data-look-mode="light"] body .modal-head h3 { text-shadow: none !important; }
 
