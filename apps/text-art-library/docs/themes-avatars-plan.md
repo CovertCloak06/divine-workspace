@@ -44,7 +44,7 @@ the stock WoS-style look, and pick their own avatar.
 - The owner wants **entire new themes**, not recolours of today's look: "no more boxes that look like windows".
   Today's ice look stays as one choice, and stays the default.
 - Mockups of 6 directions: https://claude.ai/artifact/3DLyuuH5YH6PXb7nWBDsGW
-- **Picked: Arcade Neon, Terminal and Furnace.** The owner wants them as lively as the ice look, which uses
+- **Picked: Arcade Neon, Terminal, Furnace and Viking** (Viking added by the owner on 2026-12-16). The owner wants them as lively as the ice look, which uses
   real-looking pictures (ice frames, buttons, title, backdrop), not just code.
 - **Agreed way to make them:**
   - Pictures for anything that should look real. Meshy (Nano Banana models) makes them, Hugging Face cuts
