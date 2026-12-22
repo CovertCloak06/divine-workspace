@@ -59,7 +59,8 @@ siteSuite('speedup calculator', (env) => {
     const loaded = env.server.hits.length;
     await page.click('#hamburger');
     await page.waitForSelector('#themes-drawer.open');
-    const rows = await page.$$eval('#drawer-sections [data-tool]', (rs) => rs.map((r) => [r.id, r.dataset.tool, r.querySelector('.drawer-row-ico').textContent, r.querySelector('.drawer-row-label').textContent, r.querySelector('.drawer-row-sub').textContent]));
+    // (☰ › My look, wos135, opens in the same overlay but sits in a group of its own)
+    const rows = await page.$$eval('#drawer-sections [aria-labelledby="drawer-group-tools"] [data-tool]', (rs) => rs.map((r) => [r.id, r.dataset.tool, r.querySelector('.drawer-row-ico').textContent, r.querySelector('.drawer-row-label').textContent, r.querySelector('.drawer-row-sub').textContent]));
     assert.deepEqual(rows, [
       ['drawer-time-btn', 'time', '🕒', 'Game time & events', 'UTC, resets, your alliance’s times'],
       ['drawer-calc-btn', 'calc', '🧮', 'Speedup calculator', 'Training time and speedups'],
