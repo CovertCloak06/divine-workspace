@@ -246,6 +246,7 @@ export function conversationScreen(app, { id }) {
     canOpenPiece: (pid) => typeof app.host.hasPiece === 'function' && app.host.hasPiece(pid),
     openInGallery: (pid) => { app.close(); app.host.openPiece(pid); },
     retry: (item) => app.outbox.retry(item.client_id),
+    outboxKept: () => app.outbox.kept,
     discard: async (item) => {
       if (await app.confirm('Delete this unsent message?', { ok: 'Delete', danger: true })) app.outbox.remove(item.client_id);
     },
